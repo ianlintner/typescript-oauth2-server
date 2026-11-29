@@ -1214,6 +1214,9 @@ export function registerOAuthRoutes(
     authorization_endpoint: `${deps.issuer}/oauth/authorize`,
     token_endpoint: `${deps.issuer}/oauth/token`,
     end_session_endpoint: `${deps.issuer}/oauth/logout`,
+    // OIDC Back-Channel Logout 1.0 (T-LOGOUT D1/D6).
+    backchannel_logout_supported: true,
+    backchannel_logout_session_supported: true,
     jwks_uri: `${deps.issuer}/.well-known/jwks.json`,
     userinfo_endpoint: `${deps.issuer}/oauth/userinfo`,
     revocation_endpoint: `${deps.issuer}/oauth/revoke`,
