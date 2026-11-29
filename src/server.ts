@@ -2,6 +2,7 @@ import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import { OAuthError, errorResponse } from './errors.js';
 import { registerOAuthRoutes, type OAuthDeps } from './oauth.js';
+import type { SessionParticipation } from './session.js';
 import { registerExtensionRoutes, type RegistrationPolicy } from './device-grant.js';
 import { registerAdminTrustedIssuerRoutes } from './admin-trusted-issuers.js';
 import type { Clock, Random, Signer, Store } from './ports.js';
@@ -15,10 +16,21 @@ export interface Deps {
   issuer: string;
   authenticate?: OAuthDeps['authenticate'] | undefined;
   loginPath?: string | undefined;
+  rememberLoginRequest?: OAuthDeps['rememberLoginRequest'] | undefined;
   consent?: OAuthDeps['consent'] | undefined;
   authTime?: OAuthDeps['authTime'] | undefined;
   userClaims?: OAuthDeps['userClaims'] | undefined;
   endSession?: OAuthDeps['endSession'] | undefined;
+  /**
+   * Opaque identifier of the end-user's OP session, used as the `sid` claim in
+   * ID tokens. Must not be the session cookie value itself (D5); absent when
+   * the host has no session concept.
+   */
+  sessionId?: OAuthDeps['sessionId'] | undefined;
+  /** Relying parties that received ID tokens for each session (D2). */
+  sessionParticipation?: SessionParticipation | undefined;
+  /** Single internal hook for back-/front-channel notification (tickets 4/5 consume it). */
+  onLogout?: OAuthDeps['onLogout'];
   refreshTokenTtl?: number | undefined;
   /**
    * Per-source request bound on /oauth/userinfo and /oauth/logout, in requests per 60s.
@@ -28,6 +40,10 @@ export interface Deps {
   rateLimit?: boolean | number | undefined;
   /** RFC 9449 §8 server-provided DPoP nonces; absent disables them. */
   dpopNonce?: OAuthDeps['dpopNonce'] | undefined;
+  /** Server key-encryption key for sealed client HMAC secrets (client_secret_jwt). */
+  hmacKey?: OAuthDeps['hmacKey'] | undefined;
+  authorizationDetailsTypesSupported?: OAuthDeps['authorizationDetailsTypesSupported'] | undefined;
+  requireSignedRequestObject?: OAuthDeps['requireSignedRequestObject'] | undefined;
   /** Whether RFC 7591 dynamic client registration is enabled. Defaults off. */
   dynamicRegistration?: boolean | undefined;
   /** Allow-lists (grant types, scopes, redirect schemes) and optional initial access token for registration. */
@@ -111,7 +127,11 @@ export function buildServer(deps: Deps): FastifyInstance {
   app.get('/health', async (_req, reply) => {
     try {
       await deps.store.healthcheck();
-      return { status: 'ok' };
+      return {
+        status: 'ok',
+        service: 'oauth2-server',
+        timestamp: new Date(deps.clock.now() * 1000).toISOString(),
+      };
     } catch {
       return reply.status(503).send({ status: 'unavailable' });
     }
@@ -143,10 +163,12 @@ export function buildServer(deps: Deps): FastifyInstance {
     random: deps.random,
     clock: deps.clock,
     issuer: deps.issuer,
+    hmacKey: deps.hmacKey,
     authenticate: deps.authenticate,
     dynamicRegistration: deps.dynamicRegistration,
     throttle: deps.throttle,
     registrationPolicy: deps.registrationPolicy,
+    authorizationDetailsTypesSupported: deps.authorizationDetailsTypesSupported,
   });
 
   registerAdminTrustedIssuerRoutes(app, {

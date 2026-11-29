@@ -2,11 +2,14 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { refreshTokenId } from './token-digest.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { decodeProtectedHeader, importJWK, jwtVerify, type JWK } from 'jose';
-import { hashClientSecret, verifyClientSecret } from './client-auth.js';
+import { hashClientSecret, unsealClientHmacSecret, verifyClientSecret } from './client-auth.js';
 import { DPOP_SIGNING_ALGS, issueDpopNonce, validateDpopProof, type DpopNonceConfig } from './dpop.js';
 import { OAuthError } from './errors.js';
+import { buildFrontchannelLogoutPage } from './frontchannel-logout.js';
 import { ASSERTION_ALGS, candidateKeys as jwksCandidateKeys, fetchJwks } from './jwks.js';
-import { redirectUriMatches } from './redirect-uri.js';
+import { parseAuthorizationDetails, mergeJarParams, REQUEST_OBJECT_SIGNING_ALGS, verifyJar } from './jar-rar.js';
+import { logoutUriError, redirectUriMatches } from './redirect-uri.js';
+import type { LogoutContext, SessionParticipation } from './session.js';
 import { TOKEN_EXCHANGE_GRANT_TYPE, tokenExchangeGrant } from './token-exchange.js';
 import type { ClientRecord, Clock, Random, Signer, Store, TrustedIssuerRecord } from './ports.js';
 import { failureKey, resolveThrottle, tooManyRequests, type ThrottleConfig } from './throttle.js';
@@ -15,7 +18,15 @@ export const CODE_TTL_SECONDS = 60;
 export const ACCESS_TOKEN_TTL_SECONDS = 3600;
 /** Unset unless the caller passes a value. */
 const DEFAULT_REFRESH_TOKEN_TTL_SECONDS = 86_400; // 24h default
-const REAUTH_GRACE_SECONDS = 5;
+/** Literal route bounds: CodeQL recognizes only literal `config.rateLimit` objects. */
+const AUTHORIZE_RATE_LIMIT = { max: 120, timeWindow: 60_000 };
+/**
+ * Conformance/test-only marker on a post-login replay: the original authorize
+ * request carried max_age. The numeric value is stripped from the replay so a
+ * freshly established session is not re-checked for staleness, but auth_time
+ * stays REQUIRED on the ID token (OIDC Core 2 / 3.1.2.1).
+ */
+export const MAX_AGE_REPLAY_MARKER = 'oauth2_test_max_age_requested';
 
 /**
  * The resource-owner authorization decision for an authorization request.
@@ -92,6 +103,16 @@ export interface OAuthDeps {
   /** RFC 9449 §8 server-provided DPoP nonces. Absent disables them. */
   dpopNonce?: DpopNonceConfig | undefined;
   /**
+   * Server key-encryption key used to unseal client HMAC secrets for
+   * `client_secret_jwt`. Derive from OAUTH2_SESSION_SECRET with
+   * `deriveClientHmacKey`. Absent disables that auth method.
+   */
+  hmacKey?: Buffer | undefined;
+  /** RFC 9396 authorization_details types accepted globally; a client-level list overrides this. */
+  authorizationDetailsTypesSupported?: string[] | undefined;
+  /** RFC 9101: require a signed request object on every authorize request. */
+  requireSignedRequestObject?: boolean | undefined;
+  /**
    * Resolves the authenticated resource owner for an authorization request.
    * Login/consent UI is out of scope for this slice; when absent or when it
    * returns null the request fails closed with access_denied.
@@ -103,6 +124,12 @@ export interface OAuthDeps {
    * access_denied. Never set in normal operation.
    */
   loginPath?: string | undefined;
+  /**
+   * Conformance/test mode only. Invoked just before redirecting to `loginPath`
+   * so the test login can remember the original authorize request and replay it
+   * after credentials are posted. Never set in normal operation.
+   */
+  rememberLoginRequest?: ((req: FastifyRequest, reply: FastifyReply) => void) | undefined;
   consent?: ConsentHook | undefined;
   /** Epoch seconds at which the request's session authenticated; null when unknown. Feeds auth_time / max_age. */
   authTime?: ((req: FastifyRequest) => number | null) | undefined;
@@ -110,6 +137,12 @@ export interface OAuthDeps {
   userClaims?: ((subject: string) => UserClaims | null) | undefined;
   /** Terminates the request's session (RP-initiated logout). */
   endSession?: ((req: FastifyRequest, reply: FastifyReply) => void) | undefined;
+  /** Opaque OP session identifier for the `sid` claim; never the cookie secret. */
+  sessionId?: ((req: FastifyRequest) => string | null) | undefined;
+  /** Relying parties that received ID tokens for each session (D2). */
+  sessionParticipation?: SessionParticipation | undefined;
+  /** Single internal hook for back-/front-channel notification (tickets 4/5 consume it). */
+  onLogout?: ((ctx: LogoutContext) => void | Promise<void>) | undefined;
 }
 
 export interface UserClaims {
@@ -190,13 +223,16 @@ export function formDecode(value: string): string {
 export const CLIENT_ASSERTION_TYPE = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
 /** Algorithms accepted for private_key_jwt client assertions (RFC 7523 §2.2). */
 export const CLIENT_ASSERTION_ALGS = ['RS256', 'ES256'] as const;
+/** HMAC algorithms accepted for client_secret_jwt assertions (RFC 7523 §2.2 / RFC 7518 §3.2). */
+export const CLIENT_SECRET_JWT_ALGS = ['HS256', 'HS384', 'HS512'] as const;
 /** RFC 7523 §2.1 JWT-bearer authorization grant type. */
 export const JWT_BEARER_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:jwt-bearer';
 /** jti replay namespace for JWT-bearer assertions, prefixed per the parity card (`jwtb:`) and scoped by issuer. */
 const JWT_BEARER_JTI_PREFIX = 'jwtb:';
 
 /** A client with neither a secret nor a registered key cannot authenticate: it is public. */
-export const isPublicClient = (c: ClientRecord): boolean => c.clientSecretHash === null && c.tokenEndpointAuthMethod !== 'private_key_jwt';
+export const isPublicClient = (c: ClientRecord): boolean =>
+  c.clientSecretHash === null && c.tokenEndpointAuthMethod !== 'private_key_jwt' && c.tokenEndpointAuthMethod !== 'client_secret_jwt';
 
 function candidateKeys(client: ClientRecord, alg: string, kid: string | undefined): JWK[] {
   const kty = alg === 'ES256' ? 'EC' : 'RSA';
@@ -205,7 +241,8 @@ function candidateKeys(client: ClientRecord, alg: string, kid: string | undefine
 }
 
 /** private_key_jwt (RFC 7523 §2.2 / OIDC Core 9): every failure is the same opaque invalid_client. */
-async function authenticateByAssertion(deps: OAuthDeps, assertion: string, claimedId: string | undefined): Promise<ClientRecord> {
+async function authenticateByAssertion(deps: OAuthDeps, assertion: string, claimedId: string | undefined,
+  lookup: ClientLookup = { registered: false }): Promise<ClientRecord> {
   const invalid = new OAuthError('invalid_client', 'client authentication failed');
   let iss: unknown, alg: string, kid: string | undefined;
   try {
@@ -217,6 +254,7 @@ async function authenticateByAssertion(deps: OAuthDeps, assertion: string, claim
   if (typeof iss !== 'string' || iss === '' || (claimedId !== undefined && claimedId !== iss)) throw invalid;
   if (!(CLIENT_ASSERTION_ALGS as readonly string[]).includes(alg)) throw invalid;
   const client = await deps.store.getClient(iss);
+  lookup.registered = client !== null;
   if (!client || !client.enabled || client.tokenEndpointAuthMethod !== 'private_key_jwt') throw invalid;
   const now = deps.clock.now();
   let exp: number | undefined, jti: string | undefined;
@@ -233,6 +271,44 @@ async function authenticateByAssertion(deps: OAuthDeps, assertion: string, claim
   }
   if (exp === undefined || jti === undefined) throw invalid;
   // RFC 7523 §3 / RFC 9700: a (client, jti) pair is accepted once within the assertion's lifetime.
+  if (!await deps.store.consumeDpopJti(`cja:${createHash('sha256').update(JSON.stringify([client.clientId, jti])).digest('base64url')}`, exp, now)) throw invalid;
+  return client;
+}
+
+/**
+ * client_secret_jwt (RFC 7523 §2.2): HS{256,384,512} assertion keyed by the
+ * client's symmetric secret. Only clients registered with that method and with
+ * sealed key material are accepted; every failure is the same opaque invalid_client.
+ */
+async function authenticateByClientSecretJwt(deps: OAuthDeps, assertion: string, claimedId: string | undefined,
+  lookup: ClientLookup): Promise<ClientRecord> {
+  const invalid = new OAuthError('invalid_client', 'client authentication failed');
+  let iss: unknown, alg: string;
+  try {
+    alg = String(decodeProtectedHeader(assertion).alg);
+    const payload = JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString('utf8')) as Record<string, unknown>;
+    iss = payload.iss;
+  } catch { throw invalid; }
+  if (typeof iss !== 'string' || iss === '' || (claimedId !== undefined && claimedId !== iss)) throw invalid;
+  if (!(CLIENT_SECRET_JWT_ALGS as readonly string[]).includes(alg)) throw invalid;
+  const client = await deps.store.getClient(iss);
+  lookup.registered = client !== null;
+  if (!client || !client.enabled || client.tokenEndpointAuthMethod !== 'client_secret_jwt') throw invalid;
+  if (!deps.hmacKey || !client.clientSecretKey) throw invalid;
+  const secret = await unsealClientHmacSecret(client.clientSecretKey, client.clientId, deps.hmacKey);
+  if (secret === null) throw invalid;
+  const now = deps.clock.now();
+  let exp: number | undefined, jti: string | undefined;
+  try {
+    const { payload } = await jwtVerify(assertion, new TextEncoder().encode(secret), {
+      algorithms: [alg], issuer: client.clientId, subject: client.clientId,
+      audience: [`${deps.issuer}/oauth/token`, deps.issuer], currentDate: new Date(now * 1000),
+      requiredClaims: ['exp', 'iss', 'sub', 'aud', 'jti'],
+    });
+    if (typeof payload.jti !== 'string' || payload.jti === '' || typeof payload.exp !== 'number') throw invalid;
+    exp = payload.exp; jti = payload.jti;
+  } catch { throw invalid; }
+  // RFC 7523 §3 / RFC 9700: same (client, jti) namespace as private_key_jwt.
   if (!await deps.store.consumeDpopJti(`cja:${createHash('sha256').update(JSON.stringify([client.clientId, jti])).digest('base64url')}`, exp, now)) throw invalid;
   return client;
 }
@@ -274,7 +350,9 @@ export async function authenticateClient(deps: OAuthDeps, req: FastifyRequest, f
   }
 }
 
-let dummySecretHash: Promise<string> | undefined;
+// Precomputed once so every client-id shape performs exactly one derivation; hashing a
+// dummy secret per request would leak existence/type through response time.
+const DUMMY_SECRET_HASH = hashClientSecret('dummy-secret');
 
 /** Filled in by the credential check: whether the presented id resolved to a stored client. */
 interface ClientLookup { registered: boolean }
@@ -288,9 +366,15 @@ async function authenticateClientUnthrottled(deps: OAuthDeps, req: FastifyReques
     // RFC 6749 §2.3: one authentication method per request.
     if (req.headers.authorization !== undefined || secret !== undefined) throw new OAuthError('invalid_request', 'multiple client authentication methods');
     if (assertionType !== CLIENT_ASSERTION_TYPE || assertion === undefined) throw new OAuthError('invalid_client', 'client authentication failed');
-    return authenticateByAssertion(deps, assertion, id);
+    let alg: string | undefined;
+    try { alg = String(decodeProtectedHeader(assertion).alg); } catch { /* handled by verifier */ }
+    if (alg !== undefined && (CLIENT_SECRET_JWT_ALGS as readonly string[]).includes(alg)) {
+      return authenticateByClientSecretJwt(deps, assertion, id, lookup);
+    }
+    return authenticateByAssertion(deps, assertion, id, lookup);
   }
   const header = req.headers.authorization;
+  let mechanism: 'basic' | 'post' | 'none' = secret === undefined ? 'none' : 'post';
   if (header !== undefined) {
     const match = /^Basic ([A-Za-z0-9+/=]+)$/i.exec(header);
     if (!match) throw new OAuthError('invalid_client', 'unsupported client authentication');
@@ -302,24 +386,39 @@ async function authenticateClientUnthrottled(deps: OAuthDeps, req: FastifyReques
     if (secret !== undefined) throw new OAuthError('invalid_request', 'multiple client authentication methods');
     id = headerId;
     secret = formDecode(decoded.slice(sep + 1));
+    mechanism = 'basic';
   }
   const invalid = new OAuthError('invalid_client', 'client authentication failed');
   if (!id) throw invalid;
   const client = await deps.store.getClient(id);
   lookup.registered = client !== null;
-  if (!client || !client.enabled) {
-    // Equalise work so response timing does not reveal which client ids exist.
-    dummySecretHash ??= hashClientSecret('dummy-secret');
-    await verifyClientSecret(secret ?? '', await dummySecretHash);
-    throw invalid;
-  }
-  if (client.tokenEndpointAuthMethod === 'private_key_jwt') throw invalid; // must present an assertion
-  if (client.clientSecretHash === null) {
-    if (secret) throw invalid; // public clients never authenticate with a secret
-    return client;
-  }
-  if (!secret || !(await verifyClientSecret(secret, client.clientSecretHash))) throw invalid;
-  return client;
+  // RFC 7591 §2: honour the registered method. Clients written directly to the store have
+  // no method, so they keep accepting either secret transport for compatibility.
+  const registered = client?.tokenEndpointAuthMethod ?? undefined;
+  // Clients written directly to the store have no registered method: secrets may travel by
+  // Basic or body when a hash exists; a client with no hash is an implicitly public client.
+  const effectiveMethod = registered ?? (client?.clientSecretHash === null ? 'none' : undefined);
+  const methodOk = effectiveMethod === undefined
+    ? mechanism === 'basic' || mechanism === 'post'
+    : effectiveMethod === 'client_secret_basic' ? mechanism === 'basic'
+      : effectiveMethod === 'client_secret_post' ? mechanism === 'post'
+        : effectiveMethod === 'none' ? mechanism === 'none'
+          : false; // private_key_jwt authenticates by assertion, handled above
+  // RFC 7591 §2 / RFC 9700 §2.3: `none` is only coherent for a public client. A record
+  // with method `none` but a stored secret hash is inconsistent (embedders can write
+  // ClientRecords straight to the store); never let it authenticate on client_id alone.
+  const noneMethodValid = client?.clientSecretHash === null;
+  const usable = client !== null && client.enabled && methodOk
+    && (effectiveMethod === 'none' ? noneMethodValid : (client.clientSecretHash !== null
+      && client.tokenEndpointAuthMethod !== 'private_key_jwt' && client.tokenEndpointAuthMethod !== 'client_secret_jwt'));
+  // Public clients registered as `none` authenticate by client_id alone; they still pay the
+  // same single derivation against the dummy hash as every other request shape.
+  const targetHash = usable && effectiveMethod !== 'none' ? client!.clientSecretHash! : await DUMMY_SECRET_HASH;
+  // Exactly one derivation for every client-id shape: unknown ids, public clients and
+  // assertion-based clients all verify against the same precomputed synthetic hash.
+  const verified = await verifyClientSecret(secret ?? 'dummy-secret', targetHash);
+  if (!usable || !verified) throw invalid;
+  return client!;
 }
 
 export function bearerToken(req: FastifyRequest): string | undefined {
@@ -594,7 +693,7 @@ export function registerOAuthRoutes(
     };
   };
 
-  app.get('/oauth/authorize', async (req, reply) => {
+  app.get('/oauth/authorize', { config: { rateLimit: AUTHORIZE_RATE_LIMIT } }, async (req, reply) => {
     let params = new URL(req.url, 'http://localhost').searchParams;
     // Until client and redirect_uri are trusted, errors are shown to the user agent and never redirected.
     rejectDuplicates(params);
@@ -643,8 +742,43 @@ export function registerOAuthRoutes(
       throw new OAuthError('invalid_request', 'unknown client or unregistered redirect_uri');
     }
 
+    // RFC 9101: resolve the request object before trusting any authorization parameter.
+    const requestObject = single(params, 'request');
+    const requiredSigned = deps.requireSignedRequestObject === true || client.requireSignedRequestObject === true;
+    if (requestObject !== undefined && requiredSigned) {
+      let alg: string | undefined;
+      try { alg = decodeProtectedHeader(requestObject).alg; } catch { alg = undefined; }
+      if (alg !== 'RS256' && alg !== 'ES256') throw new OAuthError('invalid_request', 'a signed request object is required');
+    }
+    let effectiveRedirectUri = redirectUri;
+    if (requestObject !== undefined) {
+      const claims = await verifyJar(requestObject, client, `${deps.issuer}/oauth/authorize`, deps.clock.now());
+      params = mergeJarParams(params, claims, client);
+      const effectiveRedirect = single(params, 'redirect_uri');
+      if (effectiveRedirect !== undefined && !redirectUriMatches(client.redirectUris, effectiveRedirect)) {
+        throw new OAuthError('invalid_request', 'JAR redirect_uri is not registered for this client');
+      }
+      if (effectiveRedirect !== undefined) effectiveRedirectUri = effectiveRedirect;
+    } else if (requiredSigned) {
+      throw new OAuthError('invalid_request', 'request object is required for this client');
+    }
+
     const state = single(params, 'state');
-    const fail = (error: string) => redirectTo(reply, redirectUri, { error, state, iss: deps.issuer });
+    const fail = (error: string) => redirectTo(reply, effectiveRedirectUri, { error, state, iss: deps.issuer });
+
+    // RFC 9396 §5: the client's redirect_uri is already validated above, so
+    // report invalid authorization_details through the redirect rather than a
+    // bare JSON error.
+    let authorizationDetails: ReturnType<typeof parseAuthorizationDetails>;
+    try {
+      authorizationDetails = parseAuthorizationDetails(
+        single(params, 'authorization_details'),
+        client.authorizationDetailsTypesSupported ?? deps.authorizationDetailsTypesSupported ?? [],
+      );
+    } catch (err) {
+      if (err instanceof OAuthError && err.code === 'invalid_authorization_details') return fail('invalid_authorization_details');
+      throw err;
+    }
 
     // RFC 6749 §4.1.2.1: a missing response_type is invalid_request; a present but unsupported
     // value (e.g. the implicit `token`) is unsupported_response_type.
@@ -664,19 +798,28 @@ export function registerOAuthRoutes(
     const maxAgeRaw = single(params, 'max_age');
     if (maxAgeRaw !== undefined && !/^\d+$/.test(maxAgeRaw)) return fail('invalid_request');
     const maxAge = maxAgeRaw === undefined ? null : Number(maxAgeRaw);
+    // A post-login replay carries a marker (not the numeric max_age) when the
+    // original request asked for max_age. OIDC Core 2 still requires auth_time
+    // on the ID token, but the fresh session must not be re-checked for age.
+    const maxAgeReplay = deps.loginPath !== undefined && single(params, MAX_AGE_REPLAY_MARKER) === '1';
 
     let subject = deps.authenticate ? await deps.authenticate(req) : null;
     const authTime = subject && deps.authTime ? deps.authTime(req) : null;
-    // OIDC Core 3.1.2.1: prompt=login or a session older than max_age (or of unknown age) must re-authenticate.
-    // A login completed within REAUTH_GRACE_SECONDS counts as fresh so the post-login redirect does not loop.
+    // OIDC Core 3.1.2.1: prompt=login always forces a new authentication; a
+    // session older than max_age (or of unknown age) is stale. One-shot params
+    // are stripped from the post-login replay URL by the test login, so no
+    // grace window is needed here — a fresh session is not evidence that the
+    // user just re-authenticated for *this* request.
     const age = authTime === null ? null : deps.clock.now() - authTime;
-    const needsFresh = prompt.includes('login') || maxAge !== null;
-    const limit = (prompt.includes('login') ? 0 : maxAge ?? 0) + (needsFresh ? REAUTH_GRACE_SECONDS : 0);
-    if (subject && needsFresh && (age === null || age > limit)) subject = null;
+    if (subject && prompt.includes('login')) subject = null;
+    if (subject && maxAge !== null && (age === null || age > maxAge)) subject = null;
     if (!subject) {
       // prompt=none forbids any interactive login (OIDC Core 3.1.2.1).
       if (prompt.includes('none')) return fail('login_required');
-      if (deps.loginPath !== undefined) return reply.status(302).header('location', deps.loginPath).send();
+      if (deps.loginPath !== undefined) {
+        deps.rememberLoginRequest?.(req, reply);
+        return reply.status(302).header('location', deps.loginPath).send();
+      }
       return fail('access_denied');
     }
     // Consent is mandatory for every authorization_code request. The embedder
@@ -703,17 +846,20 @@ export function registerOAuthRoutes(
     await deps.store.saveAuthorizationCode({
       codeHash: sha256Hex(code),
       clientId: client.clientId,
-      redirectUri,
+      redirectUri: effectiveRedirectUri,
       subject,
       scope: requested.join(' '),
       codeChallenge: challenge,
       expiresAt: deps.clock.now() + CODE_TTL_SECONDS,
       consumedAt: null,
       nonce,
-      // auth_time is claimed when max_age was requested (OIDC Core 2).
-      authTime: maxAge !== null ? authTime : null,
+      // auth_time is REQUIRED when max_age was requested, including on the
+      // post-login replay where the numeric max_age has been stripped.
+      authTime: maxAge !== null || maxAgeReplay ? authTime : null,
+      authorizationDetails,
+      sid: deps.sessionId?.(req) ?? null,
     });
-    return redirectTo(reply, redirectUri, { code, state, iss: deps.issuer });
+    return redirectTo(reply, effectiveRedirectUri, { code, state, iss: deps.issuer });
   });
 
   // RFC 9449 §8.2: hand the client the current nonce on every successful DPoP response so it can stay ahead of rotation.
@@ -788,6 +934,7 @@ export function registerOAuthRoutes(
           jti: atJti,
         };
         if (scopes !== '') claims.scope = scopes;
+        if (record.authorizationDetails) claims.authorization_details = record.authorizationDetails;
         if (jkt) claims.cnf = { jkt };
         const accessToken = await deps.signer.sign(claims);
 
@@ -802,6 +949,7 @@ export function registerOAuthRoutes(
           token_type: jkt ? 'DPoP' : 'Bearer',
           expires_in: ACCESS_TOKEN_TTL_SECONDS,
           ...(scopes !== '' ? { scope: scopes } : {}),
+          ...(record.authorizationDetails ? { authorization_details: record.authorizationDetails } : {}),
         };
 
         // ID token for openid
@@ -816,6 +964,10 @@ export function registerOAuthRoutes(
           };
           if (record.nonce) idClaims.nonce = record.nonce;
           if (record.authTime !== null) idClaims.auth_time = record.authTime;
+          if (record.sid) {
+            idClaims.sid = record.sid;
+            await deps.sessionParticipation?.record(record.sid, client.clientId);
+          }
           body.id_token = await deps.signer.sign(idClaims);
         }
 
@@ -828,6 +980,8 @@ export function registerOAuthRoutes(
             scope: scopes, expiresAt: iat + refreshTtl,
             family: record.codeHash, // each auth code starts a new family, which doubles as the grant id
             parentJti: null, revokedByReplayAt: null, revokedAt: null, dpopJkt: jkt,
+            authorizationDetails: record.authorizationDetails,
+            sid: record.sid,
           });
           body.refresh_token = rtValue;
         }
@@ -925,6 +1079,27 @@ export function registerOAuthRoutes(
         const scopesList = allowedScope ? allowedScope.split(' ') : [];
         const includesOpenid = scopesList.includes('openid');
 
+        const newRtValue = deps.random.token(24);
+        const newRtId = refreshTokenId(newRtValue);
+        await tx.saveRefreshToken({
+          jti: newRtId, clientId: client.clientId, subject: consumed.subject,
+          scope: allowedScope, expiresAt: iat + refreshTtl,
+          family: consumed.family,
+          parentJti: consumed.jti,
+          revokedByReplayAt: null, revokedAt: null, dpopJkt: jkt,
+          authorizationDetails: consumed.authorizationDetails,
+          sid: consumed.sid,
+        });
+
+        // Rotation vs. replay race: a concurrent replay may revoke the family after the parent
+        // was consumed but before its replacement existed, missing it in the cascade. Revocation
+        // always marks the consumed parent, so a revoked parent here means we lost the race:
+        // kill the replacement and fail closed without issuing any token.
+        if (!(await tx.getRefreshToken(consumed.jti, deps.clock.now()))) {
+          await tx.revokeRefreshToken(newRtId, deps.clock.now());
+          return { error: new OAuthError('invalid_grant', 'refresh token is invalid, expired or already used') };
+        }
+
         const atJti = deps.random.token(16);
         const claims: Record<string, unknown> = {
           iss: deps.issuer,
@@ -937,6 +1112,7 @@ export function registerOAuthRoutes(
         };
         if (allowedScope) claims.scope = allowedScope;
         if (jkt) claims.cnf = { jkt };
+        if (consumed.authorizationDetails) claims.authorization_details = consumed.authorizationDetails;
         const accessToken = await deps.signer.sign(claims);
 
         await tx.saveAccessToken({
@@ -945,22 +1121,13 @@ export function registerOAuthRoutes(
           grant: consumed.family,
         });
 
-        const newRtValue = deps.random.token(24);
-        const newRtId = refreshTokenId(newRtValue);
-        await tx.saveRefreshToken({
-          jti: newRtId, clientId: client.clientId, subject: consumed.subject,
-          scope: allowedScope, expiresAt: iat + refreshTtl,
-          family: consumed.family,
-          parentJti: consumed.jti,
-          revokedByReplayAt: null, revokedAt: null, dpopJkt: jkt,
-        });
-
         const body: Record<string, unknown> = {
           access_token: accessToken,
           token_type: jkt ? 'DPoP' : 'Bearer',
           expires_in: ACCESS_TOKEN_TTL_SECONDS,
           refresh_token: newRtValue,
           ...(allowedScope ? { scope: allowedScope } : {}),
+          ...(consumed.authorizationDetails ? { authorization_details: consumed.authorizationDetails } : {}),
         };
 
         if (includesOpenid) {
@@ -968,6 +1135,10 @@ export function registerOAuthRoutes(
             iss: deps.issuer, sub: consumed.subject, aud: client.clientId,
             iat, exp: iat + ACCESS_TOKEN_TTL_SECONDS, jti: deps.random.token(16),
           };
+          if (consumed.sid) {
+            idClaims.sid = consumed.sid;
+            await deps.sessionParticipation?.record(consumed.sid, client.clientId);
+          }
           body.id_token = await deps.signer.sign(idClaims);
         }
         return { body };
@@ -1071,6 +1242,9 @@ export function registerOAuthRoutes(
     let client: ClientRecord;
     try {
       client = await authenticateClient(deps, req, form);
+      // RFC 7662 §2.1: introspection discloses token metadata, so a caller that proved
+      // no credential must not be able to use it. Revocation (RFC 7009) is unaffected.
+      if (isPublicClient(client)) throw new OAuthError('invalid_client', 'introspection requires client authentication');
     } catch {
       throw new OAuthError('invalid_client', 'introspection requires client authentication');
     }
@@ -1103,6 +1277,7 @@ export function registerOAuthRoutes(
             iat: typeof decoded.iat === 'number' ? decoded.iat : undefined,
             jti: stored.jti,
             sub: stored.subject,
+            ...(decoded.authorization_details !== undefined ? { authorization_details: decoded.authorization_details } : {}),
           };
         }
       }
@@ -1123,6 +1298,17 @@ export function registerOAuthRoutes(
     issuer: deps.issuer,
     authorization_endpoint: `${deps.issuer}/oauth/authorize`,
     token_endpoint: `${deps.issuer}/oauth/token`,
+    end_session_endpoint: `${deps.issuer}/oauth/logout`,
+    // OIDC Back-Channel Logout 1.0 (T-LOGOUT D1/D6). Advertise only what the
+    // host actually wired: an unwired onLogout would promise delivery that never
+    // happens, and without a sid source ID tokens carry no `sid`, so the
+    // session_supported claim would be false. Omit the keys rather than emit false.
+    ...(deps.onLogout !== undefined ? { backchannel_logout_supported: true } : {}),
+    ...(deps.onLogout !== undefined && deps.sessionId !== undefined ? { backchannel_logout_session_supported: true } : {}),
+    // OIDC Front-Channel Logout 1.0 (ticket 5): rendering needs the session
+    // participation set; sending `sid` additionally needs a session id source.
+    ...(deps.sessionParticipation !== undefined ? { frontchannel_logout_supported: true } : {}),
+    ...(deps.sessionParticipation !== undefined && deps.sessionId !== undefined ? { frontchannel_logout_session_supported: true } : {}),
     jwks_uri: `${deps.issuer}/.well-known/jwks.json`,
     userinfo_endpoint: `${deps.issuer}/oauth/userinfo`,
     revocation_endpoint: `${deps.issuer}/oauth/revoke`,
@@ -1133,8 +1319,13 @@ export function registerOAuthRoutes(
     scopes_supported: ['openid', 'profile', 'email'],
     response_types_supported: ['code'],
     grant_types_supported: ['authorization_code', 'refresh_token', 'client_credentials', 'urn:ietf:params:oauth:grant-type:device_code', 'urn:ietf:params:oauth:grant-type:jwt-bearer', TOKEN_EXCHANGE_GRANT_TYPE],
-    token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post', 'private_key_jwt', 'none'],
-    token_endpoint_auth_signing_alg_values_supported: [...CLIENT_ASSERTION_ALGS],
+    token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post', 'client_secret_jwt', 'private_key_jwt', 'none'],
+    token_endpoint_auth_signing_alg_values_supported: [...CLIENT_ASSERTION_ALGS, ...CLIENT_SECRET_JWT_ALGS],
+    request_parameter_supported: true,
+    request_object_signing_alg_values_supported: [...REQUEST_OBJECT_SIGNING_ALGS],
+    request_uri_parameter_supported: true,
+    require_signed_request_object: deps.requireSignedRequestObject === true,
+    authorization_details_types_supported: [...(deps.authorizationDetailsTypesSupported ?? [])],
     code_challenge_methods_supported: ['S256'],
     subject_types_supported: ['public'],
     id_token_signing_alg_values_supported: ['ES256'],
@@ -1215,13 +1406,101 @@ export function registerOAuthRoutes(
     if (payload.client_id !== undefined || typeof payload.sub !== 'string') {
       throw new OAuthError('invalid_request', 'id_token_hint is not a valid ID token');
     }
-    const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
-    for (const a of audiences) {
+    const audienceIds: string[] = [];
+    for (const a of Array.isArray(payload.aud) ? payload.aud : [payload.aud]) {
       if (typeof a !== 'string' || !(await clientEnabled(deps, a))) {
         throw new OAuthError('invalid_request', 'id_token_hint audience is not a registered client');
       }
+      audienceIds.push(a);
     }
+    const clientId = single(params, 'client_id');
+    if (clientId !== undefined && !audienceIds.includes(clientId)) {
+      throw new OAuthError('invalid_request', 'client_id is not an audience of id_token_hint');
+    }
+    const postLogoutRedirectUri = single(params, 'post_logout_redirect_uri');
+    const state = single(params, 'state');
+
+    // D3: an exact match only against the postLogoutRedirectUris of the hint's
+    // audience client(s) (or the client_id client). No redirect_uris fallback.
+    // Validate shape and registration before ending the session: an error response
+    // is never a redirect and must not terminate the session (RPINIT-2).
+    let redirectTarget: string | undefined;
+    if (postLogoutRedirectUri !== undefined) {
+      const reason = logoutUriError(postLogoutRedirectUri);
+      if (reason !== null) throw new OAuthError('invalid_request', `invalid post_logout_redirect_uri: ${reason}`);
+      const redirectClients = clientId !== undefined ? [clientId] : audienceIds;
+      let registered = false;
+      for (const id of redirectClients) {
+        const client = await deps.store.getClient(id);
+        if (client?.postLogoutRedirectUris?.includes(postLogoutRedirectUri) === true) {
+          registered = true;
+          break;
+        }
+      }
+      if (!registered) throw new OAuthError('invalid_request', 'unregistered post_logout_redirect_uri');
+      const target = new URL(postLogoutRedirectUri);
+      if (state !== undefined) target.searchParams.set('state', state);
+      redirectTarget = target.toString();
+    }
+
+    // D5: resolve the ending session's facts BEFORE endSession terminates it —
+    // conformance endSession deletes the session entry, so sessionId()/authenticate()
+    // return null afterwards. The live session is authoritative over a stale
+    // id_token_hint: a hint may come from an older session while the browser has
+    // since re-authenticated, and tickets 4/5 must notify the session that ends.
+    // Without a live session (RP logout from a different device), fall back to the hint.
+    const liveSid = deps.sessionId?.(req) ?? null;
+    const liveSub = deps.authenticate ? await deps.authenticate(req) : null;
+    const sid = liveSid ?? (typeof payload.sid === 'string' ? payload.sid : null);
+    const sub = liveSub ?? payload.sub;
+    const clients = sid !== null && deps.sessionParticipation !== undefined
+      ? await deps.sessionParticipation.clientsFor(sid)
+      : [];
+
     deps.endSession?.(req, reply);
+    // The notification hook is best-effort: a throwing consumer must not turn a
+    // completed logout into a 500 or skip clearing the ended session's participation.
+    // It is awaited so that cleanup cannot race delivery; each back-channel POST is
+    // bounded (<=5s, parallel), so a slow RP delays the response by at most that
+    // bound and can never change its status.
+    if (deps.onLogout !== undefined) {
+      try {
+        await deps.onLogout({ sid, sub, clients });
+      } catch {
+        // Tickets 4/5 own delivery; logout itself succeeds regardless of hook failure.
+      }
+    }
+    if (sid !== null) await deps.sessionParticipation?.end(sid);
+
+    // Ticket 5 (D2): one front-channel iframe per client that received an ID
+    // token in the ending session AND registered a frontchannel_logout_uri.
+    // The redirect target was validated above, before the session ended, so an
+    // unregistered or malformed URI can never reach this page.
+    if (clients.length > 0) {
+      const records = await Promise.all(clients.map((id) => deps.store.getClient(id)));
+      const frontchannelClients = records.filter(
+        (c): c is ClientRecord => c != null && c.enabled === true
+          && typeof c.frontchannelLogoutUri === 'string' && c.frontchannelLogoutUri !== '',
+      );
+      if (frontchannelClients.length > 0) {
+        const page = buildFrontchannelLogoutPage({
+          issuer: deps.issuer,
+          sid,
+          nonce: deps.random.token(16),
+          clients: frontchannelClients,
+          ...(redirectTarget !== undefined ? { redirectTarget } : {}),
+        });
+        return reply
+          .status(200)
+          .header('content-type', 'text/html; charset=utf-8')
+          .header('cache-control', page.cacheControl)
+          .header('content-security-policy', page.contentSecurityPolicy)
+          .send(page.body);
+      }
+    }
+    if (redirectTarget !== undefined) {
+      return reply.status(302).header('location', redirectTarget).send();
+    }
     return reply.status(200).header('content-type', 'text/plain; charset=utf-8').send('logged out');
   });
 }

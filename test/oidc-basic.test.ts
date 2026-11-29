@@ -89,11 +89,14 @@ test('max_age with a stale session re-authenticates; prompt=none yields login_re
   assert.equal(loc.searchParams.get('state'), 'st');
 });
 
-test('prompt=login forces re-authentication of an old session; a fresh login is accepted', async () => {
+test('prompt=login always forces re-authentication, even for a fresh session', async () => {
   const old = await setup({ authTime: 1_000_000 - 100 });
   assert.equal(new URL((await authorize(old, { prompt: 'login' })).headers.location as string).searchParams.get('error'), 'access_denied');
+  // No grace window: a session established moments ago is not a new
+  // authentication for this request. The conformance test-login replays an
+  // authorize URL with one-shot prompts stripped instead (see sut-startup).
   const fresh = await setup();
-  assert.ok(new URL((await authorize(fresh, { prompt: 'login' })).headers.location as string).searchParams.get('code'));
+  assert.equal(new URL((await authorize(fresh, { prompt: 'login' })).headers.location as string).searchParams.get('error'), 'access_denied');
 });
 
 test('prompt=none combined with another value and a malformed max_age are invalid_request', async () => {
