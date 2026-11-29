@@ -10,7 +10,9 @@ export async function createJoseSigner(pem: string, kid: string): Promise<Signer
   const publicJwk = await exportJWK(createPublicKey(createPrivateKey(pem)));
   const jwks: Jwks = { keys: [{ ...publicJwk, kid, alg: ALG, use: 'sig' }] };
   return {
-    sign: (claims, header) => new SignJWT(claims).setProtectedHeader({ alg: ALG, kid, typ: header?.typ ?? 'JWT' }).sign(privateKey),
+    sign: (claims, options) => new SignJWT(claims)
+      .setProtectedHeader({ alg: ALG, kid, typ: options?.typ ?? 'JWT' })
+      .sign(privateKey),
     publicJwks: async () => jwks,
   };
 }

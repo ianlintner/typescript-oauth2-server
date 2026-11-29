@@ -71,6 +71,12 @@ export interface NetGuardOptions {
   resolver?: HostResolver;
   /** Test-only: permit non-public addresses at fetch time. Never reachable from configuration. */
   allowPrivate?: boolean;
+  /**
+   * Permit only loopback addresses. Conformance mode enables this so the
+   * contract's loopback JWKS/back-channel receivers are reachable; it never
+   * opens RFC1918, link-local or other private space.
+   */
+  allowLoopback?: boolean;
 }
 
 let guard: NetGuardOptions = {};
@@ -80,6 +86,12 @@ export function setNetGuard(opts: NetGuardOptions = {}): void {
   guard = opts;
 }
 
+/** True only for an IP address that is a loopback literal (v4 or v6). */
+export function isLoopbackAddress(address: string): boolean {
+  const a = bare(address);
+  return a === '127.0.0.1' || a === '::1' || embeddedV4(a) === '127.0.0.1';
+}
+
 /**
  * Throw unless every address the host resolves to is public. The error is deliberately
  * generic: it must not reveal which range was hit.
@@ -87,5 +99,6 @@ export function setNetGuard(opts: NetGuardOptions = {}): void {
 export async function assertPublicHost(host: string): Promise<void> {
   if (guard.allowPrivate === true) return;
   const ips = await parseHostToIps(host, guard.resolver ?? defaultResolver);
-  if (ips.length === 0 || !ips.every(isPublicAddress)) throw new Error('JWKS endpoint not permitted');
+  const loopbackOnly = guard.allowLoopback === true && ips.length > 0 && ips.every(isLoopbackAddress);
+  if (ips.length === 0 || (!loopbackOnly && !ips.every(isPublicAddress))) throw new Error('JWKS endpoint not permitted');
 }
