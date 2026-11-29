@@ -5,6 +5,7 @@ import { decodeProtectedHeader, importJWK, jwtVerify, type JWK } from 'jose';
 import { hashClientSecret, unsealClientHmacSecret, verifyClientSecret } from './client-auth.js';
 import { DPOP_SIGNING_ALGS, issueDpopNonce, validateDpopProof, type DpopNonceConfig } from './dpop.js';
 import { OAuthError } from './errors.js';
+import { buildFrontchannelLogoutPage } from './frontchannel-logout.js';
 import { ASSERTION_ALGS, candidateKeys as jwksCandidateKeys, fetchJwks } from './jwks.js';
 import { parseAuthorizationDetails, mergeJarParams, REQUEST_OBJECT_SIGNING_ALGS, verifyJar } from './jar-rar.js';
 import { logoutUriError, redirectUriMatches } from './redirect-uri.js';
@@ -1220,6 +1221,10 @@ export function registerOAuthRoutes(
     // session_supported claim would be false. Omit the keys rather than emit false.
     ...(deps.onLogout !== undefined ? { backchannel_logout_supported: true } : {}),
     ...(deps.onLogout !== undefined && deps.sessionId !== undefined ? { backchannel_logout_session_supported: true } : {}),
+    // OIDC Front-Channel Logout 1.0 (ticket 5): rendering needs the session
+    // participation set; sending `sid` additionally needs a session id source.
+    ...(deps.sessionParticipation !== undefined ? { frontchannel_logout_supported: true } : {}),
+    ...(deps.sessionParticipation !== undefined && deps.sessionId !== undefined ? { frontchannel_logout_session_supported: true } : {}),
     jwks_uri: `${deps.issuer}/.well-known/jwks.json`,
     userinfo_endpoint: `${deps.issuer}/oauth/userinfo`,
     revocation_endpoint: `${deps.issuer}/oauth/revoke`,
@@ -1382,6 +1387,33 @@ export function registerOAuthRoutes(
       }
     }
     if (sid !== null) await deps.sessionParticipation?.end(sid);
+
+    // Ticket 5 (D2): one front-channel iframe per client that received an ID
+    // token in the ending session AND registered a frontchannel_logout_uri.
+    // The redirect target was validated above, before the session ended, so an
+    // unregistered or malformed URI can never reach this page.
+    if (clients.length > 0) {
+      const records = await Promise.all(clients.map((id) => deps.store.getClient(id)));
+      const frontchannelClients = records.filter(
+        (c): c is ClientRecord => c != null && c.enabled === true
+          && typeof c.frontchannelLogoutUri === 'string' && c.frontchannelLogoutUri !== '',
+      );
+      if (frontchannelClients.length > 0) {
+        const page = buildFrontchannelLogoutPage({
+          issuer: deps.issuer,
+          sid,
+          nonce: deps.random.token(16),
+          clients: frontchannelClients,
+          ...(redirectTarget !== undefined ? { redirectTarget } : {}),
+        });
+        return reply
+          .status(200)
+          .header('content-type', 'text/html; charset=utf-8')
+          .header('cache-control', page.cacheControl)
+          .header('content-security-policy', page.contentSecurityPolicy)
+          .send(page.body);
+      }
+    }
     if (redirectTarget !== undefined) {
       return reply.status(302).header('location', redirectTarget).send();
     }
