@@ -1214,6 +1214,12 @@ export function registerOAuthRoutes(
     authorization_endpoint: `${deps.issuer}/oauth/authorize`,
     token_endpoint: `${deps.issuer}/oauth/token`,
     end_session_endpoint: `${deps.issuer}/oauth/logout`,
+    // OIDC Back-Channel Logout 1.0 (T-LOGOUT D1/D6). Advertise only what the
+    // host actually wired: an unwired onLogout would promise delivery that never
+    // happens, and without a sid source ID tokens carry no `sid`, so the
+    // session_supported claim would be false. Omit the keys rather than emit false.
+    ...(deps.onLogout !== undefined ? { backchannel_logout_supported: true } : {}),
+    ...(deps.onLogout !== undefined && deps.sessionId !== undefined ? { backchannel_logout_session_supported: true } : {}),
     jwks_uri: `${deps.issuer}/.well-known/jwks.json`,
     userinfo_endpoint: `${deps.issuer}/oauth/userinfo`,
     revocation_endpoint: `${deps.issuer}/oauth/revoke`,
@@ -1365,6 +1371,9 @@ export function registerOAuthRoutes(
     deps.endSession?.(req, reply);
     // The notification hook is best-effort: a throwing consumer must not turn a
     // completed logout into a 500 or skip clearing the ended session's participation.
+    // It is awaited so that cleanup cannot race delivery; each back-channel POST is
+    // bounded (<=5s, parallel), so a slow RP delays the response by at most that
+    // bound and can never change its status.
     if (deps.onLogout !== undefined) {
       try {
         await deps.onLogout({ sid, sub, clients });

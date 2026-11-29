@@ -12,8 +12,13 @@ export interface Jwks {
   keys: Array<Record<string, unknown>>;
 }
 
+export interface SignOptions {
+  /** JOSE protected-header `typ`. Defaults to `JWT` so existing tokens are unchanged. */
+  typ?: string;
+}
+
 export interface Signer {
-  sign(claims: Record<string, unknown>): Promise<string>;
+  sign(claims: Record<string, unknown>, options?: SignOptions): Promise<string>;
   publicJwks(): Promise<Jwks>;
 }
 
