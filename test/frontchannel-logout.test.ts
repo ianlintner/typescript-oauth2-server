@@ -23,17 +23,26 @@ function client(uri: string | null, sessionRequired = true): FrontchannelPageCli
   return { frontchannelLogoutUri: uri, frontchannelLogoutSessionRequired: sessionRequired };
 }
 
+const HTML_ENTITIES: Record<string, string> = {
+  '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'",
+};
+
 function iframeSrcs(html: string): string[] {
   // Match the contract's frontchannel-capture helper: entity-decode the
-  // attribute value before parsing it as a URL.
+  // attribute value once before parsing it as a URL. A single regex pass with
+  // a lookup callback avoids chained replacements feeding '&' into each other
+  // (CodeQL js/double-escaping) and preserves literal `&lt;`-style text.
   return [...html.matchAll(/<iframe\b[^>]*\bsrc\s*=\s*"([^"]*)"/gi)].map(
-    (m) => m[1]!
-      .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-      .replace(/&quot;/g, '"').replace(/&#39;/g, "'"),
+    (m) => m[1]!.replace(/&(?:amp|lt|gt|quot|#39);/g, (entity) => HTML_ENTITIES[entity]!),
   );
 }
 
 // -- pure page builder -------------------------------------------------------
+
+test('iframeSrcs decodes HTML entities exactly once (no double unescape)', () => {
+  const html = '<iframe src="http://127.0.0.1:8099/fc?x=&amp;lt;tag&amp;gt;"></iframe>';
+  assert.deepEqual(iframeSrcs(html), ['http://127.0.0.1:8099/fc?x=&lt;tag&gt;']);
+});
 
 test('buildFrontchannelLogoutPage renders one hidden iframe per client with iss and sid query params', () => {
   const page = buildFrontchannelLogoutPage({
