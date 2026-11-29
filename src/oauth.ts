@@ -7,7 +7,8 @@ import { DPOP_SIGNING_ALGS, issueDpopNonce, validateDpopProof, type DpopNonceCon
 import { OAuthError } from './errors.js';
 import { ASSERTION_ALGS, candidateKeys as jwksCandidateKeys, fetchJwks } from './jwks.js';
 import { parseAuthorizationDetails, mergeJarParams, REQUEST_OBJECT_SIGNING_ALGS, verifyJar } from './jar-rar.js';
-import { redirectUriMatches } from './redirect-uri.js';
+import { logoutUriError, redirectUriMatches } from './redirect-uri.js';
+import type { LogoutContext, SessionParticipation } from './session.js';
 import { TOKEN_EXCHANGE_GRANT_TYPE, tokenExchangeGrant } from './token-exchange.js';
 import type { ClientRecord, Clock, Random, Signer, Store, TrustedIssuerRecord } from './ports.js';
 import { failureKey, resolveThrottle, tooManyRequests, type ThrottleConfig } from './throttle.js';
@@ -72,6 +73,12 @@ export interface OAuthDeps {
   userClaims?: ((subject: string) => UserClaims | null) | undefined;
   /** Terminates the request's session (RP-initiated logout). */
   endSession?: ((req: FastifyRequest, reply: FastifyReply) => void) | undefined;
+  /** Opaque OP session identifier for the `sid` claim; never the cookie secret. */
+  sessionId?: ((req: FastifyRequest) => string | null) | undefined;
+  /** Relying parties that received ID tokens for each session (D2). */
+  sessionParticipation?: SessionParticipation | undefined;
+  /** Single internal hook for back-/front-channel notification (tickets 4/5 consume it). */
+  onLogout?: ((ctx: LogoutContext) => void | Promise<void>) | undefined;
 }
 
 export interface UserClaims {
@@ -279,7 +286,9 @@ export async function authenticateClient(deps: OAuthDeps, req: FastifyRequest, f
   }
 }
 
-let dummySecretHash: Promise<string> | undefined;
+// Precomputed once so every client-id shape performs exactly one derivation; hashing a
+// dummy secret per request would leak existence/type through response time.
+const DUMMY_SECRET_HASH = hashClientSecret('dummy-secret');
 
 /** Filled in by the credential check: whether the presented id resolved to a stored client. */
 interface ClientLookup { registered: boolean }
@@ -301,6 +310,7 @@ async function authenticateClientUnthrottled(deps: OAuthDeps, req: FastifyReques
     return authenticateByAssertion(deps, assertion, id, lookup);
   }
   const header = req.headers.authorization;
+  let mechanism: 'basic' | 'post' | 'none' = secret === undefined ? 'none' : 'post';
   if (header !== undefined) {
     const match = /^Basic ([A-Za-z0-9+/=]+)$/i.exec(header);
     if (!match) throw new OAuthError('invalid_client', 'unsupported client authentication');
@@ -312,24 +322,39 @@ async function authenticateClientUnthrottled(deps: OAuthDeps, req: FastifyReques
     if (secret !== undefined) throw new OAuthError('invalid_request', 'multiple client authentication methods');
     id = headerId;
     secret = formDecode(decoded.slice(sep + 1));
+    mechanism = 'basic';
   }
   const invalid = new OAuthError('invalid_client', 'client authentication failed');
   if (!id) throw invalid;
   const client = await deps.store.getClient(id);
   lookup.registered = client !== null;
-  if (!client || !client.enabled) {
-    // Equalise work so response timing does not reveal which client ids exist.
-    dummySecretHash ??= hashClientSecret('dummy-secret');
-    await verifyClientSecret(secret ?? '', await dummySecretHash);
-    throw invalid;
-  }
-  if (client.tokenEndpointAuthMethod === 'private_key_jwt' || client.tokenEndpointAuthMethod === 'client_secret_jwt') throw invalid; // must present an assertion
-  if (client.clientSecretHash === null) {
-    if (secret) throw invalid; // public clients never authenticate with a secret
-    return client;
-  }
-  if (!secret || !(await verifyClientSecret(secret, client.clientSecretHash))) throw invalid;
-  return client;
+  // RFC 7591 §2: honour the registered method. Clients written directly to the store have
+  // no method, so they keep accepting either secret transport for compatibility.
+  const registered = client?.tokenEndpointAuthMethod ?? undefined;
+  // Clients written directly to the store have no registered method: secrets may travel by
+  // Basic or body when a hash exists; a client with no hash is an implicitly public client.
+  const effectiveMethod = registered ?? (client?.clientSecretHash === null ? 'none' : undefined);
+  const methodOk = effectiveMethod === undefined
+    ? mechanism === 'basic' || mechanism === 'post'
+    : effectiveMethod === 'client_secret_basic' ? mechanism === 'basic'
+      : effectiveMethod === 'client_secret_post' ? mechanism === 'post'
+        : effectiveMethod === 'none' ? mechanism === 'none'
+          : false; // private_key_jwt authenticates by assertion, handled above
+  // RFC 7591 §2 / RFC 9700 §2.3: `none` is only coherent for a public client. A record
+  // with method `none` but a stored secret hash is inconsistent (embedders can write
+  // ClientRecords straight to the store); never let it authenticate on client_id alone.
+  const noneMethodValid = client?.clientSecretHash === null;
+  const usable = client !== null && client.enabled && methodOk
+    && (effectiveMethod === 'none' ? noneMethodValid : (client.clientSecretHash !== null
+      && client.tokenEndpointAuthMethod !== 'private_key_jwt' && client.tokenEndpointAuthMethod !== 'client_secret_jwt'));
+  // Public clients registered as `none` authenticate by client_id alone; they still pay the
+  // same single derivation against the dummy hash as every other request shape.
+  const targetHash = usable && effectiveMethod !== 'none' ? client!.clientSecretHash! : await DUMMY_SECRET_HASH;
+  // Exactly one derivation for every client-id shape: unknown ids, public clients and
+  // assertion-based clients all verify against the same precomputed synthetic hash.
+  const verified = await verifyClientSecret(secret ?? 'dummy-secret', targetHash);
+  if (!usable || !verified) throw invalid;
+  return client!;
 }
 
 export function bearerToken(req: FastifyRequest): string | undefined {
@@ -769,6 +794,7 @@ export function registerOAuthRoutes(
       // auth_time is claimed when max_age was requested (OIDC Core 2).
       authTime: maxAge !== null ? authTime : null,
       authorizationDetails,
+      sid: deps.sessionId?.(req) ?? null,
     });
     return redirectTo(reply, effectiveRedirectUri, { code, state, iss: deps.issuer });
   });
@@ -867,6 +893,10 @@ export function registerOAuthRoutes(
           };
           if (record.nonce) idClaims.nonce = record.nonce;
           if (record.authTime !== null) idClaims.auth_time = record.authTime;
+          if (record.sid) {
+            idClaims.sid = record.sid;
+            await deps.sessionParticipation?.record(record.sid, client.clientId);
+          }
           body.id_token = await deps.signer.sign(idClaims);
         }
 
@@ -880,6 +910,7 @@ export function registerOAuthRoutes(
             family: record.codeHash, // each auth code starts a new family, which doubles as the grant id
             parentJti: null, revokedByReplayAt: null, revokedAt: null, dpopJkt: jkt, resource: resource ?? null,
             authorizationDetails: record.authorizationDetails,
+            sid: record.sid,
           });
           body.refresh_token = rtValue;
         }
@@ -987,6 +1018,7 @@ export function registerOAuthRoutes(
           revokedByReplayAt: null, revokedAt: null, dpopJkt: jkt,
           resource: resource ?? null,
           authorizationDetails: consumed.authorizationDetails,
+          sid: consumed.sid,
         });
 
         // Rotation vs. replay race: a concurrent replay may revoke the family after the parent
@@ -1024,6 +1056,10 @@ export function registerOAuthRoutes(
             iss: deps.issuer, sub: consumed.subject, aud: client.clientId,
             iat, exp: iat + ACCESS_TOKEN_TTL_SECONDS, jti: deps.random.token(16),
           };
+          if (consumed.sid) {
+            idClaims.sid = consumed.sid;
+            await deps.sessionParticipation?.record(consumed.sid, client.clientId);
+          }
           body.id_token = await deps.signer.sign(idClaims);
         }
         return { body };
@@ -1128,6 +1164,9 @@ export function registerOAuthRoutes(
     let client: ClientRecord;
     try {
       client = await authenticateClient(deps, req, form);
+      // RFC 7662 §2.1: introspection discloses token metadata, so a caller that proved
+      // no credential must not be able to use it. Revocation (RFC 7009) is unaffected.
+      if (isPublicClient(client)) throw new OAuthError('invalid_client', 'introspection requires client authentication');
     } catch {
       throw new OAuthError('invalid_client', 'introspection requires client authentication');
     }
@@ -1181,6 +1220,7 @@ export function registerOAuthRoutes(
     issuer: deps.issuer,
     authorization_endpoint: `${deps.issuer}/oauth/authorize`,
     token_endpoint: `${deps.issuer}/oauth/token`,
+    end_session_endpoint: `${deps.issuer}/oauth/logout`,
     jwks_uri: `${deps.issuer}/.well-known/jwks.json`,
     userinfo_endpoint: `${deps.issuer}/oauth/userinfo`,
     revocation_endpoint: `${deps.issuer}/oauth/revoke`,
@@ -1288,13 +1328,71 @@ export function registerOAuthRoutes(
         || typeof payload.sub !== 'string') {
       throw new OAuthError('invalid_request', 'id_token_hint is not a valid ID token');
     }
-    const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
-    for (const a of audiences) {
+    const audienceIds: string[] = [];
+    for (const a of Array.isArray(payload.aud) ? payload.aud : [payload.aud]) {
       if (typeof a !== 'string' || !(await clientEnabled(deps, a))) {
         throw new OAuthError('invalid_request', 'id_token_hint audience is not a registered client');
       }
+      audienceIds.push(a);
     }
+    const clientId = single(params, 'client_id');
+    if (clientId !== undefined && !audienceIds.includes(clientId)) {
+      throw new OAuthError('invalid_request', 'client_id is not an audience of id_token_hint');
+    }
+    const postLogoutRedirectUri = single(params, 'post_logout_redirect_uri');
+    const state = single(params, 'state');
+
+    // D3: an exact match only against the postLogoutRedirectUris of the hint's
+    // audience client(s) (or the client_id client). No redirect_uris fallback.
+    // Validate shape and registration before ending the session: an error response
+    // is never a redirect and must not terminate the session (RPINIT-2).
+    let redirectTarget: string | undefined;
+    if (postLogoutRedirectUri !== undefined) {
+      const reason = logoutUriError(postLogoutRedirectUri);
+      if (reason !== null) throw new OAuthError('invalid_request', `invalid post_logout_redirect_uri: ${reason}`);
+      const redirectClients = clientId !== undefined ? [clientId] : audienceIds;
+      let registered = false;
+      for (const id of redirectClients) {
+        const client = await deps.store.getClient(id);
+        if (client?.postLogoutRedirectUris?.includes(postLogoutRedirectUri) === true) {
+          registered = true;
+          break;
+        }
+      }
+      if (!registered) throw new OAuthError('invalid_request', 'unregistered post_logout_redirect_uri');
+      const target = new URL(postLogoutRedirectUri);
+      if (state !== undefined) target.searchParams.set('state', state);
+      redirectTarget = target.toString();
+    }
+
+    // D5: resolve the ending session's facts BEFORE endSession terminates it —
+    // conformance endSession deletes the session entry, so sessionId()/authenticate()
+    // return null afterwards. The live session is authoritative over a stale
+    // id_token_hint: a hint may come from an older session while the browser has
+    // since re-authenticated, and tickets 4/5 must notify the session that ends.
+    // Without a live session (RP logout from a different device), fall back to the hint.
+    const liveSid = deps.sessionId?.(req) ?? null;
+    const liveSub = deps.authenticate ? await deps.authenticate(req) : null;
+    const sid = liveSid ?? (typeof payload.sid === 'string' ? payload.sid : null);
+    const sub = liveSub ?? payload.sub;
+    const clients = sid !== null && deps.sessionParticipation !== undefined
+      ? await deps.sessionParticipation.clientsFor(sid)
+      : [];
+
     deps.endSession?.(req, reply);
+    // The notification hook is best-effort: a throwing consumer must not turn a
+    // completed logout into a 500 or skip clearing the ended session's participation.
+    if (deps.onLogout !== undefined) {
+      try {
+        await deps.onLogout({ sid, sub, clients });
+      } catch {
+        // Tickets 4/5 own delivery; logout itself succeeds regardless of hook failure.
+      }
+    }
+    if (sid !== null) await deps.sessionParticipation?.end(sid);
+    if (redirectTarget !== undefined) {
+      return reply.status(302).header('location', redirectTarget).send();
+    }
     return reply.status(200).header('content-type', 'text/plain; charset=utf-8').send('logged out');
   });
 }
