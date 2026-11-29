@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Clock } from '../ports.js';
-import type { UserClaims } from '../oauth.js';
+import { MAX_AGE_REPLAY_MARKER, type UserClaims } from '../oauth.js';
 import type { SeedUser } from './seed.js';
 
 /** Process-local test-login session registry for conformance mode only. */
@@ -53,7 +53,9 @@ function isSafeAuthorizePath(pathname: string): boolean {
 
 /**
  * Remember the request that sent an unauthenticated browser to the test login.
- * One-shot authentication prompts are removed so the replay does not loop.
+ * One-shot prompts are removed so the replay does not loop. The numeric
+ * max_age is also removed (a fresh session already satisfies it), but a marker
+ * is kept so auth_time remains REQUIRED on the replayed ID token.
  */
 export function rememberLoginRequest(request: FastifyRequest, reply: FastifyReply): void {
   const raw = request.raw.url;
@@ -65,8 +67,10 @@ export function rememberLoginRequest(request: FastifyRequest, reply: FastifyRepl
     return;
   }
   if (!isSafeAuthorizePath(url.pathname)) return;
+  const maxAgeRequested = url.searchParams.has('max_age');
   url.searchParams.delete('prompt');
   url.searchParams.delete('max_age');
+  if (maxAgeRequested) url.searchParams.set(MAX_AGE_REPLAY_MARKER, '1');
   const replay = `${url.pathname}${url.search}`;
   const encoded = Buffer.from(replay, 'utf8').toString('base64url');
   if (encoded.length > RETURN_TO_MAX_LENGTH) return;

@@ -20,6 +20,13 @@ export const ACCESS_TOKEN_TTL_SECONDS = 3600;
 const DEFAULT_REFRESH_TOKEN_TTL_SECONDS = 86_400; // 24h default
 /** Literal route bounds: CodeQL recognizes only literal `config.rateLimit` objects. */
 const AUTHORIZE_RATE_LIMIT = { max: 120, timeWindow: 60_000 };
+/**
+ * Conformance/test-only marker on a post-login replay: the original authorize
+ * request carried max_age. The numeric value is stripped from the replay so a
+ * freshly established session is not re-checked for staleness, but auth_time
+ * stays REQUIRED on the ID token (OIDC Core 2 / 3.1.2.1).
+ */
+export const MAX_AGE_REPLAY_MARKER = 'oauth2_test_max_age_requested';
 
 export interface OAuthDeps {
   store: Store;
@@ -740,6 +747,10 @@ export function registerOAuthRoutes(
     const maxAgeRaw = single(params, 'max_age');
     if (maxAgeRaw !== undefined && !/^\d+$/.test(maxAgeRaw)) return fail('invalid_request');
     const maxAge = maxAgeRaw === undefined ? null : Number(maxAgeRaw);
+    // A post-login replay carries a marker (not the numeric max_age) when the
+    // original request asked for max_age. OIDC Core 2 still requires auth_time
+    // on the ID token, but the fresh session must not be re-checked for age.
+    const maxAgeReplay = deps.loginPath !== undefined && single(params, MAX_AGE_REPLAY_MARKER) === '1';
 
     let subject = deps.authenticate ? await deps.authenticate(req) : null;
     const authTime = subject && deps.authTime ? deps.authTime(req) : null;
@@ -780,8 +791,9 @@ export function registerOAuthRoutes(
       expiresAt: deps.clock.now() + CODE_TTL_SECONDS,
       consumedAt: null,
       nonce,
-      // auth_time is claimed when max_age was requested (OIDC Core 2).
-      authTime: maxAge !== null ? authTime : null,
+      // auth_time is REQUIRED when max_age was requested, including on the
+      // post-login replay where the numeric max_age has been stripped.
+      authTime: maxAge !== null || maxAgeReplay ? authTime : null,
       authorizationDetails,
       sid: deps.sessionId?.(req) ?? null,
     });
