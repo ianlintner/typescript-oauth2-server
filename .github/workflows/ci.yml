@@ -100,3 +100,8 @@ jobs:
         run: |
           CONFORMANCE_PROFILE=sender-constrained scripts/conformance-run.sh build/conformance-report-sender-constrained.json .contract
           node scripts/check-conformance-report.mjs conformance.yaml build/conformance-report-sender-constrained.json
+
+      - name: Run the operations profile against the TypeScript server
+        run: |
+          CONFORMANCE_PROFILE=operations CONFORMANCE_SUT_CONFIG=conformance/sut-config.operations.yaml scripts/conformance-run.sh build/conformance-report-operations.json .contract
+          node scripts/check-conformance-report.mjs conformance.yaml build/conformance-report-operations.json

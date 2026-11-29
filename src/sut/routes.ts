@@ -30,6 +30,64 @@ export const SESSION_COOKIE = 'oauth2_test_session';
 // Rust reference path, shared by the Python port). The runner has no flag to
 // override it, so the SUT test-login must live at /auth/login to be drivable.
 export const LOGIN_PATH = '/auth/login';
+/** Short-lived cookie carrying the authorize request to replay after test login. */
+export const LOGIN_RETURN_COOKIE = 'oauth2_test_return_to';
+const RETURN_TO_MAX_LENGTH = 2048; // encoded; keeps the cookie well under 4 KB
+
+function cookieValue(request: FastifyRequest, name: string): string | null {
+  const header = request.headers.cookie;
+  if (typeof header !== 'string') return null;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
+  }
+  return null;
+}
+
+function isSafeAuthorizePath(pathname: string): boolean {
+  // Only a same-origin relative /oauth/authorize URL may be replayed: no
+  // protocol-relative URL, no redirect to another endpoint or host.
+  return pathname === '/oauth/authorize';
+}
+
+/**
+ * Remember the request that sent an unauthenticated browser to the test login.
+ * One-shot authentication prompts are removed so the replay does not loop.
+ */
+export function rememberLoginRequest(request: FastifyRequest, reply: FastifyReply): void {
+  const raw = request.raw.url;
+  if (raw === undefined || !raw.startsWith('/') || raw.startsWith('//')) return;
+  let url: URL;
+  try {
+    url = new URL(raw, 'http://localhost');
+  } catch {
+    return;
+  }
+  if (!isSafeAuthorizePath(url.pathname)) return;
+  url.searchParams.delete('prompt');
+  url.searchParams.delete('max_age');
+  const replay = `${url.pathname}${url.search}`;
+  const encoded = Buffer.from(replay, 'utf8').toString('base64url');
+  if (encoded.length > RETURN_TO_MAX_LENGTH) return;
+  reply.header('set-cookie', `${LOGIN_RETURN_COOKIE}=${encoded}; Path=/; HttpOnly; SameSite=Lax; Max-Age=120`);
+}
+
+/** Read back the validated replay URL, or null if absent/invalid. */
+function returnToFrom(request: FastifyRequest): string | null {
+  const encoded = cookieValue(request, LOGIN_RETURN_COOKIE);
+  if (encoded === null || encoded.length === 0 || encoded.length > RETURN_TO_MAX_LENGTH) return null;
+  if (!/^[A-Za-z0-9_-]+$/.test(encoded)) return null;
+  let replay: string;
+  try {
+    replay = Buffer.from(encoded, 'base64url').toString('utf8');
+  } catch {
+    return null;
+  }
+  if (!replay.startsWith('/') || replay.startsWith('//')) return null;
+  if (!isSafeAuthorizePath(replay.split('?', 1)[0] ?? '')) return null;
+  return replay;
+}
 
 function secureEqual(a: string, b: string): boolean {
   const ab = Buffer.from(a);
@@ -123,9 +181,10 @@ export function makeConsent(users: SeedUser[]) {
  * - GET /auth/login is the unauthenticated authorize redirect target (a bearer of a
  *   valid session never sees it). It returns the canonical login step.
  * - POST /auth/login verifies seeded credentials, sets the session cookie, and
- *   redirects to /oauth/authorize so the runner re-drives the request. A
- *   refused login redirects to /auth/login?error=..., which the runner treats as a
- *   refusal rather than an authorization result.
+ *   redirects to the remembered authorize request (bare /oauth/authorize when
+ *   none was captured) so the runner re-drives it. A refused login redirects
+ *   to /auth/login?error=..., which the runner treats as a refusal rather than
+ *   an authorization result.
  */
 export function registerTestLoginRoutes(app: FastifyInstance, registry: TestLoginRegistry): void {
   // The urlencoded body parser is already installed by registerOAuthRoutes.
@@ -142,7 +201,9 @@ export function registerTestLoginRoutes(app: FastifyInstance, registry: TestLogi
     if (sessionId === null) {
       return reply.status(302).header('location', `${LOGIN_PATH}?error=invalid_credentials`).send();
     }
-    reply.header('set-cookie', `${SESSION_COOKIE}=${sessionId}; Path=/; HttpOnly; SameSite=Lax`);
-    return reply.status(302).header('location', '/oauth/authorize').send();
+    const replay = returnToFrom(req);
+    const clearReturnTo = `${LOGIN_RETURN_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+    reply.header('set-cookie', [`${SESSION_COOKIE}=${sessionId}; Path=/; HttpOnly; SameSite=Lax`, clearReturnTo]);
+    return reply.status(302).header('location', replay ?? '/oauth/authorize').send();
   });
 }

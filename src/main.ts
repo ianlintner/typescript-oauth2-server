@@ -13,7 +13,7 @@ import { startSweeper, type Sweeper } from './sweep.js';
 import type { Store } from './ports.js';
 import { assertSafeForConformance, conformanceModeFromEnv } from './sut/mode.js';
 import { applySeed, assertProvisionable, loadSeed } from './sut/seed.js';
-import { createTestRegistry, LOGIN_PATH, makeConsent, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, makeTestSessionId, registerTestLoginRoutes } from './sut/routes.js';
+import { createTestRegistry, LOGIN_PATH, makeConsent, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, makeTestSessionId, registerTestLoginRoutes, rememberLoginRequest } from './sut/routes.js';
 import { createBackchannelLogoutHandler } from './backchannel-logout.js';
 import { setNetGuard } from './net-guard.js';
 import { InMemorySessionParticipation } from './session.js';
@@ -75,6 +75,7 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     rateLimit: config.rateLimit === 'off' ? false : config.rateLimit === 'on' ? undefined : config.rateLimit,
     authenticate: registry ? makeTestAuthenticate(registry) : undefined,
     loginPath: registry ? LOGIN_PATH : undefined,
+    rememberLoginRequest: registry ? rememberLoginRequest : undefined,
     consent,
     authTime: registry ? makeTestAuthTime(registry) : undefined,
     userClaims: registry ? (sub) => registry!.claimsFor(sub) : undefined,

@@ -1,0 +1,11 @@
+# Runner-side metric family names for the operations profile (contract §7.7).
+# Ticket 2 exposes these aggregate families; the per-operation oauth_http_*
+# families stay unchanged.
+metrics:
+  requestsTotal: oauth_requests_total
+  requestsByStatusClass: oauth_requests_by_class_total
+  statusClassLabel: status_class
+  successStatusClass: '2xx'
+  durationBucket: oauth_request_duration_seconds_bucket
+  durationCount: oauth_request_duration_seconds_count
+  failedAuthentications: oauth_failed_authentications_total

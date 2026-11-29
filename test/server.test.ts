@@ -17,11 +17,14 @@ async function app() {
   return { server, store };
 }
 
-test('GET /health is ok and not cacheable', async () => {
+test('GET /health is ok, identifies the service and timestamps the probe', async () => {
   const { server, store } = await app();
   const res = await server.inject({ method: 'GET', url: '/health' });
   assert.equal(res.statusCode, 200);
-  assert.deepEqual(res.json(), { status: 'ok' });
+  const body = res.json();
+  assert.equal(body.status, 'ok');
+  assert.match(body.service, /^\S+$/);
+  assert.match(body.timestamp, /^\d{4}-\d{2}-\d{2}T/);
   assert.equal(res.headers['cache-control'], 'no-store');
   await server.close();
   await store.close();

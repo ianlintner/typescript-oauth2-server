@@ -16,6 +16,7 @@ export interface Deps {
   issuer: string;
   authenticate?: OAuthDeps['authenticate'] | undefined;
   loginPath?: string | undefined;
+  rememberLoginRequest?: OAuthDeps['rememberLoginRequest'] | undefined;
   consent?: OAuthDeps['consent'] | undefined;
   authTime?: OAuthDeps['authTime'] | undefined;
   userClaims?: OAuthDeps['userClaims'] | undefined;
@@ -126,7 +127,11 @@ export function buildServer(deps: Deps): FastifyInstance {
   app.get('/health', async (_req, reply) => {
     try {
       await deps.store.healthcheck();
-      return { status: 'ok' };
+      return {
+        status: 'ok',
+        service: 'oauth2-server',
+        timestamp: new Date(deps.clock.now() * 1000).toISOString(),
+      };
     } catch {
       return reply.status(503).send({ status: 'unavailable' });
     }

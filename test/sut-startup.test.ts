@@ -178,6 +178,54 @@ test('confidential seeded secret authenticates only while conformance mode is on
   });
 });
 
+test('conformance login replays the authorize request that triggered it', async () => {
+  const env = { ...(await baseEnv()), OAUTH2_CONFORMANCE_MODE: '1', OAUTH2_CONFORMANCE_SEED: SEED_PATH };
+  await withServer(env, async (base) => {
+    const authorize = authorizeUrl(base, 'client-a', { state: 'replay-me' });
+    const first = await fetch(authorize, { redirect: 'manual' });
+    assert.equal(first.status, 302);
+    assert.equal(first.headers.get('location'), '/auth/login');
+    // The login step must remember the request so the runner can replay it;
+    // a cookie is the only channel the contract helper passes back to POST.
+    const returnCookie = (first.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+    assert.match(returnCookie, /^oauth2_test_return_to=.+/);
+
+    const ok = await fetch(`${base}/auth/login`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: returnCookie },
+      body: new URLSearchParams({ username: 'alice', password: 'test-only-password' }).toString(),
+    });
+    assert.equal(ok.status, 302);
+    const replay = ok.headers.get('location') ?? '';
+    assert.match(replay, /^\/oauth\/authorize\?/);
+    assert.equal(new URL(replay, base).searchParams.get('state'), 'replay-me');
+    assert.equal(new URL(replay, base).searchParams.get('prompt'), null);
+    const sessionCookie = (ok.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+    assert.match(sessionCookie, /^oauth2_test_session=.+/);
+
+    const granted = await fetch(new URL(replay, base).toString(), { redirect: 'manual', headers: { cookie: sessionCookie } });
+    assert.equal(granted.status, 302);
+    const target = new URL(granted.headers.get('location') ?? '');
+    assert.equal(target.searchParams.get('state'), 'replay-me');
+    assert.ok((target.searchParams.get('code') ?? '').length >= 32);
+  });
+});
+
+test('prompt=login re-authenticates even a session established moments ago', async () => {
+  const env = { ...(await baseEnv()), OAUTH2_CONFORMANCE_MODE: '1', OAUTH2_CONFORMANCE_SEED: SEED_PATH };
+  await withServer(env, async (base) => {
+    const ok = await login(base, 'alice', 'test-only-password');
+    const sessionCookie = (ok.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+    const reauth = await fetch(authorizeUrl(base, 'client-a', { prompt: 'login' }), {
+      redirect: 'manual', headers: { cookie: sessionCookie },
+    });
+    assert.equal(reauth.status, 302);
+    assert.match(reauth.headers.get('location') ?? '', /^\/auth\/login/);
+    assert.equal(new URL(reauth.headers.get('location') ?? '', base).searchParams.get('code'), null);
+  });
+});
+
 async function assertNotListening(port: string): Promise<void> {
   await assert.rejects(fetch(`http://127.0.0.1:${port}/health`));
 }
