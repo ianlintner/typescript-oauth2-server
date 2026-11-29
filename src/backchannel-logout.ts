@@ -133,7 +133,7 @@ export function createBackchannelLogoutHandler(deps: BackchannelLogoutDeps) {
   const send: LogoutTokenSender = deps.sender
     ?? ((uri, token) => formLogoutTokenPost(uri, token, timeoutOptions));
   const fail: LogoutDeliveryFailure = deps.onFailure
-    ?? ((error, clientId) => console.error(`back-channel logout delivery failed for ${clientId}`, error));
+    ?? ((error, clientId) => console.error('back-channel logout delivery failed for %s', clientId, error));
 
   return async (ctx: LogoutContext): Promise<void> => {
     await Promise.all(ctx.clients.map(async (clientId) => {

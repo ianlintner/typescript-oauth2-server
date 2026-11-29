@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { test, type TestContext } from 'node:test';
+import { format } from 'node:util';
 import { decodeJwt, decodeProtectedHeader, exportPKCS8, generateKeyPair, importJWK, jwtVerify } from 'jose';
 import { hashClientSecret } from '../src/client-auth.js';
 import {
@@ -161,6 +162,38 @@ test('handler uses best-effort default delivery and never rejects on a refused p
 });
 
 // -- default HTTP sender ------------------------------------------------------
+
+test('default failure sink renders an attacker-supplied client id literally', async (t) => {
+  setNetGuard();
+  t.after(() => setNetGuard());
+  const { signer } = await signerFixture();
+  const store = await storeFixture();
+  // A printf specifier in a client id must not be consumed as a format token by
+  // the default console.error sink (semgrep unsafe-formatstring / log forging).
+  const trickyId = 'client%s%d';
+  await store.saveClient({
+    clientId: trickyId, clientSecretHash: await hashClientSecret('tricky'), redirectUris: ['https://t.example/cb'],
+    grantTypes: ['authorization_code'], scopes: ['openid'], enabled: true,
+    backchannelLogoutUri: 'http://127.0.0.1:8099/tricky',
+  });
+  const originalError = console.error;
+  const captured: unknown[][] = [];
+  console.error = (...args: unknown[]) => { captured.push(args); };
+  t.after(() => { console.error = originalError; });
+
+  const handler = createBackchannelLogoutHandler({
+    store, signer, clock, random, issuer: ISSUER,
+    // No sender override: the default sender refuses loopback under this policy,
+    // which routes the failure through the default onFailure sink.
+  });
+  await handler({ sid: 'sid-abc', sub: 'alice', clients: [trickyId] });
+
+  assert.equal(captured.length, 1, 'the default failure sink must be invoked once');
+  const args = captured[0]!;
+  const rendered = format(String(args[0]), ...args.slice(1));
+  assert.match(rendered, /back-channel logout delivery failed for/);
+  assert.ok(rendered.includes(trickyId), `client id must survive verbatim, got: ${rendered}`);
+});
 
 async function receiver(t: TestContext, opts: {
   status?: number; location?: string; path?: string; hang?: boolean;
