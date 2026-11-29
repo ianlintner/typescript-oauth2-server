@@ -299,3 +299,35 @@ test('discovery advertises back-channel logout support', async () => {
     assert.equal(doc.backchannel_logout_session_supported, true, path);
   }
 });
+
+test('discovery omits back-channel logout flags when no logout handler is wired', async () => {
+  const { signer } = await signerFixture();
+  const registry = createTestRegistry([], clock);
+  const server = buildServer({
+    store: await storeFixture(), signer, clock, random: cryptoRandomForTest, issuer: ISSUER,
+    authenticate: makeTestAuthenticate(registry),
+  });
+  for (const path of ['/.well-known/openid-configuration', '/.well-known/oauth-authorization-server']) {
+    const doc = (await server.inject({ method: 'GET', url: path })).json() as Record<string, unknown>;
+    assert.equal(Object.hasOwn(doc, 'backchannel_logout_supported'), false, `${path}: no handler wired`);
+    assert.equal(Object.hasOwn(doc, 'backchannel_logout_session_supported'), false, `${path}: no sid source`);
+  }
+  await server.close();
+});
+
+test('discovery advertises session support only when a sid source is wired', async () => {
+  const { signer } = await signerFixture();
+  const registry = createTestRegistry([], clock);
+  const server = buildServer({
+    store: await storeFixture(), signer, clock, random: cryptoRandomForTest, issuer: ISSUER,
+    authenticate: makeTestAuthenticate(registry),
+    onLogout: async () => {},
+    // Deliberately no sessionId: a handler exists but no sid claim can be issued.
+  });
+  for (const path of ['/.well-known/openid-configuration', '/.well-known/oauth-authorization-server']) {
+    const doc = (await server.inject({ method: 'GET', url: path })).json() as Record<string, unknown>;
+    assert.equal(doc.backchannel_logout_supported, true, path);
+    assert.equal(Object.hasOwn(doc, 'backchannel_logout_session_supported'), false, `${path}: no sid source`);
+  }
+  await server.close();
+});
