@@ -8,6 +8,13 @@ import { registerAdminTrustedIssuerRoutes } from './admin-trusted-issuers.js';
 import type { Clock, Random, Signer, Store } from './ports.js';
 import { Metrics, ROUTES } from './metrics.js';
 
+export interface ConformanceReadiness {
+  seedApplied: boolean;
+  clients: number;
+  users: number;
+  signingKeyIds: string[];
+}
+
 export interface Deps {
   store: Store;
   signer: Signer;
@@ -50,6 +57,12 @@ export interface Deps {
   registrationPolicy?: RegistrationPolicy | undefined;
   /** Metrics endpoint is opt-in and should only be bound to a trusted interface. */
   metrics?: Metrics | undefined;
+  /**
+   * Conformance-only readiness detail. Set only by the guarded conformance
+   * bootstrap after seeding; never populated in production. Contains counts
+   * and signing-key ids, never key material or client/user data.
+   */
+  conformance?: ConformanceReadiness | undefined;
   /**
    * Shared secret authorizing the admin trusted-issuer routes. Fail-closed:
    * leave unset and the admin routes are not registered.
@@ -99,6 +112,21 @@ export function buildServer(deps: Deps): FastifyInstance {
     });
   }
 
+  if (deps.metrics) {
+    const failureRoutes = new Set(['/oauth/token', '/oauth/revoke', '/oauth/introspect']);
+    app.addHook('onSend', (request, reply, payload, done) => {
+      if (failureRoutes.has(request.routeOptions.url ?? '') && reply.statusCode >= 400) {
+        try {
+          const body = JSON.parse(typeof payload === 'string' ? payload : String(payload));
+          if (body?.error === 'invalid_client' || body?.error === 'invalid_grant') deps.metrics!.recordFailedAuthentication();
+        } catch {
+          // Non-JSON payloads cannot be OAuth-shaped failures.
+        }
+      }
+      done(null, payload);
+    });
+  }
+
   app.addHook('onRequest', async (_req, reply) => {
     reply.header('cache-control', 'no-store');
     reply.removeHeader('x-powered-by');
@@ -136,6 +164,26 @@ export function buildServer(deps: Deps): FastifyInstance {
       return reply.status(503).send({ status: 'unavailable' });
     }
   });
+
+  app.get('/ready', async (_req, reply) => {
+    const body: Record<string, unknown> = { status: 'ready', checks: { database: 'ok' } };
+    if (deps.conformance) {
+      body.conformance = {
+        seed_applied: deps.conformance.seedApplied,
+        clients: deps.conformance.clients,
+        users: deps.conformance.users,
+        signing_key_ids: deps.conformance.signingKeyIds,
+      };
+    }
+    try {
+      await deps.store.healthcheck();
+      return body;
+    } catch {
+      return reply.status(503).send({ status: 'unavailable', checks: { database: 'unavailable' } });
+    }
+  });
+
+  app.get('/events/health', async () => ({ enabled: false, plugins: [] }));
 
   if (deps.metrics) app.get('/metrics', async (_req, reply) => reply.type('text/plain; version=0.0.4').send(deps.metrics!.render()));
 

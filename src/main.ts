@@ -3,7 +3,7 @@ import { loadConfig } from './config.js';
 import { deriveDpopNonceKey } from './dpop.js';
 import { deriveClientHmacKey } from './client-auth.js';
 import { cryptoRandom, systemClock } from './runtime.js';
-import { buildServer } from './server.js';
+import { buildServer, type ConformanceReadiness } from './server.js';
 import { createJoseSigner } from './signer.js';
 import { SqliteStore } from './sqlite-store.js';
 import { PostgresStore } from './postgres-store.js';
@@ -42,6 +42,7 @@ export async function startServer(env: Record<string, string | undefined>): Prom
 
   let registry: ReturnType<typeof createTestRegistry> | undefined;
   let consent: ((subject: string, clientId: string) => boolean) | undefined;
+  let conformance: ConformanceReadiness | undefined;
   if (mode.enabled) {
     assertSafeForConformance(env, config);
     // Conformance is loopback-only and fail-closed; allow the contract's
@@ -52,6 +53,16 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     await applySeed(seed, store, deriveClientHmacKey(config.sessionSecret));
     registry = createTestRegistry(seed.users, systemClock);
     consent = makeConsent(seed.users);
+    // Only the guarded conformance bootstrap publishes this detail. It carries
+    // counts and key ids, never secrets, and disappears entirely outside mode.
+    conformance = {
+      seedApplied: true,
+      clients: seed.clients.length,
+      users: seed.users.length,
+      // The published JWKS always contains the active config key; the seed may
+      // declare additional key ids. Deduplicate, never emit key material.
+      signingKeyIds: [...new Set([config.signingKeyId, ...seed.signingKeys.map((key) => key.kid)])],
+    };
   }
   const sessionParticipation = registry ? new InMemorySessionParticipation() : undefined;
   const backchannelLogout = sessionParticipation
@@ -66,7 +77,10 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     clock: systemClock,
     random: cryptoRandom,
     issuer: config.issuer,
-    metrics: config.metricsEnabled ? new Metrics() : undefined,
+    // The operations conformance profile scrapes /metrics; conformance mode is
+    // guarded and loopback-only, so it never exposes this on a public interface.
+    metrics: mode.enabled || config.metricsEnabled ? new Metrics() : undefined,
+    conformance,
     adminToken: config.adminToken,
     maxDelegationDepth: config.maxDelegationDepth,
     trustProxy: config.trustedProxies,

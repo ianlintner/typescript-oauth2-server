@@ -64,6 +64,28 @@ async function login(base: string, username: string, password: string): Promise<
   });
 }
 
+test('conformance mode publishes seeded readiness detail and Prometheus metrics', async () => {
+  const env = { ...(await baseEnv()), OAUTH2_CONFORMANCE_MODE: '1', OAUTH2_CONFORMANCE_SEED: SEED_PATH };
+  await withServer(env, async (base) => {
+    const response = await fetch(`${base}/ready`);
+    assert.equal(response.status, 200);
+    const ready = await response.json() as {
+      checks: Record<string, string>;
+      conformance: { seed_applied: boolean; clients: number; users: number; signing_key_ids: string[] };
+    };
+    assert.deepEqual(ready.checks, { database: 'ok' });
+    assert.equal(ready.conformance.seed_applied, true);
+    assert.ok(ready.conformance.clients > 0);
+    assert.ok(ready.conformance.users > 0);
+    assert.deepEqual(ready.conformance.signing_key_ids, ['k1']);
+    assert.deepEqual(Object.keys(ready.conformance).sort(),
+      ['clients', 'seed_applied', 'signing_key_ids', 'users']);
+    const metrics = await fetch(`${base}/metrics`);
+    assert.equal(metrics.status, 200);
+    assert.match(await metrics.text(), /^oauth_failed_authentications_total \d+$/m);
+  });
+});
+
 test('normal start exposes no test login, no seeded client, and authorize stays access_denied', async () => {
   const env = await baseEnv();
   await withServer(env, async (base) => {
