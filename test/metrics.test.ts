@@ -33,6 +33,35 @@ test('opt-in metrics endpoint and trace callback expose only static operation na
   } finally { await server.close(); await store.close(); }
 });
 
+test('every Prometheus family is contiguous with its HELP/TYPE header and its own samples', () => {
+  const m = new Metrics();
+  m.observe('GET', '/health', 200, 0.02);
+  m.observe('POST', '/oauth/token', 401, 0.04);
+  const lines = m.render().trimEnd().split('\n');
+  const familyNames = lines.filter((line) => line.startsWith('# TYPE ')).map((line) => line.split(' ')[2] ?? '');
+  assert.ok(familyNames.includes('oauth_http_request_duration_seconds'), 'per-operation histogram lost its TYPE');
+
+  const seen = new Set<string>();
+  let current: string | undefined;
+  for (const [i, line] of lines.entries()) {
+    if (line.startsWith('# TYPE ')) {
+      current = line.split(' ')[2] ?? '';
+      assert.ok(lines[i - 1]?.startsWith(`# HELP ${current} `), `missing HELP immediately before TYPE ${current}`);
+      assert.ok(!seen.has(current), `duplicate TYPE for ${current}`);
+      seen.add(current);
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+    assert.ok(current, `sample without a family header: ${line}`);
+    const family = familyNames.find((name) => line.startsWith(name));
+    assert.ok(family, `unrecognised sample metric: ${line}`);
+    assert.equal(family, current, `sample ${line} appears under family ${current}, expected ${family}`);
+  }
+  for (const name of familyNames) {
+    assert.ok(lines.some((line) => !line.startsWith('#') && line.startsWith(name)), `family ${name} has no samples`);
+  }
+});
+
 test('aggregate Prometheus families are annotated and parseable from process start', () => {
   const output = new Metrics().render();
   for (const help of ['oauth_requests_total', 'oauth_requests_by_class_total', 'oauth_request_duration_seconds', 'oauth_failed_authentications_total']) {

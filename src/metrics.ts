@@ -47,8 +47,8 @@ export class Metrics {
     ];
     for (const [label, count] of this.counts) lines.push(`oauth_http_requests_total{${label}} ${count}`);
     lines.push(
-      '# HELP oauth_request_duration_seconds Request duration in seconds, by static operation.',
-      '# TYPE oauth_request_duration_seconds histogram',
+      '# HELP oauth_http_request_duration_seconds Request duration in seconds, by static operation.',
+      '# TYPE oauth_http_request_duration_seconds histogram',
     );
     for (const [operation, buckets] of this.durations) {
       BUCKETS.forEach((bound, i) => lines.push(`oauth_http_request_duration_seconds_bucket{operation="${operation}",le="${bound}"} ${buckets[i]}`));
@@ -64,6 +64,10 @@ export class Metrics {
       '# TYPE oauth_requests_by_class_total counter',
     );
     for (const klass of CLASSES) lines.push(`oauth_requests_by_class_total{status_class="${klass}"} ${this.byClass.get(klass) ?? 0}`);
+    lines.push(
+      '# HELP oauth_request_duration_seconds Request duration in seconds.',
+      '# TYPE oauth_request_duration_seconds histogram',
+    );
     BUCKETS.forEach((bound, i) => {
       let count = 0;
       for (const buckets of this.durations.values()) count += buckets[i] ?? 0;
