@@ -535,20 +535,22 @@ test('a denied pushed request does not consume the request_uri', async () => {
 
 test('device verify throttles repeated wrong user codes (RFC 8628 §5.1)', async () => {
   const s = await setup();
-  const guess = async () => {
-    const page = await s.server.inject({
-      method: 'GET', url: '/oauth/device/verify?user_code=BBBB-BBBB',
-    });
-    const csrf = page.body.match(/name="csrf" value="([a-f0-9]+)"/)?.[1] ?? '';
-    return s.server.inject({
-      method: 'POST', url: '/oauth/device/verify', headers: form(new URLSearchParams()),
-      payload: new URLSearchParams({ user_code: 'BBBB-BBBB', action: 'approve', csrf }).toString(),
-    });
-  };
-  for (let i = 0; i < 5; i += 1) assert.equal((await guess()).statusCode, 400);
-  assert.equal((await guess()).statusCode, 429);
+  // GET and POST share one RFC 8628 §5.1 budget: five wrong-code GETs are allowed,
+  // the sixth is throttled.
+  for (let i = 0; i < 5; i += 1) {
+    const page = await s.server.inject({ method: 'GET', url: '/oauth/device/verify?user_code=BBBB-BBBB' });
+    assert.equal(page.statusCode, 200);
+    assert.match(page.body, /unknown, expired or already used/i);
+  }
+  assert.equal((await s.server.inject({ method: 'GET', url: '/oauth/device/verify?user_code=BBBB-BBBB' })).statusCode, 429);
   s.advance(61);
-  assert.equal((await guess()).statusCode, 400);
+  const page = await s.server.inject({ method: 'GET', url: '/oauth/device/verify?user_code=BBBB-BBBB' });
+  const csrf = page.body.match(/name="csrf" value="([a-f0-9]+)"/)?.[1] ?? '';
+  const post = await s.server.inject({
+    method: 'POST', url: '/oauth/device/verify', headers: form(new URLSearchParams()),
+    payload: new URLSearchParams({ user_code: 'BBBB-BBBB', action: 'approve', csrf }).toString(),
+  });
+  assert.equal(post.statusCode, 400);
   await s.server.close();
 });
 

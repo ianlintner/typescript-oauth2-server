@@ -86,8 +86,9 @@ export interface ExtDeps {
   deviceConsent?: ConsentHook | undefined;
   /**
    * Key for signing the device-verification anti-forgery value. Derive from the
-   * operator's session secret; a random key is generated when none is supplied,
-   * which confines verification to this process.
+   * operator's session secret. The single-use record is held in process memory,
+   * so GET and POST for one approval must reach the same instance; supplying a
+   * shared key does not remove that requirement.
    */
   deviceApprovalKey?: Buffer | string | undefined;
   /** Whether dynamic client registration (RFC 7591) is enabled. Defaults off. */
@@ -127,6 +128,8 @@ const escapeHtml = (value: string): string => value.replace(/[&<>"']/g,
 
 /** Device approval CSRF state: single-use, bound to the shown code and authenticated subject. */
 const CSRF_TTL_SECONDS = 600;
+/** Hard cap on in-process single-use verification states, bounded per server instance. */
+const CSRF_MAX_ENTRIES = 10_000;
 
 type CsrfState = { nonce: string; userCode: string; subject: string; expiresAt: number };
 type CsrfStore = Map<string, CsrfState>;
@@ -150,6 +153,13 @@ function issueCsrf(
   const digest = csrfDigest(key, nonce, userCode, subject, expiresAt);
   csrf.set(sha256(digest), { nonce, userCode, subject, expiresAt });
   for (const [hash, state] of csrf) if (state.expiresAt <= now) csrf.delete(hash);
+  // Map iteration is insertion order: evict the oldest states first when a page
+  // flood outpaces expiry, so memory is bounded even without a clock advance.
+  while (csrf.size > CSRF_MAX_ENTRIES) {
+    const oldest = csrf.keys().next();
+    if (oldest.done) break;
+    csrf.delete(oldest.value);
+  }
   return digest;
 }
 
@@ -307,44 +317,74 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     reply.status(status).type('text/plain').send(message);
   const sameOrigin = (origin: string): boolean => {
     try {
-      const expected = new URL(deps.issuer);
-      const presented = new URL(origin);
-      return presented.origin === expected.origin || presented.host === expected.host;
+      // Compare full origins, not just hosts: an http:// Origin must not pass for an https issuer.
+      return new URL(origin).origin === new URL(deps.issuer).origin;
     } catch { return false; }
   };
+
+  /**
+   * Shared RFC 8628 §5.1 brute-force guard for user-code lookups. Returns the retry-after
+   * seconds when the source has exhausted its window, otherwise null; `noteFailure` counts
+   * a miss. Both the verification page and the decision POST call this so a page lookup
+   * cannot be used as an unlimited user-code oracle.
+   */
+  const guessGuard = (req: FastifyRequest, subject: string): { limited: number | null; noteFailure: () => void } => {
+    const now = deps.clock.now();
+    const key = `${req.ip}|${subject}`;
+    let g = guessState.get(key);
+    if (!g || now - g.windowStart >= USER_CODE_WINDOW_SECONDS) {
+      g = { count: 0, windowStart: now };
+      guessState.set(key, g);
+    }
+    return {
+      limited: g.count >= USER_CODE_MAX_FAILURES
+        ? Math.max(1, USER_CODE_WINDOW_SECONDS - (now - g.windowStart)) : null,
+      noteFailure: () => { g!.count += 1; },
+    };
+  };
+  const tooManyGuesses = (reply: FastifyReply, retryAfter: number) =>
+    reply.status(429).header('retry-after', String(retryAfter)).type('text/plain').send('too many attempts');
 
   app.get('/oauth/device/verify', async (req, reply) => {
     const query = req.query as { user_code?: string } | undefined;
     const rawCode = typeof query?.user_code === 'string' ? query.user_code : '';
+    // The verification page is an authenticated view of a pending request: unauthenticated
+    // callers get no page state and learn nothing about any user code.
+    const subject = deps.authenticate ? await deps.authenticate(req) : null;
+    if (!subject) return deny(reply, 403, 'authentication required');
+    const guard = guessGuard(req, subject);
+    if (guard.limited !== null) return tooManyGuesses(reply, guard.limited);
     const code = normalizeUserCode(rawCode);
+    // Stores predating getDeviceCodeByUserCode cannot render client/scope; the code-entry
+    // form still works (the decision POST resolves atomically via resolveDeviceCode).
     const pending = code && deps.store.getDeviceCodeByUserCode
       ? await deps.store.getDeviceCodeByUserCode(sha256(code)) : null;
     const live = pending && pending.expiresAt > deps.clock.now() && pending.status === 'pending' ? pending : null;
-    const subject = deps.authenticate ? await deps.authenticate(req) : null;
-    const token = subject ? issueCsrf(approvalKey, csrf, deps.clock.now(), rawCode, subject) : '';
+    if (code && !live) guard.noteFailure();
+    const token = issueCsrf(approvalKey, csrf, deps.clock.now(), rawCode, subject);
     const client = escapeHtml(live?.clientId ?? '');
     const scope = escapeHtml(live?.scope ?? '');
     const shownCode = escapeHtml(rawCode);
     const body = `<!doctype html><html><head><title>Device verification</title></head><body>
-<h1>Device verification</h1>
-${live
-    ? `<p>Client ${client}</p><p>Scope ${scope}</p>
-<form method="post" action="/oauth/device/verify">
-<input type="hidden" name="user_code" value="${shownCode}">
-<input type="hidden" name="csrf" value="${token}">
-<button type="submit" name="action" value="approve">Approve</button>
-<button type="submit" name="action" value="deny">Deny</button>
-</form>`
-    : `<p>That code is unknown, expired or already used.</p>
-<form method="get" action="/oauth/device/verify">
-<label>User code <input name="user_code"></label><button type="submit">Continue</button>
-</form>
-<form method="post" action="/oauth/device/verify">
-<input type="hidden" name="user_code" value="${shownCode}">
-<input type="hidden" name="csrf" value="${token}">
-<button type="submit" name="action" value="deny">Deny</button>
-</form>`}
-</body></html>`;
+  <h1>Device verification</h1>
+  ${live
+      ? `<p>Client ${client}</p><p>Scope ${scope}</p>
+  <form method="post" action="/oauth/device/verify">
+  <input type="hidden" name="user_code" value="${shownCode}">
+  <input type="hidden" name="csrf" value="${token}">
+  <button type="submit" name="action" value="approve">Approve</button>
+  <button type="submit" name="action" value="deny">Deny</button>
+  </form>`
+      : `<p>That code is unknown, expired or already used.</p>
+  <form method="get" action="/oauth/device/verify">
+  <label>User code <input name="user_code"></label><button type="submit">Continue</button>
+  </form>
+  <form method="post" action="/oauth/device/verify">
+  <input type="hidden" name="user_code" value="${shownCode}">
+  <input type="hidden" name="csrf" value="${token}">
+  <button type="submit" name="action" value="deny">Deny</button>
+  </form>`}
+  </body></html>`;
     return reply.type('text/html; charset=utf-8').send(body);
   });
 
@@ -370,38 +410,34 @@ ${live
     const status = action === 'approve' ? 'approved' : 'denied';
     const now = deps.clock.now();
     const codeHash = sha256(normalizeUserCode(userCode));
-    const key = `${req.ip}|${subject}`;
-    let g = guessState.get(key);
-    if (!g || now - g.windowStart >= USER_CODE_WINDOW_SECONDS) {
-      g = { count: 0, windowStart: now };
-      guessState.set(key, g);
-    }
-    if (g.count >= USER_CODE_MAX_FAILURES) {
-      return reply.status(429).header('retry-after', String(USER_CODE_WINDOW_SECONDS - (now - g.windowStart)))
-        .type('text/plain').send('too many attempts');
-    }
+    const guard = guessGuard(req, subject);
+    if (guard.limited !== null) return tooManyGuesses(reply, guard.limited);
     let consentDenied = false;
-    if (status === 'approved') {
+    if (status === 'approved' && deps.deviceConsent) {
+      // A consent policy needs the client/scope to decide; stores without a user-code
+      // lookup cannot supply them, so such an embedder must provide the lookup method.
       const pending = deps.store.getDeviceCodeByUserCode
         ? await deps.store.getDeviceCodeByUserCode(codeHash) : null;
       if (!pending || pending.expiresAt <= now || pending.status !== 'pending') {
-        g.count += 1;
+        guard.noteFailure();
         return deny(reply, 400, 'unknown, expired or already used user code');
       }
       const scope = pending.scope.split(' ').filter((s) => s !== '');
-      if (deps.deviceConsent && !deps.deviceConsent(subject, pending.clientId, { scope, prompt: [], fresh: true })) {
+      if (!deps.deviceConsent(subject, pending.clientId, { scope, prompt: [], fresh: true })) {
         // The device still needs a terminal answer: record a denial rather than
         // leaving it to poll until expiry.
         consentDenied = true;
       }
     }
     const finalStatus = consentDenied ? 'denied' : status;
+    // resolveDeviceCode is the atomic decision: it rejects unknown, expired and already
+    // decided codes, so no separate pre-lookup is needed when no consent hook is set.
     const ok = await deps.store.resolveDeviceCode(codeHash, finalStatus, subject, deps.clock.now());
     if (!ok) {
-      g.count += 1;
+      guard.noteFailure();
       return deny(reply, 400, 'unknown, expired or already used user code');
     }
-    if (consentDenied) return deny(reply, 400, 'approval denied');
+    if (consentDenied) return deny(reply, 403, 'approval denied');
     return reply.type('text/html; charset=utf-8').send(`<!doctype html><title>${escapeHtml(status)}</title>`);
   });
 
