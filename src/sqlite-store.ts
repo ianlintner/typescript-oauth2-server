@@ -326,6 +326,11 @@ const ops = {
     return r ? rowToDevice(r) : null;
   },
 
+  getDeviceCodeByUserCode(db: DatabaseSync, hash: string): DeviceCodeRecord | null {
+    const r = db.prepare('SELECT * FROM device_codes WHERE user_code_hash = ?').get(hash) as unknown as DeviceRow | undefined;
+    return r ? rowToDevice(r) : null;
+  },
+
   recordDevicePoll(db: DatabaseSync, hash: string, now: number, interval: number): void {
     db.prepare('UPDATE device_codes SET last_polled_at = ?, interval = ? WHERE device_code_hash = ?').run(now, interval, hash);
   },
@@ -677,6 +682,9 @@ class TxStore implements Store {
   getDeviceCode(h: string): Promise<DeviceCodeRecord | null> {
     return this.#use((db) => ops.getDeviceCode(db, h));
   }
+  getDeviceCodeByUserCode(h: string): Promise<DeviceCodeRecord | null> {
+    return this.#use((db) => ops.getDeviceCodeByUserCode(db, h));
+  }
   recordDevicePoll(h: string, now: number, interval: number): Promise<void> {
     return this.#use((db) => ops.recordDevicePoll(db, h, now, interval));
   }
@@ -860,6 +868,9 @@ export class SqliteStore implements Store {
   }
   getDeviceCode(h: string): Promise<DeviceCodeRecord | null> {
     return this.#enqueue((db) => ops.getDeviceCode(db, h));
+  }
+  getDeviceCodeByUserCode(h: string): Promise<DeviceCodeRecord | null> {
+    return this.#enqueue((db) => ops.getDeviceCodeByUserCode(db, h));
   }
   recordDevicePoll(h: string, now: number, interval: number): Promise<void> {
     return this.#enqueue((db) => ops.recordDevicePoll(db, h, now, interval));

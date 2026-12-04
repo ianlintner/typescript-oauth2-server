@@ -48,6 +48,9 @@ export abstract class DocumentStore implements Store {
     await db.insert('device', d.deviceCodeHash, d);
   }); }
   getDeviceCode(h: string): Promise<DeviceCodeRecord | null> { return this.run(db => db.get('device', h)); }
+  getDeviceCodeByUserCode(h: string): Promise<DeviceCodeRecord | null> {
+    return this.run(async (db) => (await db.find<DeviceCodeRecord>('device', 'userCodeHash', h))[0] ?? null);
+  }
   recordDevicePoll(h: string, now: number, interval: number): Promise<void> { return this.run(async db => {
     const r = await db.get<DeviceCodeRecord>('device', h);
     if (r) await db.put('device', h, { ...r, lastPolledAt: now, interval });

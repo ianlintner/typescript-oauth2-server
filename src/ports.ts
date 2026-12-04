@@ -198,6 +198,8 @@ export interface Store {
 
   saveDeviceCode(record: DeviceCodeRecord): Promise<void>;
   getDeviceCode(deviceCodeHash: string): Promise<DeviceCodeRecord | null>;
+  /** Look up a pending record by its user-code hash, for the verification UI. Optional for existing embedders. */
+  getDeviceCodeByUserCode?(userCodeHash: string): Promise<DeviceCodeRecord | null>;
   /** Record a poll attempt and the (possibly increased) interval. */
   recordDevicePoll(deviceCodeHash: string, now: number, interval: number): Promise<void>;
   /** Atomically decide a pending, unexpired code. False if unknown, expired or already decided. */

@@ -18,6 +18,10 @@ export interface Deps {
   loginPath?: string | undefined;
   rememberLoginRequest?: OAuthDeps['rememberLoginRequest'] | undefined;
   consent?: OAuthDeps['consent'] | undefined;
+  /** Decision policy for device approval; same shape as `consent`. */
+  deviceConsent?: OAuthDeps['consent'] | undefined;
+  /** Key for signing device-verification anti-forgery values. */
+  deviceApprovalKey?: Buffer | string | undefined;
   authTime?: OAuthDeps['authTime'] | undefined;
   userClaims?: OAuthDeps['userClaims'] | undefined;
   endSession?: OAuthDeps['endSession'] | undefined;
@@ -100,8 +104,22 @@ export function buildServer(deps: Deps): FastifyInstance {
   }
 
   app.addHook('onRequest', async (_req, reply) => {
-    reply.header('cache-control', 'no-store');
+    if (reply.getHeader('cache-control') === undefined) reply.header('cache-control', 'no-store');
+    if (reply.getHeader('x-content-type-options') === undefined) reply.header('x-content-type-options', 'nosniff');
     reply.removeHeader('x-powered-by');
+  });
+
+  app.addHook('onSend', async (req, reply, payload) => {
+    const contentType = reply.getHeader('content-type');
+    if (typeof contentType === 'string' && contentType.toLowerCase().startsWith('text/html')) {
+      if (reply.getHeader('x-frame-options') === undefined) reply.header('x-frame-options', 'DENY');
+      const existing = reply.getHeader('content-security-policy');
+      if (typeof existing !== 'string' || !existing.includes('frame-ancestors')) {
+        const policy = "frame-ancestors 'none'";
+        reply.header('content-security-policy', typeof existing === 'string' ? `${existing}; ${policy}` : policy);
+      }
+    }
+    return payload;
   });
 
   const fail = (reply: FastifyReply, err: unknown, status?: number) => {
@@ -165,6 +183,8 @@ export function buildServer(deps: Deps): FastifyInstance {
     issuer: deps.issuer,
     hmacKey: deps.hmacKey,
     authenticate: deps.authenticate,
+    deviceConsent: deps.deviceConsent,
+    deviceApprovalKey: deps.deviceApprovalKey,
     dynamicRegistration: deps.dynamicRegistration,
     throttle: deps.throttle,
     registrationPolicy: deps.registrationPolicy,
