@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import { SignJWT, exportPKCS8, generateKeyPair, type JWK } from 'jose';
 import { hashClientSecret } from '../src/client-auth.js';
+import { consentAll } from '../src/oauth.js';
 import type { ClientRecord, Clock } from '../src/ports.js';
 import { cryptoRandom } from '../src/runtime.js';
 import { createJoseSigner } from '../src/signer.js';
@@ -39,7 +40,7 @@ async function setup(opts: SetupOpts = {}) {
   let now = 1_000_000;
   const clock: Clock = { now: () => now };
   const server = buildServer({ store, signer, clock, random: cryptoRandom, issuer: ISSUER,
-    authenticate: async () => 'user-1',
+    authenticate: async () => 'user-1', consent: consentAll('user-1'),
     authorizationDetailsTypesSupported: opts.authorizationDetailsTypesSupported,
     requireSignedRequestObject: opts.requireSignedRequestObject });
   return { server, store, advance: (s: number) => { now += s; } };

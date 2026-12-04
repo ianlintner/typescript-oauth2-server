@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { generateKeyPair, exportPKCS8 } from 'jose';
 import { hashClientSecret } from '../src/client-auth.js';
+import { consentAll } from '../src/oauth.js';
 import { parseSeed, applySeed } from '../src/sut/seed.js';
 import type { ClientRecord } from '../src/ports.js';
 import { cryptoRandom } from '../src/runtime.js';
@@ -37,7 +38,7 @@ async function setup() {
   await store.saveClient({ ...base, clientId: 'pub', clientSecretHash: null, tokenEndpointAuthMethod: 'none' });
   const server = buildServer({
     store, signer, clock: { now: () => 1_000_000 }, random: cryptoRandom, issuer: ISSUER,
-    authenticate: async () => 'user-1', throttle: false, dynamicRegistration: true,
+    authenticate: async () => 'user-1', consent: consentAll('user-1'), throttle: false, dynamicRegistration: true,
   });
   return { server, store };
 }
