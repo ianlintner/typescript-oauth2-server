@@ -5,6 +5,7 @@ import { test, type TestContext } from 'node:test';
 import { format } from 'node:util';
 import { decodeJwt, decodeProtectedHeader, exportPKCS8, generateKeyPair, importJWK, jwtVerify } from 'jose';
 import { hashClientSecret } from '../src/client-auth.js';
+import { consentAll } from '../src/oauth.js';
 import {
   BACKCHANNEL_LOGOUT_EVENT, LOGOUT_TOKEN_TYP, buildLogoutToken, createBackchannelLogoutHandler,
   formLogoutTokenPost, type LogoutTokenSender,
@@ -265,6 +266,7 @@ async function setupConformance(handler: (ctx: LogoutContext) => Promise<void>) 
   const server = buildServer({
     store, signer, clock, random: cryptoRandomForTest, issuer: ISSUER,
     authenticate: makeTestAuthenticate(registry),
+    consent: consentAll('alice'),
     authTime: makeTestAuthTime(registry),
     endSession: makeTestEndSession(registry),
     sessionId: makeTestSessionId(registry),
