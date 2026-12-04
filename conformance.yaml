@@ -10,7 +10,52 @@
 # ratchet: an undeclared failure is a regression, and a deviation that stops
 # failing must be removed.
 implementation: ts-oauth2-server
-contract: b7620924068f32c8800cb23c8d47b6c1b2b6c583
-profiles: [core, token-lifecycle, oidc-basic, extended-grants, sender-constrained]
+contract: c10e6d15c9d3f5fd666d847365a3d97c7cb0c463
+profiles: [core, token-lifecycle, oidc-basic, extended-grants, sender-constrained, operations]
 endpoint: http://localhost:8080
-deviations: []
+deviations:
+  # Operations baseline at pin c10e6d1. Each entry matches one failing STABLE
+  # scenario; drafts are deferred by the runner and must not be declared.
+  # Ticket 2/6 implements the operational guards, ticket 4/6 social login.
+  - requirement: OPS-3.4-event-ingest-health-endpoint
+    profile: operations
+    reason: 'T-06 pending: 2/6 — /events/health is not implemented (404)'
+  - requirement: OPS-3.3-metrics-duration-histogram
+    profile: operations
+    reason: 'T-06 pending: 2/6 — aggregate request duration histogram not exposed'
+  - requirement: OPS-3.3-metrics-failed-authentications-counter
+    profile: operations
+    reason: 'T-06 pending: 2/6 — dedicated failed-authentication counter not exposed'
+  - requirement: OPS-3.3-metrics-prometheus-text-format
+    profile: operations
+    reason: 'T-06 pending: 2/6 — /metrics Prometheus exposition not implemented'
+  - requirement: OPS-3.3-metrics-request-counter-status-class
+    profile: operations
+    reason: 'T-06 pending: 2/6 — aggregate request/status-class counters not exposed'
+  - requirement: OPS-3.2-ready-200-database-ok
+    profile: operations
+    reason: 'T-06 pending: 2/6 — /ready readiness endpoint not implemented'
+  - requirement: OPS-3.2-ready-conformance-detail-no-secrets
+    profile: operations
+    reason: 'T-06 pending: 2/6 — /ready conformance detail not implemented'
+  - requirement: OPS-3.2-ready-conformance-detail
+    profile: operations
+    reason: 'T-06 pending: 2/6 — /ready signing-key detail not implemented'
+  - requirement: OPS-4.3-callback-provider-mismatch-invalid-request
+    profile: operations
+    reason: 'T-06 pending: 4/6 — social-login callback provider binding not implemented'
+  - requirement: OPS-4.2-callback-state-mismatch-access-denied
+    profile: operations
+    reason: 'T-06 pending: 4/6 — social-login callback state validation not implemented'
+  - requirement: OPS-4.2-callback-state-missing-access-denied
+    profile: operations
+    reason: 'T-06 pending: 4/6 — social-login callback state validation not implemented'
+  - requirement: OPS-4.3-callback-unsupported-provider-invalid-request
+    profile: operations
+    reason: 'T-06 pending: 4/6 — social-login provider registry not implemented'
+  - requirement: OPS-4.2-login-redirect-state
+    profile: operations
+    reason: 'T-06 pending: 4/6 — social-login /login redirect not implemented'
+  - requirement: OPS-4.1-provider-not-configured
+    profile: operations
+    reason: 'T-06 pending: 4/6 — social-login provider lookup not implemented'
