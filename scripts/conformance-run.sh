@@ -2,14 +2,18 @@
 # Start the TypeScript SUT in conformance mode and run the pinned shared
 # conformance runner against it, writing a JSON report. The runner's own
 # verdict is intentionally all-or-nothing and ignored at this layer: this
-# repository claims the `core` and `token-lifecycle` profiles with an explicit `deviations` list, and
-# CI gates the report with scripts/check-conformance-report.mjs (an undeclared
-# stable failure is a regression; a deviation that stops failing must go).
+# repository claims the profiles listed in conformance.yaml with an explicit
+# `deviations` list, and CI gates the report with
+# scripts/check-conformance-report.mjs (an undeclared stable failure is a
+# regression; a deviation that stops failing must go).
 #
 # usage: scripts/conformance-run.sh [REPORT] [CONTRACT_DIR] [SEED]
 #   default report: build/conformance-report.json
 #   default contract dir: .contract
 #   default seed: $CONTRACT_DIR/examples/seed.yaml
+#
+# When CONFORMANCE_SUT_CONFIG is set it is forwarded to the runner as
+# --sut-config; unset leaves the runner arguments unchanged.
 #
 # The seed pins issuer==http://localhost:8080, which OAUTH2_ISSUER must match.
 # A throwaway ES256 key is generated; it is test-only and discarded at exit.
@@ -70,12 +74,23 @@ done
 base_url="http://127.0.0.1:$port"
 
 # Runner's exit code is deliberately ignored; the gate reads the report.
+sut_config_args=()
+if [ -n "${CONFORMANCE_SUT_CONFIG:-}" ]; then
+  # The runner runs with --dir .contract/runner, so resolve caller-relative
+  # paths against the caller's cwd before handing them over.
+  case "$CONFORMANCE_SUT_CONFIG" in
+    /*) sut_config="$CONFORMANCE_SUT_CONFIG" ;;
+    *) sut_config="$PWD/$CONFORMANCE_SUT_CONFIG" ;;
+  esac
+  sut_config_args=(--sut-config "$sut_config")
+fi
 set +e
 pnpm --dir "$contract_dir/runner" exec tsx src/cli.ts run \
   --base-url "$base_url" --scenarios "$contract_dir/scenarios" --profile "${CONFORMANCE_PROFILE:-core}" \
   --contract "$pin" \
   --implementation "$(sed -n 's/^implementation:[[:space:]]*//p' conformance.yaml)" \
-  --report "$report"
+  --report "$report" \
+  "${sut_config_args[@]}"
 set -e
 
 mkdir -p "$(dirname "$report")"

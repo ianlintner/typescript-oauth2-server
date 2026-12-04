@@ -5,6 +5,7 @@ import { decodeProtectedHeader, importJWK, jwtVerify, type JWK } from 'jose';
 import { hashClientSecret, unsealClientHmacSecret, verifyClientSecret } from './client-auth.js';
 import { DPOP_SIGNING_ALGS, issueDpopNonce, validateDpopProof, type DpopNonceConfig } from './dpop.js';
 import { OAuthError } from './errors.js';
+import { buildFrontchannelLogoutPage } from './frontchannel-logout.js';
 import { ASSERTION_ALGS, candidateKeys as jwksCandidateKeys, fetchJwks } from './jwks.js';
 import { parseAuthorizationDetails, mergeJarParams, REQUEST_OBJECT_SIGNING_ALGS, verifyJar } from './jar-rar.js';
 import { logoutUriError, redirectUriMatches } from './redirect-uri.js';
@@ -17,9 +18,15 @@ export const CODE_TTL_SECONDS = 60;
 export const ACCESS_TOKEN_TTL_SECONDS = 3600;
 /** Unset unless the caller passes a value. */
 const DEFAULT_REFRESH_TOKEN_TTL_SECONDS = 86_400; // 24h default
-const REAUTH_GRACE_SECONDS = 5;
 /** Literal route bounds: CodeQL recognizes only literal `config.rateLimit` objects. */
 const AUTHORIZE_RATE_LIMIT = { max: 120, timeWindow: 60_000 };
+/**
+ * Conformance/test-only marker on a post-login replay: the original authorize
+ * request carried max_age. The numeric value is stripped from the replay so a
+ * freshly established session is not re-checked for staleness, but auth_time
+ * stays REQUIRED on the ID token (OIDC Core 2 / 3.1.2.1).
+ */
+export const MAX_AGE_REPLAY_MARKER = 'oauth2_test_max_age_requested';
 
 export interface OAuthDeps {
   store: Store;
@@ -61,6 +68,12 @@ export interface OAuthDeps {
    * access_denied. Never set in normal operation.
    */
   loginPath?: string | undefined;
+  /**
+   * Conformance/test mode only. Invoked just before redirecting to `loginPath`
+   * so the test login can remember the original authorize request and replay it
+   * after credentials are posted. Never set in normal operation.
+   */
+  rememberLoginRequest?: ((req: FastifyRequest, reply: FastifyReply) => void) | undefined;
   /**
    * Conformance/test mode only. When set, consent is granted only if this
    * returns true for (subject, clientId); otherwise the request fails closed
@@ -756,19 +769,28 @@ export function registerOAuthRoutes(
     const maxAgeRaw = single(params, 'max_age');
     if (maxAgeRaw !== undefined && !/^\d+$/.test(maxAgeRaw)) return fail('invalid_request');
     const maxAge = maxAgeRaw === undefined ? null : Number(maxAgeRaw);
+    // A post-login replay carries a marker (not the numeric max_age) when the
+    // original request asked for max_age. OIDC Core 2 still requires auth_time
+    // on the ID token, but the fresh session must not be re-checked for age.
+    const maxAgeReplay = deps.loginPath !== undefined && single(params, MAX_AGE_REPLAY_MARKER) === '1';
 
     let subject = deps.authenticate ? await deps.authenticate(req) : null;
     const authTime = subject && deps.authTime ? deps.authTime(req) : null;
-    // OIDC Core 3.1.2.1: prompt=login or a session older than max_age (or of unknown age) must re-authenticate.
-    // A login completed within REAUTH_GRACE_SECONDS counts as fresh so the post-login redirect does not loop.
+    // OIDC Core 3.1.2.1: prompt=login always forces a new authentication; a
+    // session older than max_age (or of unknown age) is stale. One-shot params
+    // are stripped from the post-login replay URL by the test login, so no
+    // grace window is needed here — a fresh session is not evidence that the
+    // user just re-authenticated for *this* request.
     const age = authTime === null ? null : deps.clock.now() - authTime;
-    const needsFresh = prompt.includes('login') || maxAge !== null;
-    const limit = (prompt.includes('login') ? 0 : maxAge ?? 0) + (needsFresh ? REAUTH_GRACE_SECONDS : 0);
-    if (subject && needsFresh && (age === null || age > limit)) subject = null;
+    if (subject && prompt.includes('login')) subject = null;
+    if (subject && maxAge !== null && (age === null || age > maxAge)) subject = null;
     if (!subject) {
       // prompt=none forbids any interactive login (OIDC Core 3.1.2.1).
       if (prompt.includes('none')) return fail('login_required');
-      if (deps.loginPath !== undefined) return reply.status(302).header('location', deps.loginPath).send();
+      if (deps.loginPath !== undefined) {
+        deps.rememberLoginRequest?.(req, reply);
+        return reply.status(302).header('location', deps.loginPath).send();
+      }
       return fail('access_denied');
     }
     if (deps.consent && !deps.consent(subject, client.clientId)) return fail('access_denied');
@@ -791,8 +813,9 @@ export function registerOAuthRoutes(
       expiresAt: deps.clock.now() + CODE_TTL_SECONDS,
       consumedAt: null,
       nonce,
-      // auth_time is claimed when max_age was requested (OIDC Core 2).
-      authTime: maxAge !== null ? authTime : null,
+      // auth_time is REQUIRED when max_age was requested, including on the
+      // post-login replay where the numeric max_age has been stripped.
+      authTime: maxAge !== null || maxAgeReplay ? authTime : null,
       authorizationDetails,
       sid: deps.sessionId?.(req) ?? null,
     });
@@ -1227,6 +1250,10 @@ export function registerOAuthRoutes(
     // session_supported claim would be false. Omit the keys rather than emit false.
     ...(deps.onLogout !== undefined ? { backchannel_logout_supported: true } : {}),
     ...(deps.onLogout !== undefined && deps.sessionId !== undefined ? { backchannel_logout_session_supported: true } : {}),
+    // OIDC Front-Channel Logout 1.0 (ticket 5): rendering needs the session
+    // participation set; sending `sid` additionally needs a session id source.
+    ...(deps.sessionParticipation !== undefined ? { frontchannel_logout_supported: true } : {}),
+    ...(deps.sessionParticipation !== undefined && deps.sessionId !== undefined ? { frontchannel_logout_session_supported: true } : {}),
     jwks_uri: `${deps.issuer}/.well-known/jwks.json`,
     userinfo_endpoint: `${deps.issuer}/oauth/userinfo`,
     revocation_endpoint: `${deps.issuer}/oauth/revoke`,
@@ -1399,6 +1426,33 @@ export function registerOAuthRoutes(
       }
     }
     if (sid !== null) await deps.sessionParticipation?.end(sid);
+
+    // Ticket 5 (D2): one front-channel iframe per client that received an ID
+    // token in the ending session AND registered a frontchannel_logout_uri.
+    // The redirect target was validated above, before the session ended, so an
+    // unregistered or malformed URI can never reach this page.
+    if (clients.length > 0) {
+      const records = await Promise.all(clients.map((id) => deps.store.getClient(id)));
+      const frontchannelClients = records.filter(
+        (c): c is ClientRecord => c != null && c.enabled === true
+          && typeof c.frontchannelLogoutUri === 'string' && c.frontchannelLogoutUri !== '',
+      );
+      if (frontchannelClients.length > 0) {
+        const page = buildFrontchannelLogoutPage({
+          issuer: deps.issuer,
+          sid,
+          nonce: deps.random.token(16),
+          clients: frontchannelClients,
+          ...(redirectTarget !== undefined ? { redirectTarget } : {}),
+        });
+        return reply
+          .status(200)
+          .header('content-type', 'text/html; charset=utf-8')
+          .header('cache-control', page.cacheControl)
+          .header('content-security-policy', page.contentSecurityPolicy)
+          .send(page.body);
+      }
+    }
     if (redirectTarget !== undefined) {
       return reply.status(302).header('location', redirectTarget).send();
     }
