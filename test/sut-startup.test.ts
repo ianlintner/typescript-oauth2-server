@@ -5,7 +5,7 @@ import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { exportPKCS8, generateKeyPair } from 'jose';
+import { decodeJwt, exportPKCS8, generateKeyPair } from 'jose';
 import { startServer, type RunningServer } from '../src/main.js';
 
 const SEED_PATH = new URL('./data/conformance-seed.yaml', import.meta.url).pathname;
@@ -175,6 +175,110 @@ test('confidential seeded secret authenticates only while conformance mode is on
   });
   await withServer(await baseEnv(), async (base) => {
     assert.equal(((await (await tokenReq(base)).json()) as { error: string }).error, 'invalid_client');
+  });
+});
+
+test('conformance login replays the authorize request that triggered it', async () => {
+  const env = { ...(await baseEnv()), OAUTH2_CONFORMANCE_MODE: '1', OAUTH2_CONFORMANCE_SEED: SEED_PATH };
+  await withServer(env, async (base) => {
+    const authorize = authorizeUrl(base, 'client-a', { state: 'replay-me' });
+    const first = await fetch(authorize, { redirect: 'manual' });
+    assert.equal(first.status, 302);
+    assert.equal(first.headers.get('location'), '/auth/login');
+    // The login step must remember the request so the runner can replay it;
+    // a cookie is the only channel the contract helper passes back to POST.
+    const returnCookie = (first.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+    assert.match(returnCookie, /^oauth2_test_return_to=.+/);
+
+    const ok = await fetch(`${base}/auth/login`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: returnCookie },
+      body: new URLSearchParams({ username: 'alice', password: 'test-only-password' }).toString(),
+    });
+    assert.equal(ok.status, 302);
+    const replay = ok.headers.get('location') ?? '';
+    assert.match(replay, /^\/oauth\/authorize\?/);
+    assert.equal(new URL(replay, base).searchParams.get('state'), 'replay-me');
+    assert.equal(new URL(replay, base).searchParams.get('prompt'), null);
+    const sessionCookie = (ok.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+    assert.match(sessionCookie, /^oauth2_test_session=.+/);
+
+    const granted = await fetch(new URL(replay, base).toString(), { redirect: 'manual', headers: { cookie: sessionCookie } });
+    assert.equal(granted.status, 302);
+    const target = new URL(granted.headers.get('location') ?? '');
+    assert.equal(target.searchParams.get('state'), 'replay-me');
+    assert.ok((target.searchParams.get('code') ?? '').length >= 32);
+  });
+});
+
+test('a max_age-triggered login replay still puts auth_time in the id_token', async () => {
+  const env = { ...(await baseEnv()), OAUTH2_CONFORMANCE_MODE: '1', OAUTH2_CONFORMANCE_SEED: SEED_PATH };
+  await withServer(env, async (base) => {
+    // No session: max_age=0 sends the browser to test login. OIDC Core 2/3.1.2.1
+    // requires auth_time on the ID token when max_age was requested.
+    const first = await fetch(authorizeUrl(base, 'client-a', { max_age: '0', state: 'replay-max-age' }), { redirect: 'manual' });
+    assert.equal(first.status, 302);
+    assert.equal(first.headers.get('location'), '/auth/login');
+    const returnCookie = (first.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+    assert.match(returnCookie, /^oauth2_test_return_to=.+/);
+
+    const ok = await fetch(`${base}/auth/login`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: returnCookie },
+      body: new URLSearchParams({ username: 'alice', password: 'test-only-password' }).toString(),
+    });
+    assert.equal(ok.status, 302);
+    const replay = ok.headers.get('location') ?? '';
+    const replayParams = new URL(replay, base).searchParams;
+    assert.match(replay, /^\/oauth\/authorize\?/);
+    // The numeric max_age must not be replayed: a fresh session is already
+    // valid, and a 0 value would re-trigger the stale check on clock drift.
+    assert.equal(replayParams.get('max_age'), null);
+    assert.equal(replayParams.get('state'), 'replay-max-age');
+    const sessionCookie = (ok.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+
+    const granted = await fetch(new URL(replay, base).toString(), { redirect: 'manual', headers: { cookie: sessionCookie } });
+    assert.equal(granted.status, 302);
+    const code = new URL(granted.headers.get('location') ?? '').searchParams.get('code');
+    assert.ok(code);
+
+    const res = await fetch(`${base}/oauth/token`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        authorization: `Basic ${Buffer.from('client-a:test-only-secret').toString('base64')}`,
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: 'https://client.example/callback',
+        code_verifier: 'v'.repeat(43),
+      }).toString(),
+    });
+    assert.equal(res.status, 200);
+    const idToken = (await res.json() as { id_token?: string }).id_token;
+    assert.ok(idToken);
+    const claims = decodeJwt(idToken);
+    assert.ok(
+      typeof claims.auth_time === 'number' && typeof claims.exp === 'number' && claims.auth_time < claims.exp,
+      `id_token must carry auth_time after a max_age login, got ${JSON.stringify(claims)}`,
+    );
+  });
+});
+
+test('prompt=login re-authenticates even a session established moments ago', async () => {
+  const env = { ...(await baseEnv()), OAUTH2_CONFORMANCE_MODE: '1', OAUTH2_CONFORMANCE_SEED: SEED_PATH };
+  await withServer(env, async (base) => {
+    const ok = await login(base, 'alice', 'test-only-password');
+    const sessionCookie = (ok.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+    const reauth = await fetch(authorizeUrl(base, 'client-a', { prompt: 'login' }), {
+      redirect: 'manual', headers: { cookie: sessionCookie },
+    });
+    assert.equal(reauth.status, 302);
+    assert.match(reauth.headers.get('location') ?? '', /^\/auth\/login/);
+    assert.equal(new URL(reauth.headers.get('location') ?? '', base).searchParams.get('code'), null);
   });
 });
 

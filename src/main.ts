@@ -1,6 +1,7 @@
 import { pathToFileURL } from 'node:url';
 import { loadConfig } from './config.js';
 import { deriveDpopNonceKey } from './dpop.js';
+import { deriveClientHmacKey } from './client-auth.js';
 import { cryptoRandom, systemClock } from './runtime.js';
 import { buildServer } from './server.js';
 import { createJoseSigner } from './signer.js';
@@ -12,7 +13,10 @@ import { startSweeper, type Sweeper } from './sweep.js';
 import type { Store } from './ports.js';
 import { assertSafeForConformance, conformanceModeFromEnv } from './sut/mode.js';
 import { applySeed, assertProvisionable, loadSeed } from './sut/seed.js';
-import { createTestRegistry, LOGIN_PATH, makeConsent, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, registerTestLoginRoutes } from './sut/routes.js';
+import { createTestRegistry, LOGIN_PATH, makeConsent, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, makeTestSessionId, registerTestLoginRoutes, rememberLoginRequest } from './sut/routes.js';
+import { createBackchannelLogoutHandler } from './backchannel-logout.js';
+import { setNetGuard } from './net-guard.js';
+import { InMemorySessionParticipation } from './session.js';
 
 export interface RunningServer {
   address: string;
@@ -40,12 +44,21 @@ export async function startServer(env: Record<string, string | undefined>): Prom
   let consent: ((subject: string, clientId: string) => boolean) | undefined;
   if (mode.enabled) {
     assertSafeForConformance(env, config);
+    // Conformance is loopback-only and fail-closed; allow the contract's
+    // 127.0.0.1 JWKS/back-channel receivers without opening private ranges.
+    setNetGuard({ allowLoopback: true });
     const seed = await loadSeed(mode.seedPath!);
     assertProvisionable(seed, { issuer: config.issuer, signingKeyId: config.signingKeyId });
-    await applySeed(seed, store);
+    await applySeed(seed, store, deriveClientHmacKey(config.sessionSecret));
     registry = createTestRegistry(seed.users, systemClock);
     consent = makeConsent(seed.users);
   }
+  const sessionParticipation = registry ? new InMemorySessionParticipation() : undefined;
+  const backchannelLogout = sessionParticipation
+    ? createBackchannelLogoutHandler({
+      store, signer, clock: systemClock, random: cryptoRandom, issuer: config.issuer,
+    })
+    : undefined;
 
   const server = buildServer({
     store,
@@ -58,12 +71,18 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     maxDelegationDepth: config.maxDelegationDepth,
     trustProxy: config.trustedProxies,
     dpopNonce: config.dpopNonce === 'required' ? { key: deriveDpopNonceKey(config.sessionSecret), required: true } : undefined,
+    hmacKey: deriveClientHmacKey(config.sessionSecret),
+    rateLimit: config.rateLimit === 'off' ? false : config.rateLimit === 'on' ? undefined : config.rateLimit,
     authenticate: registry ? makeTestAuthenticate(registry) : undefined,
     loginPath: registry ? LOGIN_PATH : undefined,
+    rememberLoginRequest: registry ? rememberLoginRequest : undefined,
     consent,
     authTime: registry ? makeTestAuthTime(registry) : undefined,
     userClaims: registry ? (sub) => registry!.claimsFor(sub) : undefined,
     endSession: registry ? makeTestEndSession(registry) : undefined,
+    sessionId: registry ? makeTestSessionId(registry) : undefined,
+    sessionParticipation,
+    onLogout: backchannelLogout,
     // Conformance mode is loopback-only with an in-memory store, so every scenario shares one source
     // address; per-source limits would lock later scenarios out after the runner's repeated-failure cases.
     throttle: mode.enabled ? false : undefined,

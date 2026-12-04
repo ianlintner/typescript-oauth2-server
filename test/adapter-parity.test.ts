@@ -140,9 +140,64 @@ for (const [name, make] of factories) {
       assert.equal(await b.consumeDpopJti(proof, 3000, 2000), true);
     } finally { await a.close(); await b.close(); }
   });
+  test(`${name}: grant cascade revokes access tokens in the same transaction`, async () => {
+    const a = make();
+    await a.init();
+    const id = `client-${crypto.randomUUID()}`;
+    const grant = `g-${id}`;
+    const at = (jti: string, g: string | null) => ({ jti, clientId: id, subject: 'user', scope: 'read', expiresAt: 100_000, revokedAt: null, tokenHash: null, grant: g });
+    const rt = (jti: string, family: string) => ({ jti, clientId: id, subject: 'user', scope: 'read', expiresAt: 100_000, family, parentJti: null, revokedAt: null, revokedByReplayAt: null });
+    try {
+      await a.saveClient({ clientId: id, clientSecretHash: null, redirectUris: [], grantTypes: [], scopes: [], enabled: true });
+      await a.saveAccessToken(at(`at-${id}`, grant));
+      await a.saveAccessToken(at(`at-null-${id}`, null));
+      await a.saveAccessToken(at(`at-other-${id}`, `other-${id}`));
+      await a.saveRefreshToken(rt(`rt-${id}`, grant));
+      await a.saveRefreshToken(rt(`rt-other-${id}`, `other-${id}`));
+      // A different client never matches, so nothing is revoked.
+      assert.equal(await a.revokeGrant(grant, 1000, `not-${id}`), 0);
+      assert.ok(await a.getAccessToken(`at-${id}`, 1000));
+      await a.transaction(async tx => { assert.equal(await tx.revokeGrant(grant, 1000, id), 1); });
+      assert.equal(await a.getAccessToken(`at-${id}`, 1000), null);
+      assert.equal(await a.getRefreshToken(`rt-${id}`, 1000), null);
+      assert.ok(await a.getAccessToken(`at-null-${id}`, 1000));
+      assert.ok(await a.getAccessToken(`at-other-${id}`, 1000));
+      assert.ok(await a.getRefreshToken(`rt-other-${id}`, 1000));
+    } finally { await a.close(); }
+  });
 }
 
 for (const [name, make] of factories) {
+  test(`${name}: OIDC logout client registration metadata survives save/load and update`, async () => {
+    const a = make();
+    await a.init();
+    const id = `logout-${crypto.randomUUID()}`;
+    const base = { clientId: id, clientSecretHash: null, redirectUris: ['https://client.example/cb'], grantTypes: ['authorization_code'], scopes: ['openid'], enabled: true };
+    try {
+      await a.saveClient({
+        ...base,
+        postLogoutRedirectUris: ['https://client.example/out'],
+        backchannelLogoutUri: 'https://client.example/bcl',
+        backchannelLogoutSessionRequired: true,
+        frontchannelLogoutUri: 'https://client.example/fcl',
+        frontchannelLogoutSessionRequired: false,
+      });
+      const stored = await a.getClient(id);
+      assert.ok(stored);
+      assert.deepEqual(stored.postLogoutRedirectUris, ['https://client.example/out']);
+      assert.equal(stored.backchannelLogoutUri, 'https://client.example/bcl');
+      assert.equal(stored.backchannelLogoutSessionRequired, true);
+      assert.equal(stored.frontchannelLogoutUri, 'https://client.example/fcl');
+      assert.equal(stored.frontchannelLogoutSessionRequired, false);
+      // A partial update replaces the metadata rather than leaving stale values.
+      await a.saveClient({ ...base, postLogoutRedirectUris: ['https://client.example/new'], backchannelLogoutSessionRequired: false });
+      const updated = await a.getClient(id);
+      assert.deepEqual(updated?.postLogoutRedirectUris, ['https://client.example/new']);
+      assert.equal(updated?.backchannelLogoutSessionRequired, false);
+      assert.equal(updated?.backchannelLogoutUri, undefined);
+      assert.equal(updated?.frontchannelLogoutUri, undefined);
+    } finally { await a.close(); }
+  });
   test(`${name}: window counters, live counts and expiry sweep behave the same across replicas`, async () => {
     const a = make(); const b = make();
     await a.init(); await b.init();
