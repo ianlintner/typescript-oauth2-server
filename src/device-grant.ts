@@ -355,35 +355,37 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     const guard = guessGuard(req, subject);
     if (guard.limited !== null) return tooManyGuesses(reply, guard.limited);
     const code = normalizeUserCode(rawCode);
-    // Stores predating getDeviceCodeByUserCode cannot render client/scope; the code-entry
-    // form still works (the decision POST resolves atomically via resolveDeviceCode).
-    const pending = code && deps.store.getDeviceCodeByUserCode
-      ? await deps.store.getDeviceCodeByUserCode(sha256(code)) : null;
+    // Stores predating getDeviceCodeByUserCode cannot render client/scope. For a
+    // syntactically valid code they still render a neutral approve/deny form; the
+    // decision POST resolves atomically via resolveDeviceCode, so no page lookup
+    // and no guess failure is recorded on that compatibility path.
+    const canLookUp = typeof deps.store.getDeviceCodeByUserCode === 'function';
+    const pending = code && canLookUp
+      ? await deps.store.getDeviceCodeByUserCode!(sha256(code)) : null;
     const live = pending && pending.expiresAt > deps.clock.now() && pending.status === 'pending' ? pending : null;
-    if (code && !live) guard.noteFailure();
-    const token = issueCsrf(approvalKey, csrf, deps.clock.now(), rawCode, subject);
+    if (code && canLookUp && !live) guard.noteFailure();
+    // Without a code there is nothing to bind an approval to: show the entry form
+    // only, so a page flood cannot evict other users' single-use states.
+    const token = code ? issueCsrf(approvalKey, csrf, deps.clock.now(), rawCode, subject) : '';
     const client = escapeHtml(live?.clientId ?? '');
     const scope = escapeHtml(live?.scope ?? '');
     const shownCode = escapeHtml(rawCode);
-    const body = `<!doctype html><html><head><title>Device verification</title></head><body>
-  <h1>Device verification</h1>
-  ${live
-      ? `<p>Client ${client}</p><p>Scope ${scope}</p>
-  <form method="post" action="/oauth/device/verify">
+    const decisionForm = `<form method="post" action="/oauth/device/verify">
   <input type="hidden" name="user_code" value="${shownCode}">
   <input type="hidden" name="csrf" value="${token}">
   <button type="submit" name="action" value="approve">Approve</button>
   <button type="submit" name="action" value="deny">Deny</button>
-  </form>`
-      : `<p>That code is unknown, expired or already used.</p>
+  </form>`;
+    const body = `<!doctype html><html><head><title>Device verification</title></head><body>
+  <h1>Device verification</h1>
+  ${live
+      ? `<p>Client ${client}</p><p>Scope ${scope}</p>
+  ${decisionForm}`
+      : `${code && canLookUp ? '<p>That code is unknown, expired or already used.</p>' : ''}
   <form method="get" action="/oauth/device/verify">
-  <label>User code <input name="user_code"></label><button type="submit">Continue</button>
+  <label>User code <input name="user_code" value="${shownCode}"></label><button type="submit">Continue</button>
   </form>
-  <form method="post" action="/oauth/device/verify">
-  <input type="hidden" name="user_code" value="${shownCode}">
-  <input type="hidden" name="csrf" value="${token}">
-  <button type="submit" name="action" value="deny">Deny</button>
-  </form>`}
+  ${code ? decisionForm : ''}`}
   </body></html>`;
     return reply.type('text/html; charset=utf-8').send(body);
   });

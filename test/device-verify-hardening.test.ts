@@ -199,6 +199,30 @@ test('GET verify throttles repeated wrong codes for an authenticated user', asyn
   await s.server.close();
 });
 
+// Review round 3: legacy-store pages must offer approve (not just deny) and must not
+// consume a guess window for codes the store cannot look up.
+test('legacy store verification page offers approval and does not throttle valid codes', async () => {
+  const s = await setup({ withoutUserCodeLookup: true });
+  for (let i = 0; i < 7; i += 1) {
+    const dev = await s.authorization('read');
+    const page = await s.verifyPage(dev.user_code);
+    assert.equal(page.statusCode, 200);
+    assert.match(page.body, /name="action" value="approve"/);
+  }
+  await s.server.close();
+});
+
+// Review round 3: a GET with no user_code must not mint an unbounded number of CSRF states.
+test('GET verify without a user code does not issue an anti-forgery value', async () => {
+  const s = await setup();
+  for (let i = 0; i < 200; i += 1) {
+    const page = await s.server.inject({ method: 'GET', url: '/oauth/device/verify' });
+    assert.equal(page.statusCode, 200);
+    assert.ok(!page.body.includes('name="csrf"'));
+  }
+  await s.server.close();
+});
+
 // Review fix: an embedder Store without getDeviceCodeByUserCode can still approve.
 test('approval succeeds with a legacy store lacking getDeviceCodeByUserCode', async () => {
   const s = await setup({ withoutUserCodeLookup: true });
