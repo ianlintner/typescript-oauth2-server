@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { decodeJwt, exportPKCS8, generateKeyPair, SignJWT } from 'jose';
 import { hashClientSecret } from '../src/client-auth.js';
+import { consentAll } from '../src/oauth.js';
 import type { Clock } from '../src/ports.js';
 import { cryptoRandom } from '../src/runtime.js';
 import { InMemorySessionParticipation } from '../src/session.js';
@@ -34,7 +35,7 @@ async function setup(opts: { participation?: SessionParticipation } = {}) {
   const clock: Clock = { now: () => 1_000_000 };
   const server = buildServer({
     store, signer, clock, random: cryptoRandom, issuer: ISSUER,
-    authenticate: async () => 'alice',
+    authenticate: async () => 'alice', consent: consentAll('alice'),
     sessionId: () => 'sid-abc',
     sessionParticipation: opts.participation,
   });
@@ -58,6 +59,7 @@ async function setupConformance(opts: { onLogout?: (ctx: LogoutContext) => void 
   const server = buildServer({
     store, signer, clock, random: cryptoRandom, issuer: ISSUER,
     authenticate: makeTestAuthenticate(registry),
+    consent: consentAll('alice'),
     authTime: makeTestAuthTime(registry),
     endSession: makeTestEndSession(registry),
     sessionId: makeTestSessionId(registry),
