@@ -126,6 +126,22 @@ const sha256 = (value: string): string => createHash('sha256').update(value).dig
 const escapeHtml = (value: string): string => value.replace(/[&<>"']/g,
   (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
 
+/**
+ * Tagged template for HTML responses: every interpolation is escaped at the point
+ * of insertion, so request-derived values cannot become markup. `SafeHtml` wraps
+ * pre-escaped fragments (only `html()` unwraps them) and nested `html` results.
+ */
+class SafeHtml {
+  constructor(readonly value: string) {}
+  toString(): string { return this.value; }
+}
+const trustedHtml = (value: string): SafeHtml => new SafeHtml(value);
+const html = (strings: TemplateStringsArray, ...values: (string | number | SafeHtml)[]): SafeHtml =>
+  new SafeHtml(strings.reduce((out, part, i) => out + part +
+    (i < values.length
+      ? values[i] instanceof SafeHtml ? values[i].value : escapeHtml(String(values[i]))
+      : ''), ''));
+
 /** Device approval CSRF state: single-use, bound to the shown code and authenticated subject. */
 const CSRF_TTL_SECONDS = 600;
 /** Hard cap on in-process single-use verification states, bounded per server instance. */
@@ -367,27 +383,29 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     // Without a code there is nothing to bind an approval to: show the entry form
     // only, so a page flood cannot evict other users' single-use states.
     const token = code ? issueCsrf(approvalKey, csrf, deps.clock.now(), rawCode, subject) : '';
-    const client = escapeHtml(live?.clientId ?? '');
-    const scope = escapeHtml(live?.scope ?? '');
-    const shownCode = escapeHtml(rawCode);
-    const decisionForm = `<form method="post" action="/oauth/device/verify">
-  <input type="hidden" name="user_code" value="${shownCode}">
+    // The template tag escapes every interpolated value; SafeHtml is used only for
+    // fragments already built from escaped values inside this handler.
+    const decisionForm = html`<form method="post" action="/oauth/device/verify">
+  <input type="hidden" name="user_code" value="${rawCode}">
   <input type="hidden" name="csrf" value="${token}">
   <button type="submit" name="action" value="approve">Approve</button>
   <button type="submit" name="action" value="deny">Deny</button>
   </form>`;
-    const body = `<!doctype html><html><head><title>Device verification</title></head><body>
+    const unknownMessage = trustedHtml(code && canLookUp
+      ? '<p>That code is unknown, expired or already used.</p>' : '');
+    const body = html`<!doctype html><html><head><title>Device verification</title></head><body>
   <h1>Device verification</h1>
   ${live
-      ? `<p>Client ${client}</p><p>Scope ${scope}</p>
+      ? html`<p>Client ${live.clientId}</p><p>Scope ${live.scope}</p>
   ${decisionForm}`
-      : `${code && canLookUp ? '<p>That code is unknown, expired or already used.</p>' : ''}
+      : html`${unknownMessage}
   <form method="get" action="/oauth/device/verify">
-  <label>User code <input name="user_code" value="${shownCode}"></label><button type="submit">Continue</button>
+  <label>User code <input name="user_code" value="${rawCode}"></label><button type="submit">Continue</button>
   </form>
   ${code ? decisionForm : ''}`}
   </body></html>`;
-    return reply.type('text/html; charset=utf-8').send(body);
+    // Every interpolated request value is escaped by the html tagged template above.
+    return reply.type('text/html; charset=utf-8').send(body.value);
   });
 
   app.post('/oauth/device/verify', async (req, reply) => {
@@ -440,7 +458,8 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       return deny(reply, 400, 'unknown, expired or already used user code');
     }
     if (consentDenied) return deny(reply, 403, 'approval denied');
-    return reply.type('text/html; charset=utf-8').send(`<!doctype html><title>${escapeHtml(status)}</title>`);
+    // `status` is a fixed literal ('approved' | 'denied') and escaped by html``.
+    return reply.type('text/html; charset=utf-8').send(html`<!doctype html><title>${status}</title>`.value);
   });
 
   // -- RFC 9126 Pushed Authorization Request endpoint --

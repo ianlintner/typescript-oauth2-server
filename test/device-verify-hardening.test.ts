@@ -112,6 +112,7 @@ test('device verify page shows the client and scope and issues a fresh anti-forg
   // Must never echo the code or another caller-provided string without escaping it.
   const injected = await s.verifyPage('<img src=x onerror=alert(1)>');
   assert.ok(!injected.body.includes('<img src=x onerror=alert(1)>'));
+  assert.match(injected.body, /&lt;img src=x onerror=alert\(1\)&gt;/, 'user code is HTML-escaped exactly once');
   await s.server.close();
 });
 
