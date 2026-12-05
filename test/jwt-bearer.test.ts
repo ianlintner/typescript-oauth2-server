@@ -229,6 +229,27 @@ test('scope escalation is rejected', async () => {
   assert.equal(res.json().error, 'invalid_scope');
 });
 
+test('consolidated scope validation rejects before issuer lookup and does not burn the assertion', async () => {
+  const c = await setup();
+  const assertion = await c.sign();
+
+  // Unsupported scope is rejected before the trusted issuer is resolved, so an
+  // unknown issuer cannot be probed through the error difference.
+  const unknown = await c.sign({ iss: 'https://unregistered.example' });
+  const probe = await c.jwtb(unknown, { scope: 'admin' });
+  assert.equal(probe.statusCode, 400);
+  assert.equal(probe.json().error, 'invalid_scope');
+
+  // An assertion refused for an unsupported scope remains exchangeable with an
+  // allowed scope afterwards (the jti was never consumed).
+  const refused = await c.jwtb(assertion, { scope: 'admin' });
+  assert.equal(refused.statusCode, 400);
+  assert.equal(refused.json().error, 'invalid_scope');
+  const retry = await c.jwtb(assertion, { scope: 'read' });
+  assert.equal(retry.statusCode, 200, retry.body);
+  assert.equal((retry.json() as { scope?: string }).scope, 'read');
+});
+
 test('admin: create, list and delete trusted issuers', async () => {
   const sigKey = await generateKeyPair('ES256', { extractable: true });
   const store = new SqliteStore(':memory:'); await store.init();

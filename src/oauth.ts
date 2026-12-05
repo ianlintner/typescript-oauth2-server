@@ -694,9 +694,6 @@ export function registerOAuthRoutes(
     // committing the assertion's replay entry: an unsupported scope must return
     // invalid_scope without burning the (issuer, jti) pair, so a retry with an
     // allowed scope still succeeds instead of failing as a replay.
-    const scope = (single(form, 'scope') ?? '').trim();
-    const scopesList = scope ? scope.split(' ') : [];
-    if (scopesList.some((s) => !client.scopes.includes(s))) throw new OAuthError('invalid_scope');
     const resource = requestedResource(client, form);
 
     const jti = verifiedPayload.jti as string;
