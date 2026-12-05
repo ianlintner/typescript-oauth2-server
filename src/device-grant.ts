@@ -1,4 +1,4 @@
-import { createHash, randomInt } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { importJWK, type JWK } from 'jose';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { OAuthError } from './errors.js';
@@ -11,7 +11,7 @@ import { creationKey, resolveThrottle, tooManyRequests, type ThrottleConfig } fr
 // Reuse the core module's shared helpers and client auth so slice semantics stay identical.
 import {
   authenticateClient, bearerToken, rejectDuplicates, safeEqual, single,
-  type OAuthDeps, JWT_BEARER_GRANT_TYPE,
+  type ConsentHook, type OAuthDeps, JWT_BEARER_GRANT_TYPE,
 } from './oauth.js';
 
 export const DEVICE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code';
@@ -77,6 +77,20 @@ export interface ExtDeps {
   /** Device verification UI; when set, POST /oauth/device/verify approves/denies a code. */
   deviceLoginPath?: string | undefined;
   authenticate?: ((req: FastifyRequest) => Promise<string | null>) | undefined;
+  /**
+   * Decision policy for device approval, with the same shape as the authorization
+   * endpoint's consent hook (extended with the pending request's scope). When it
+   * returns false the device receives `access_denied`. Defaults to allowing when
+   * unset, since device verification already requires an explicit user POST.
+   */
+  deviceConsent?: ConsentHook | undefined;
+  /**
+   * Key for signing the device-verification anti-forgery value. Derive from the
+   * operator's session secret. The single-use record is held in process memory,
+   * so GET and POST for one approval must reach the same instance; supplying a
+   * shared key does not remove that requirement.
+   */
+  deviceApprovalKey?: Buffer | string | undefined;
   /** Whether dynamic client registration (RFC 7591) is enabled. Defaults off. */
   dynamicRegistration?: boolean | undefined;
   /** Bounds on failed client authentication and anonymous record creation. Defaults apply; `false` disables. */
@@ -108,6 +122,78 @@ async function admitRecord(
 }
 
 const sha256 = (value: string): string => createHash('sha256').update(value).digest('hex');
+
+const escapeHtml = (value: string): string => value.replace(/[&<>"']/g,
+  (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
+
+/**
+ * Tagged template for HTML responses: every interpolation is escaped at the point
+ * of insertion, so request-derived values cannot become markup. `SafeHtml` wraps
+ * pre-escaped fragments (only `html()` unwraps them) and nested `html` results.
+ */
+class SafeHtml {
+  constructor(readonly value: string) {}
+  toString(): string { return this.value; }
+}
+const trustedHtml = (value: string): SafeHtml => new SafeHtml(value);
+const html = (strings: TemplateStringsArray, ...values: (string | number | SafeHtml)[]): SafeHtml =>
+  new SafeHtml(strings.reduce((out, part, i) => out + part +
+    (i < values.length
+      ? values[i] instanceof SafeHtml ? values[i].value : escapeHtml(String(values[i]))
+      : ''), ''));
+
+/** Device approval CSRF state: single-use, bound to the shown code and authenticated subject. */
+const CSRF_TTL_SECONDS = 600;
+/** Hard cap on in-process single-use verification states, bounded per server instance. */
+const CSRF_MAX_ENTRIES = 10_000;
+
+type CsrfState = { nonce: string; userCode: string; subject: string; expiresAt: number };
+type CsrfStore = Map<string, CsrfState>;
+
+function csrfDigest(key: Buffer | string, nonce: string, userCode: string, subject: string, expiresAt: number): string {
+  return createHmac('sha256', key)
+    .update(`${nonce}|${normalizeUserCode(userCode)}|${subject}|${expiresAt}`)
+    .digest('hex');
+}
+
+/**
+ * Mint a signed value carrying the normalised user code, subject and expiry. Only
+ * a hash of the value and its nonce state are retained in-process; the signature
+ * prevents forgery and the map entry enforces single use.
+ */
+function issueCsrf(
+  key: Buffer | string, csrf: CsrfStore, now: number, userCode: string, subject: string,
+): string {
+  const nonce = randomBytes(24).toString('hex');
+  const expiresAt = now + CSRF_TTL_SECONDS;
+  const digest = csrfDigest(key, nonce, userCode, subject, expiresAt);
+  csrf.set(sha256(digest), { nonce, userCode, subject, expiresAt });
+  for (const [hash, state] of csrf) if (state.expiresAt <= now) csrf.delete(hash);
+  // Map iteration is insertion order: evict the oldest states first when a page
+  // flood outpaces expiry, so memory is bounded even without a clock advance.
+  while (csrf.size > CSRF_MAX_ENTRIES) {
+    const oldest = csrf.keys().next();
+    if (oldest.done) break;
+    csrf.delete(oldest.value);
+  }
+  return digest;
+}
+
+function verifyCsrf(
+  key: Buffer | string, csrf: CsrfStore, now: number, value: string | undefined, userCode: string, subject: string,
+): boolean {
+  if (!value) return false;
+  const entry = csrf.get(sha256(value));
+  if (!entry || entry.expiresAt <= now) return false;
+  const { nonce, expiresAt, userCode: shown, subject: bound } = entry;
+  const expected = csrfDigest(key, nonce, shown, bound, expiresAt);
+  const a = Buffer.from(expected);
+  const b = Buffer.from(value);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return false;
+  if (normalizeUserCode(shown) !== normalizeUserCode(userCode) || bound !== subject) return false;
+  csrf.delete(sha256(value));
+  return true;
+}
 
 /** Unbiased user code "ABCD-EFGH" (RFC 8628 §6.1); ~34 bits, short-lived and rate-limited by expiry. */
 function randomUserCode(): string {
@@ -241,22 +327,24 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
   app.post('/oauth/device', deviceAuth);
 
   // -- RFC 8628 device verification UI (approve/deny) --
-  app.get('/oauth/device/verify', async (_req, reply) =>
-    reply.type('text/html; charset=utf-8').send('<!doctype html><title>Device verification</title>'));
-  app.post('/oauth/device/verify', async (req, reply) => {
-    const form = req.body;
-    if (!(form instanceof URLSearchParams)) {
-      return reply.status(400).type('text/plain').send('content-type must be application/x-www-form-urlencoded');
-    }
-    const userCode = single(form, 'user_code');
-    const action = single(form, 'action');
-    if (!userCode || (action !== 'approve' && action !== 'deny')) {
-      return reply.status(400).type('text/plain').send('user_code and action (approve|deny) are required');
-    }
-    // Both decisions require an authenticated end user; anonymous callers cannot approve or deny.
-    const subject = deps.authenticate ? await deps.authenticate(req) : null;
-    if (!subject) return reply.status(403).type('text/plain').send('authentication required');
-    const status = action === 'approve' ? 'approved' : 'denied';
+  const approvalKey: Buffer | string = deps.deviceApprovalKey ?? randomBytes(32);
+  const csrf: CsrfStore = new Map();
+  const deny = (reply: FastifyReply, status: number, message: string) =>
+    reply.status(status).type('text/plain').send(message);
+  const sameOrigin = (origin: string): boolean => {
+    try {
+      // Compare full origins, not just hosts: an http:// Origin must not pass for an https issuer.
+      return new URL(origin).origin === new URL(deps.issuer).origin;
+    } catch { return false; }
+  };
+
+  /**
+   * Shared RFC 8628 §5.1 brute-force guard for user-code lookups. Returns the retry-after
+   * seconds when the source has exhausted its window, otherwise null; `noteFailure` counts
+   * a miss. Both the verification page and the decision POST call this so a page lookup
+   * cannot be used as an unlimited user-code oracle.
+   */
+  const guessGuard = (req: FastifyRequest, subject: string): { limited: number | null; noteFailure: () => void } => {
     const now = deps.clock.now();
     const key = `${req.ip}|${subject}`;
     let g = guessState.get(key);
@@ -264,16 +352,114 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       g = { count: 0, windowStart: now };
       guessState.set(key, g);
     }
-    if (g.count >= USER_CODE_MAX_FAILURES) {
-      return reply.status(429).header('retry-after', String(USER_CODE_WINDOW_SECONDS - (now - g.windowStart)))
-        .type('text/plain').send('too many attempts');
+    return {
+      limited: g.count >= USER_CODE_MAX_FAILURES
+        ? Math.max(1, USER_CODE_WINDOW_SECONDS - (now - g.windowStart)) : null,
+      noteFailure: () => { g!.count += 1; },
+    };
+  };
+  const tooManyGuesses = (reply: FastifyReply, retryAfter: number) =>
+    reply.status(429).header('retry-after', String(retryAfter)).type('text/plain').send('too many attempts');
+
+  app.get('/oauth/device/verify', async (req, reply) => {
+    const query = req.query as { user_code?: string } | undefined;
+    const rawCode = typeof query?.user_code === 'string' ? query.user_code : '';
+    // The verification page is an authenticated view of a pending request: unauthenticated
+    // callers get no page state and learn nothing about any user code.
+    const subject = deps.authenticate ? await deps.authenticate(req) : null;
+    if (!subject) return deny(reply, 403, 'authentication required');
+    const guard = guessGuard(req, subject);
+    if (guard.limited !== null) return tooManyGuesses(reply, guard.limited);
+    const code = normalizeUserCode(rawCode);
+    // Stores predating getDeviceCodeByUserCode cannot render client/scope. For a
+    // syntactically valid code they still render a neutral approve/deny form; the
+    // decision POST resolves atomically via resolveDeviceCode, so no page lookup
+    // and no guess failure is recorded on that compatibility path.
+    const canLookUp = typeof deps.store.getDeviceCodeByUserCode === 'function';
+    const pending = code && canLookUp
+      ? await deps.store.getDeviceCodeByUserCode!(sha256(code)) : null;
+    const live = pending && pending.expiresAt > deps.clock.now() && pending.status === 'pending' ? pending : null;
+    if (code && canLookUp && !live) guard.noteFailure();
+    // Without a code there is nothing to bind an approval to: show the entry form
+    // only, so a page flood cannot evict other users' single-use states.
+    const token = code ? issueCsrf(approvalKey, csrf, deps.clock.now(), rawCode, subject) : '';
+    // The template tag escapes every interpolated value; SafeHtml is used only for
+    // fragments already built from escaped values inside this handler.
+    const decisionForm = html`<form method="post" action="/oauth/device/verify">
+  <input type="hidden" name="user_code" value="${rawCode}">
+  <input type="hidden" name="csrf" value="${token}">
+  <button type="submit" name="action" value="approve">Approve</button>
+  <button type="submit" name="action" value="deny">Deny</button>
+  </form>`;
+    const unknownMessage = trustedHtml(code && canLookUp
+      ? '<p>That code is unknown, expired or already used.</p>' : '');
+    const body = html`<!doctype html><html><head><title>Device verification</title></head><body>
+  <h1>Device verification</h1>
+  ${live
+      ? html`<p>Client ${live.clientId}</p><p>Scope ${live.scope}</p>
+  ${decisionForm}`
+      : html`${unknownMessage}
+  <form method="get" action="/oauth/device/verify">
+  <label>User code <input name="user_code" value="${rawCode}"></label><button type="submit">Continue</button>
+  </form>
+  ${code ? decisionForm : ''}`}
+  </body></html>`;
+    // Every interpolated request value is escaped by the html tagged template above.
+    return reply.type('text/html; charset=utf-8').send(body.value);
+  });
+
+  app.post('/oauth/device/verify', async (req, reply) => {
+    const form = req.body;
+    if (!(form instanceof URLSearchParams)) {
+      return deny(reply, 400, 'content-type must be application/x-www-form-urlencoded');
     }
-    const ok = await deps.store.resolveDeviceCode(sha256(normalizeUserCode(userCode)), status, subject, deps.clock.now());
+    const userCode = single(form, 'user_code');
+    const action = single(form, 'action');
+    if (!userCode || (action !== 'approve' && action !== 'deny')) {
+      return deny(reply, 400, 'user_code and action (approve|deny) are required');
+    }
+    // Origin is only a supplementary check: browsers may omit it on same-origin posts.
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && !sameOrigin(origin)) return deny(reply, 403, 'origin not allowed');
+    // Both decisions require an authenticated end user; anonymous callers cannot approve or deny.
+    const subject = deps.authenticate ? await deps.authenticate(req) : null;
+    if (!subject) return deny(reply, 403, 'authentication required');
+    if (!verifyCsrf(approvalKey, csrf, deps.clock.now(), single(form, 'csrf'), userCode, subject)) {
+      return deny(reply, 403, 'invalid verification state');
+    }
+    const status = action === 'approve' ? 'approved' : 'denied';
+    const now = deps.clock.now();
+    const codeHash = sha256(normalizeUserCode(userCode));
+    const guard = guessGuard(req, subject);
+    if (guard.limited !== null) return tooManyGuesses(reply, guard.limited);
+    let consentDenied = false;
+    if (status === 'approved' && deps.deviceConsent) {
+      // A consent policy needs the client/scope to decide; stores without a user-code
+      // lookup cannot supply them, so such an embedder must provide the lookup method.
+      const pending = deps.store.getDeviceCodeByUserCode
+        ? await deps.store.getDeviceCodeByUserCode(codeHash) : null;
+      if (!pending || pending.expiresAt <= now || pending.status !== 'pending') {
+        guard.noteFailure();
+        return deny(reply, 400, 'unknown, expired or already used user code');
+      }
+      const scope = pending.scope.split(' ').filter((s) => s !== '');
+      if (!deps.deviceConsent(subject, pending.clientId, { scope, prompt: [], fresh: true })) {
+        // The device still needs a terminal answer: record a denial rather than
+        // leaving it to poll until expiry.
+        consentDenied = true;
+      }
+    }
+    const finalStatus = consentDenied ? 'denied' : status;
+    // resolveDeviceCode is the atomic decision: it rejects unknown, expired and already
+    // decided codes, so no separate pre-lookup is needed when no consent hook is set.
+    const ok = await deps.store.resolveDeviceCode(codeHash, finalStatus, subject, deps.clock.now());
     if (!ok) {
-      g.count += 1;
-      return reply.status(400).type('text/plain').send('unknown, expired or already used user code');
+      guard.noteFailure();
+      return deny(reply, 400, 'unknown, expired or already used user code');
     }
-    return reply.type('text/html; charset=utf-8').send(`<!doctype html><title>${status}</title>`);
+    if (consentDenied) return deny(reply, 403, 'approval denied');
+    // `status` is a fixed literal ('approved' | 'denied') and escaped by html``.
+    return reply.type('text/html; charset=utf-8').send(html`<!doctype html><title>${status}</title>`.value);
   });
 
   // -- RFC 9126 Pushed Authorization Request endpoint --
