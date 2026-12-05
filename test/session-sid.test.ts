@@ -214,7 +214,7 @@ test('logout resolves sid from the hint when no live session hook is available',
   });
   const clock: Clock = { now: () => 1_000_000 };
   const hint = await new SignJWT({ sub: 'alice', sid: 'sid-from-hint', aud: 'conf' })
-    .setProtectedHeader({ alg: 'ES256', kid: 'k3' })
+    .setProtectedHeader({ alg: 'ES256', kid: 'k3', typ: 'JWT' })
     .setIssuer(ISSUER).setIssuedAt(1_000_000).setExpirationTime(1_000_000 + 3600)
     .sign(pair.privateKey);
   const server = buildServer({
