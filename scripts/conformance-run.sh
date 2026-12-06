@@ -16,7 +16,9 @@
 # --sut-config; unset leaves the runner arguments unchanged.
 #
 # The seed pins issuer==http://localhost:8080, which OAUTH2_ISSUER must match.
-# A throwaway ES256 key is generated; it is test-only and discarded at exit.
+# A throwaway ES256 key and session secret are generated; both are test-only and
+# discarded at exit. Generating the secret avoids committing a high-entropy
+# literal that secret scanners (gitleaks, Semgrep) flag even when fake.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -40,24 +42,57 @@ trap cleanup EXIT
 openssl ecparam -name prime256v1 -genkey -noout -out "$work/key.pem"
 openssl pkcs8 -topk8 -nocrypt -in "$work/key.pem" -out "$work/key.p8"
 key_pem="$(cat "$work/key.p8")"
+session_secret="$(openssl rand -hex 32)"
 
 # Allocate a free loopback port (parsePort forbids 0, so pick a real ephemeral one).
 free_port="$(node scripts/free-port.mjs)"
 
+# Runner's exit code is deliberately ignored; the gate reads the report.
+sut_config_args=()
+if [ -n "${CONFORMANCE_SUT_CONFIG:-}" ]; then
+  # The runner runs with --dir .contract/runner, so resolve caller-relative
+  # paths against the caller's cwd before handing them over.
+  case "$CONFORMANCE_SUT_CONFIG" in
+    /*) sut_config="$CONFORMANCE_SUT_CONFIG" ;;
+    *) sut_config="$PWD/$CONFORMANCE_SUT_CONFIG" ;;
+  esac
+  sut_config_args=(--sut-config "$sut_config")
+fi
+
+# When the harness config declares the runner-owned mock IdP, point the SUT's
+# google endpoints at that same loopback origin (§7.10). This is conformance
+# configuration only: no live provider is contacted and no real credential is used.
+mock_origin="$(node scripts/mock-idp-origin.mjs "${sut_config:-}")"
+if [ -n "$mock_origin" ]; then
+  case "$mock_origin" in
+    http://127.0.0.1:*|http://localhost:*) : ;;
+    *) echo "mock IdP origin must be a loopback http origin" >&2; exit 1 ;;
+  esac
+fi
+
 : > "$work/port"
-OAUTH2_ENV=test \
-OAUTH2_ISSUER=http://localhost:8080 \
-OAUTH2_SESSION_SECRET=0123456789abcdef0123456789abcdef \
-OAUTH2_SIGNING_KEY_PEM="$key_pem" \
-OAUTH2_SIGNING_KEY_ID=k1 \
-OAUTH2_HOST=127.0.0.1 \
-OAUTH2_PORT="$free_port" \
-OAUTH2_DATABASE_PATH=:memory: \
-OAUTH2_CONFORMANCE_MODE=1 \
-OAUTH2_CONFORMANCE_SEED="$seed" \
-OAUTH2_GOOGLE_CLIENT_ID=conformance-dummy-client \
-OAUTH2_GOOGLE_CLIENT_SECRET=conformance-dummy-secret \
-pnpm start >"$work/server.log" 2>&1 &
+sut_env=(
+  OAUTH2_ENV=test
+  OAUTH2_ISSUER=http://localhost:8080
+  "OAUTH2_SESSION_SECRET=$session_secret"
+  "OAUTH2_SIGNING_KEY_PEM=$key_pem"
+  OAUTH2_SIGNING_KEY_ID=k1
+  OAUTH2_HOST=127.0.0.1
+  "OAUTH2_PORT=$free_port"
+  OAUTH2_DATABASE_PATH=:memory:
+  OAUTH2_CONFORMANCE_MODE=1
+  "OAUTH2_CONFORMANCE_SEED=$seed"
+  OAUTH2_GOOGLE_CLIENT_ID=conformance-dummy-client
+  OAUTH2_GOOGLE_CLIENT_SECRET=conformance-dummy-secret
+)
+if [ -n "$mock_origin" ]; then
+  sut_env+=(
+    "OAUTH2_GOOGLE_AUTH_URL=$mock_origin/authorize"
+    "OAUTH2_GOOGLE_TOKEN_URL=$mock_origin/token"
+    "OAUTH2_GOOGLE_USERINFO_URL=$mock_origin/userinfo"
+  )
+fi
+env "${sut_env[@]}" pnpm start >"$work/server.log" 2>&1 &
 srv_pid=$!
 
 # Wait for readiness. The server prints "listening on http://127.0.0.1:PORT".
@@ -75,17 +110,6 @@ done
 [ -n "$port" ] || { echo "SUT never reported listening" >&2; cat "$work/server.log" >&2; exit 1; }
 base_url="http://127.0.0.1:$port"
 
-# Runner's exit code is deliberately ignored; the gate reads the report.
-sut_config_args=()
-if [ -n "${CONFORMANCE_SUT_CONFIG:-}" ]; then
-  # The runner runs with --dir .contract/runner, so resolve caller-relative
-  # paths against the caller's cwd before handing them over.
-  case "$CONFORMANCE_SUT_CONFIG" in
-    /*) sut_config="$CONFORMANCE_SUT_CONFIG" ;;
-    *) sut_config="$PWD/$CONFORMANCE_SUT_CONFIG" ;;
-  esac
-  sut_config_args=(--sut-config "$sut_config")
-fi
 set +e
 pnpm --dir "$contract_dir/runner" exec tsx src/cli.ts run \
   --base-url "$base_url" --scenarios "$contract_dir/scenarios" --profile "${CONFORMANCE_PROFILE:-core}" \

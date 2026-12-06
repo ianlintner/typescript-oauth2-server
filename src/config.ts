@@ -8,11 +8,20 @@ export class ConfigError extends Error {
   }
 }
 
-/** A social login provider known to this server, with its credentials (if any). */
+/**
+ * Endpoint templates for social providers. An operator may override any of
+ * the three endpoints with `OAUTH2_<PROVIDER>_AUTH_URL`, `_TOKEN_URL` and
+ * `_USERINFO_URL`. Conformance mode points all three at the runner-owned mock
+ * IdP; production always requires https and never accepts a loopback http URL.
+ */
 export interface SocialProviderConfig {
   name: string;
   /** Fixed public authorize endpoint, or null for per-tenant providers (okta, auth0). */
   authorizeUrl: string | null;
+  /** Configured/derived token endpoint; null when the provider cannot exchange a code. */
+  tokenUrl: string | null;
+  /** Configured/derived userinfo endpoint; null when the provider has no userinfo. */
+  userinfoUrl: string | null;
   clientId: string | null;
   clientSecret: string | null;
   /** Both credentials present and, for per-tenant providers, a valid tenant domain supplied. */
@@ -27,12 +36,32 @@ const PER_TENANT_AUTHORIZE_URL: Readonly<Record<string, string>> = Object.freeze
   auth0: '/authorize',
 });
 
-/** Known fixed-endpoint providers. Okta/Auth0 need a tenant domain and are unconfigured without one. */
+/** Known fixed-endpoint providers and their authorize / token / userinfo URLs. */
 export const SOCIAL_PROVIDERS: Readonly<Record<string, string>> = Object.freeze({
   google: 'https://accounts.google.com/o/oauth2/v2/auth',
   microsoft: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
   github: 'https://github.com/login/oauth/authorize',
   azure: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
+});
+
+const GOOGLE_TOKEN = 'https://oauth2.googleapis.com/token';
+const GOOGLE_USERINFO = 'https://openidconnect.googleapis.com/v1/userinfo';
+const MICROSOFT_TOKEN = 'https://login.microsoftonline.com/common/oauth2/v2.0/token';
+const MICROSOFT_USERINFO = 'https://graph.microsoft.com/oidc/userinfo';
+
+/** Default token and userinfo endpoints for the fixed providers. */
+export const SOCIAL_ENDPOINTS: Readonly<Record<string, { token: string; userinfo: string }>> = Object.freeze({
+  google: { token: GOOGLE_TOKEN, userinfo: GOOGLE_USERINFO },
+  microsoft: { token: MICROSOFT_TOKEN, userinfo: MICROSOFT_USERINFO },
+  azure: { token: MICROSOFT_TOKEN, userinfo: MICROSOFT_USERINFO },
+  // GitHub has no standard OIDC userinfo endpoint; operators must configure
+  // both URLs explicitly before a code exchange can be attempted.
+  github: { token: 'https://github.com/login/oauth/access_token', userinfo: '' },
+});
+
+const PER_TENANT_ENDPOINTS: Readonly<Record<string, { token: string; userinfo: string }>> = Object.freeze({
+  okta: { token: '/oauth2/default/v1/token', userinfo: '/oauth2/default/v1/userinfo' },
+  auth0: { token: '/oauth2/token', userinfo: '/userinfo' },
 });
 
 /** Host-name pattern for operator-supplied tenant domains: no scheme, path, query or userinfo. */
@@ -42,7 +71,27 @@ const perTenant: Readonly<Record<string, boolean>> = Object.freeze({
   auth0: true,
 });
 
-function parseSocialProviders(env: Env): SocialProviders {
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+/**
+ * Validate a provider endpoint. `https` is required everywhere; only
+ * conformance mode may point an endpoint at a loopback `http` origin (the
+ * runner-owned mock IdP). Credentials, fragments and non-http(s) schemes are
+ * always refused, so a typo cannot silently send a code to an attacker.
+ */
+function parseEndpoint(raw: string, name: string, conformance: boolean): string {
+  let url: URL;
+  try { url = new URL(raw); } catch { throw new ConfigError(`${name} must be an absolute URL`); }
+  if (!['https:', 'http:'].includes(url.protocol) || url.username !== '' || url.password !== '' || url.hash !== '') {
+    throw new ConfigError(`${name} must be an http(s) URL without credentials or fragment`);
+  }
+  if (url.protocol === 'http:' && !(conformance && LOOPBACK_HOSTS.has(url.hostname) && url.port !== '')) {
+    throw new ConfigError(`${name} must use https (loopback http is allowed only in conformance mode)`);
+  }
+  return url.toString();
+}
+
+function parseSocialProviders(env: Env, conformance: boolean): SocialProviders {
   // Null prototype: URL path segments such as __proto__ or constructor must
   // never resolve to inherited Object.prototype members.
   const providers: Record<string, SocialProviderConfig> = Object.create(null) as Record<string, SocialProviderConfig>;
@@ -53,20 +102,39 @@ function parseSocialProviders(env: Env): SocialProviders {
     const domain = env[`${prefix}DOMAIN`]?.trim() || null;
     const fixed = SOCIAL_PROVIDERS[name];
     let authorizeUrl: string | null = fixed ?? null;
+    let defaults = SOCIAL_ENDPOINTS[name];
     let domainOk = true;
     if (perTenant[name]) {
       domainOk = domain !== null && TENANT_DOMAIN.test(domain);
       authorizeUrl = domainOk ? `https://${domain}${PER_TENANT_AUTHORIZE_URL[name]}` : null;
+      const tenantDefaults = PER_TENANT_ENDPOINTS[name];
+      defaults = tenantDefaults && domainOk
+        ? { token: `https://${domain}${tenantDefaults.token}`, userinfo: `https://${domain}${tenantDefaults.userinfo}` }
+        : { token: '', userinfo: '' };
     }
+    const tokenUrl = env[`${prefix}TOKEN_URL`]?.trim();
+    const userinfoUrl = env[`${prefix}USERINFO_URL`]?.trim();
+    const authOverride = env[`${prefix}AUTH_URL`]?.trim();
+    if (authOverride) authorizeUrl = parseEndpoint(authOverride, `${prefix}AUTH_URL`, conformance);
+    if (tokenUrl) validateTokenUrl(tokenUrl, prefix, conformance);
+    if (userinfoUrl) parseEndpoint(userinfoUrl, `${prefix}USERINFO_URL`, conformance);
     providers[name] = {
       name,
-      authorizeUrl,
+      authorizeUrl: authorizeUrl ? parseEndpoint(authorizeUrl, `${prefix}AUTH_URL`, conformance) : null,
+      tokenUrl: tokenUrl ? parseEndpoint(tokenUrl, `${prefix}TOKEN_URL`, conformance) : (defaults?.token || null),
+      userinfoUrl: userinfoUrl ? parseEndpoint(userinfoUrl, `${prefix}USERINFO_URL`, conformance) : (defaults?.userinfo || null),
       clientId: id,
       clientSecret: secret,
       configured: Boolean(id && secret && domainOk),
     };
   }
   return providers;
+}
+
+/** Token URL must be a plain http(s) endpoint: no query/fragment that could carry a code. */
+function validateTokenUrl(raw: string, prefix: string, conformance: boolean): void {
+  const url = new URL(parseEndpoint(raw, `${prefix}TOKEN_URL`, conformance));
+  if (url.search !== '') throw new ConfigError(`${prefix}TOKEN_URL must not contain a query`);
 }
 
 export interface Config {
@@ -248,6 +316,7 @@ export function loadConfig(env: Env): Config {
     sweepIntervalSeconds = Number(env.OAUTH2_SWEEP_INTERVAL_SECONDS);
   }
 
+  const conformance = ['1', 'true'].includes(env.OAUTH2_CONFORMANCE_MODE?.trim().toLowerCase() ?? '');
   return {
     env: mode,
     issuer,
@@ -265,7 +334,7 @@ export function loadConfig(env: Env): Config {
     maxDelegationDepth,
     trustedProxies,
     dpopNonce,
-    socialProviders: parseSocialProviders(env),
+    socialProviders: parseSocialProviders(env, conformance),
     rateLimit,
   };
 }

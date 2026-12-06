@@ -17,6 +17,11 @@ const BASE_ENV: Record<string, string | undefined> = {
   OAUTH2_SIGNING_KEY_PEM: KEY, OAUTH2_SIGNING_KEY_ID: 'k1',
   OAUTH2_GOOGLE_CLIENT_ID: 'conformance-dummy-client',
   OAUTH2_GOOGLE_CLIENT_SECRET: 'conformance-dummy-secret',
+  // Never contact a live provider from tests: the callback's token/userinfo
+  // endpoints point at an unreachable loopback port in conformance mode.
+  OAUTH2_CONFORMANCE_MODE: '1',
+  OAUTH2_GOOGLE_TOKEN_URL: 'http://127.0.0.1:1/token',
+  OAUTH2_GOOGLE_USERINFO_URL: 'http://127.0.0.1:1/userinfo',
 };
 
 async function setup(env: Record<string, string | undefined> = {}) {
@@ -144,7 +149,7 @@ test('callback with no session or tampered cookie is access_denied', async () =>
   assert.deepEqual(tampered.json(), { error: 'access_denied' });
 });
 
-test('valid callback answers documented 501 placeholder and clears state (single-use)', async () => {
+test('valid callback reaches the exchange path, fails opaquely and clears state (single-use)', async () => {
   const s = await setup();
   const { res, cookie } = await login(s);
   const state = new URL(res.headers.location as string).searchParams.get('state') as string;
@@ -152,7 +157,8 @@ test('valid callback answers documented 501 placeholder and clears state (single
     method: 'GET', url: `/auth/callback/google?code=dummy-code&state=${encodeURIComponent(state)}`,
     headers: { accept: 'application/json', cookie },
   });
-  assert.equal(cb.statusCode, 501);
+  assert.equal(cb.statusCode, 502);
+  assert.deepEqual(cb.json(), { error: 'upstream_unavailable' });
   assert.ok(!cb.body.includes('dummy-code') && !cb.body.includes(state));
   const reuse = await s.server.inject({
     method: 'GET', url: `/auth/callback/google?code=dummy-code&state=${encodeURIComponent(state)}`,

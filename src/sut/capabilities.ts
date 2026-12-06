@@ -21,7 +21,7 @@ export function buildConformanceControls(): ConformanceControls {
   let enabled = false;
   return {
     get enabled() { return enabled; },
-    capabilities: { interface_version: 2, capabilities: ['storage-fault'] },
+    capabilities: { interface_version: 2, capabilities: ['storage-fault', 'provider-base-url-configurable'] },
     async readinessHealthcheck(store: Store) {
       await store.healthcheck();
       if (enabled) throw new Error('conformance storage fault: storage healthcheck is unavailable');

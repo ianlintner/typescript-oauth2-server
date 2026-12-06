@@ -15,7 +15,7 @@ function runnerArgs(sutConfig?: string): { args: string[]; dir: string } {
   const dir = mkdtempSync(path.join(tmpdir(), 'sut-config-'));
   try {
     mkdirSync(path.join(dir, 'scripts'));
-    for (const name of ['conformance-run.sh', 'free-port.mjs']) {
+    for (const name of ['conformance-run.sh', 'free-port.mjs', 'mock-idp-origin.mjs']) {
       copyFileSync(path.join(repo, 'scripts', name), path.join(dir, 'scripts', name));
     }
 
@@ -87,3 +87,13 @@ test('conformance-run.sh leaves runner arguments unchanged when CONFORMANCE_SUT_
   assert.deepEqual(args.slice(0, 5), ['--dir', args[1], 'exec', 'tsx', 'src/cli.ts']);
   assert.match(args[1] ?? '', /\.contract\/runner$/);
 });
+
+test('conformance-run.sh generates its throwaway session secret at runtime', () => {
+  const script = readFileSync(path.join(repo, 'scripts', 'conformance-run.sh'), 'utf8');
+  // A hardcoded high-entropy literal trips Semgrep's generic-secret rule even
+  // though it is a test-only fixture; generate one per run instead.
+  assert.doesNotMatch(script, /OAUTH2_SESSION_SECRET=[0-9a-f]{32,}/);
+  assert.match(script, /session_secret="\$\(openssl rand -hex 32\)"/);
+  assert.match(script, /"OAUTH2_SESSION_SECRET=\$session_secret"/);
+});
+
