@@ -13,7 +13,7 @@ scripts/conformance-run.sh:generic-api-key:46
 # Ticket 5 commit moved the same fake secret into a sut_env array; that commit
 # needs its own SHA-scoped ignore entry (the global path pattern alone does not
 # match a committed finding's fingerprint).
-fac09748e3c661c545d634b77b942f6514ac33f4:scripts/conformance-run.sh:generic-api-key:***
+fac09748e3c661c545d634b77b942f6514ac33f4:scripts/conformance-run.sh:generic-api-key:74
 
 # Same fake secret, historical commit (line moved from 45 to 46 upstream).
 7015193485a2e060ff37053d1ac8d3c3390aa6d1:scripts/conformance-run.sh:generic-api-key:45
