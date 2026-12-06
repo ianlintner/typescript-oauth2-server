@@ -8,6 +8,67 @@ export class ConfigError extends Error {
   }
 }
 
+/** A social login provider known to this server, with its credentials (if any). */
+export interface SocialProviderConfig {
+  name: string;
+  /** Fixed public authorize endpoint, or null for per-tenant providers (okta, auth0). */
+  authorizeUrl: string | null;
+  clientId: string | null;
+  clientSecret: string | null;
+  /** Both credentials present and, for per-tenant providers, a valid tenant domain supplied. */
+  configured: boolean;
+}
+
+/** Known providers only; a provider is enabled when both credentials are set. */
+export type SocialProviders = Readonly<Record<string, SocialProviderConfig>>;
+
+const PER_TENANT_AUTHORIZE_URL: Readonly<Record<string, string>> = Object.freeze({
+  okta: '/oauth2/default/v1/authorize',
+  auth0: '/authorize',
+});
+
+/** Known fixed-endpoint providers. Okta/Auth0 need a tenant domain and are unconfigured without one. */
+export const SOCIAL_PROVIDERS: Readonly<Record<string, string>> = Object.freeze({
+  google: 'https://accounts.google.com/o/oauth2/v2/auth',
+  microsoft: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
+  github: 'https://github.com/login/oauth/authorize',
+  azure: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
+});
+
+/** Host-name pattern for operator-supplied tenant domains: no scheme, path, query or userinfo. */
+const TENANT_DOMAIN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+const perTenant: Readonly<Record<string, boolean>> = Object.freeze({
+  okta: true,
+  auth0: true,
+});
+
+function parseSocialProviders(env: Env): SocialProviders {
+  // Null prototype: URL path segments such as __proto__ or constructor must
+  // never resolve to inherited Object.prototype members.
+  const providers: Record<string, SocialProviderConfig> = Object.create(null) as Record<string, SocialProviderConfig>;
+  for (const name of [...Object.keys(SOCIAL_PROVIDERS), ...Object.keys(PER_TENANT_AUTHORIZE_URL)]) {
+    const prefix = `OAUTH2_${name.toUpperCase()}_`;
+    const id = env[`${prefix}CLIENT_ID`]?.trim() || null;
+    const secret = env[`${prefix}CLIENT_SECRET`]?.trim() || null;
+    const domain = env[`${prefix}DOMAIN`]?.trim() || null;
+    const fixed = SOCIAL_PROVIDERS[name];
+    let authorizeUrl: string | null = fixed ?? null;
+    let domainOk = true;
+    if (perTenant[name]) {
+      domainOk = domain !== null && TENANT_DOMAIN.test(domain);
+      authorizeUrl = domainOk ? `https://${domain}${PER_TENANT_AUTHORIZE_URL[name]}` : null;
+    }
+    providers[name] = {
+      name,
+      authorizeUrl,
+      clientId: id,
+      clientSecret: secret,
+      configured: Boolean(id && secret && domainOk),
+    };
+  }
+  return providers;
+}
+
 export interface Config {
   env: 'development' | 'test' | 'production';
   issuer: string;
@@ -29,7 +90,9 @@ export interface Config {
   trustedProxies: string | undefined;
   /** RFC 9449 §8 DPoP nonces: 'off' (default) or 'required' (every proof must carry a server nonce). */
   dpopNonce: 'off' | 'required';
-  /** Per-source bound on /oauth/userinfo and /oauth/logout: 'off', 'on' (default), or a positive integer requests/60s. */
+  /** Social providers known to this server; configured only with both credentials. */
+  socialProviders: SocialProviders;
+  /** Per-source request bound on /oauth/userinfo and /oauth/logout: 'off', 'on' (default), or a positive integer requests/60s. */
   rateLimit: 'off' | 'on' | number;
 }
 
@@ -202,6 +265,7 @@ export function loadConfig(env: Env): Config {
     maxDelegationDepth,
     trustedProxies,
     dpopNonce,
+    socialProviders: parseSocialProviders(env),
     rateLimit,
   };
 }

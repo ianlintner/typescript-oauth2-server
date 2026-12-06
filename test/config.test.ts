@@ -139,6 +139,18 @@ test('invalid port fails closed', () => {
   rejects({ ...dev, OAUTH2_PORT: '80abc' }, /OAUTH2_PORT/);
 });
 
+test('social provider registry knows six providers and requires both credentials', () => {
+  const c = loadConfig({ ...dev, OAUTH2_GOOGLE_CLIENT_ID: 'id', OAUTH2_GOOGLE_CLIENT_SECRET: 'secret-value' });
+  assert.equal(Object.keys(c.socialProviders).sort().join(','), 'auth0,azure,github,google,microsoft,okta');
+  assert.equal(c.socialProviders.google?.clientId, 'id');
+  assert.equal(c.socialProviders.google?.clientSecret, 'secret-value');
+  assert.equal(c.socialProviders.github?.clientId, null);
+  assert.equal(c.socialProviders.github?.clientSecret, null);
+  const partial = loadConfig({ ...dev, OAUTH2_OKTA_CLIENT_ID: 'id' });
+  assert.equal(partial.socialProviders.okta?.clientId, 'id');
+  assert.equal(partial.socialProviders.okta?.clientSecret, null);
+});
+
 test('config errors never echo secret values', () => {
   try {
     loadConfig({ ...dev, OAUTH2_SESSION_SECRET: 'tooshort-secret-value' });

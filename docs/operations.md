@@ -13,7 +13,41 @@ Conformance mode (loopback bind, in-memory SQLite, guarded seed) additionally ex
 - `GET /conformance/capabilities` returns `200` `{interface_version: 2, capabilities: ['storage-fault']}`, validated against the shared contract's `schemas/sut-capabilities.schema.json`. Only implemented, tested capabilities are advertised; future tickets add other capabilities (`provider-base-url-configurable`, `restart`, `multi-instance`) once they exist and are tested. With conformance mode off the route is `404`, like all `/conformance/*` paths.
 - `POST /conformance/storage-fault` accepts exactly `{"enabled": true|false}` and answers `200` `{"enabled": <bool>}`. Missing, non-boolean or malformed input gets `400` and changes nothing. Default is `false`. While enabled, `GET /ready` answers `503` with `{status:'unavailable', checks:{database:'unavailable'}}` (no `checks.database: ok`) and `GET /health` stays `200`, so harness readiness polling still works. The toggle wraps the store health check — it never mutates or closes the store — and is process-local, resetting on restart. Production bootstraps never construct the control surface, so the fault cannot be enabled outside conformance mode.
 
-The `operations` profile is claimed against contract `c10e6d1` (`c10e6d15c9d3f5fd666d847365a3d97c7cb0c463`). CI runs that profile with `conformance/sut-config.operations.yaml`; after ticket 2/6 the manifest declares only the six requirement-scoped `T-06 pending` deviations for social-login redirect/callback handling (ticket 4/6). `/health`, `/ready` (including the conformance detail), the four metrics scenarios and `/events/health` now pass. These deviations are a ratchet: each later ticket removes the entries it fixes, and a deviation that stops failing must be deleted in the same PR.
+## Social login (login redirect and callback guards)
+
+`GET /auth/login/:provider` starts a social login for the six known providers
+(`google`, `microsoft`, `github`, `azure`, `okta`, `auth0`). A provider is
+configured only when **both** `OAUTH2_<PROVIDER>_CLIENT_ID` and
+`OAUTH2_<PROVIDER>_CLIENT_SECRET` are non-empty. `okta` and `auth0` additionally
+require `OAUTH2_OKTA_DOMAIN` / `OAUTH2_AUTH0_DOMAIN` — a bare host name such as
+`tenant.okta.com`, from which the authorize URL is built. Without a valid
+domain these two are always unconfigured, so no browser is sent to a tenant
+this deployment does not control. A known but unconfigured provider answers `400 {"error":"provider_not_configured"}`, an unknown one
+`400 {"error":"invalid_request"}`. Configured providers get a `302` to their
+public authorize endpoint with `client_id`, `response_type=code`,
+`redirect_uri=<issuer>/auth/callback/<provider>`, `scope`, a fresh 256-bit
+`state` and an S256 PKCE challenge. `Set-Cookie` carries a signed, HttpOnly,
+SameSite=Lax cookie (`oauth2_social_state`, five-minute TTL, plus `Secure` when
+the issuer is https) binding `{provider, state, verifier}`. The cookie signature
+uses the session secret (`OAUTH2_SESSION_SECRET`); tampered or expired cookies
+are rejected. `redirect_uri` preserves any path component in the issuer. Both
+social routes share the `OAUTH2_RATE_LIMIT` budget (300 requests/60s by default)
+to bound the process-local consumed-state set.
+
+`GET /auth/callback/:provider` checks, in order and before any code exchange:
+unsupported provider → `400 invalid_request`; missing/tampered session or
+missing/mismatched `state` → `403 access_denied`; provider different from the
+session's → `400 invalid_request`; state replay → `403 access_denied`. Errors
+are JSON and never echo the code or state. The state is single-use: every
+callback with a valid session clears it (client cookie plus process-local
+consumed-state marker). Until the next T-06 ticket lands, a fully valid
+callback answers the documented placeholder `501 {"error":"not_implemented"}`:
+there is no provider code exchange yet. Real-provider integrations are
+intentionally untested — conformance uses placeholder Google credentials only
+and never follows the redirect or contacts a provider. The two draft contract
+scenarios that need a runner-owned mock IdP stay deferred.
+
+The `operations` profile is claimed against contract `c10e6d1` (`c10e6d15c9d3f5fd666d847365a3d97c7cb0c463`). CI runs that profile with `conformance/sut-config.operations.yaml`; after ticket 4/6 the manifest declares no deviations. The runtime guards and all six stable social-login scenarios pass. The ratchet remains: an undeclared stable failure fails CI, and a re-passing deviation must be deleted in the same PR.
 
 ## Request throttling and expired-record cleanup
 

@@ -9,6 +9,8 @@ import type { Clock, Random, Signer, Store } from './ports.js';
 import { Metrics, ROUTES } from './metrics.js';
 import type { ConformanceControls } from './sut/capabilities.js';
 import { registerConformanceRoutes } from './sut/capabilities.js';
+import { registerSocialLoginRoutes } from './social-login.js';
+import type { SocialProviders } from './config.js';
 
 export interface ConformanceReadiness {
   seedApplied: boolean;
@@ -91,6 +93,9 @@ export interface Deps {
   trustProxy?: boolean | string | undefined;
   /** Span boundary with fixed, secret-free names; caller controls exporter and sampling. */
   trace?: ((name: string) => () => void) | undefined;
+  /** Known social providers and the secret used to sign their one-time state cookie. */
+  socialProviders?: SocialProviders | undefined;
+  socialStateSecret?: string | undefined;
   /** Bounds on failed client authentication and anonymous record creation. Defaults apply; `false` disables. */
   throttle?: OAuthDeps['throttle'] | undefined;
   /** Maximum request body in bytes (default 64 KiB; Fastify's own default is 1 MiB). */
@@ -256,6 +261,20 @@ export function buildServer(deps: Deps): FastifyInstance {
     clock: deps.clock,
     adminToken: deps.adminToken,
   });
+
+  if (deps.socialProviders && deps.socialStateSecret) {
+    app.after(() => registerSocialLoginRoutes(app, {
+      providers: deps.socialProviders!,
+      secret: deps.socialStateSecret!,
+      random: deps.random,
+      issuer: deps.issuer,
+      ...(deps.rateLimit === false ? {} : {
+        // Share the bounded-route budget: cookies are free to mint, so the
+        // consumed-state map must not be growable without a cap.
+        rateLimit: { max: boundedMax, timeWindow: 60_000 },
+      }),
+    }));
+  }
 
   return app;
 }

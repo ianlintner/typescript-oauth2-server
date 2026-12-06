@@ -14,6 +14,22 @@ Fixtures can supply an ordered `setup` array. Each step has `request`, `expect`,
 
 The four live PKCE, redirect, and code-replay fixtures are deferred until real authorization/client setup exists. The CLI reports them as DEFERRED and does not dispatch their requests. Replay harness tests use deterministic mocks to obtain a code, exchange it successfully, replay that same code, and check revocation of the prior token through introspection. These tests validate the harness only. Fixture/matrix statuses stay planned or deferred (with the existing documented Rust stub deviation); a matching run does not promote a status or establish protocol conformance.
 
+## Social login (redirect and callback guards, ticket 4/6)
+
+`GET /auth/login/:provider` and `GET /auth/callback/:provider` cover the six
+providers `google`, `microsoft`, `github`, `azure`, `okta` and `auth0`. A provider
+is enabled by setting both `OAUTH2_<PROVIDER>_CLIENT_ID` and
+`OAUTH2_<PROVIDER>_CLIENT_SECRET`; `okta` and `auth0` also need their tenant
+host in `OAUTH2_OKTA_DOMAIN` / `OAUTH2_AUTH0_DOMAIN` (a bare hostname, no
+scheme). A known but unconfigured provider answers `provider_not_configured`. Login redirects with a signed, single-use state
+cookie; the callback validates the session, state and provider binding before
+any code exchange and currently answers `501 not_implemented` after those
+checks. The code exchange and real-provider integrations are intentionally
+untested and arrive in the next ticket. Environment details and error rules
+are in `docs/operations.md`; the conformance harness supplies placeholder
+Google credentials only, never contacting a provider. The existing
+`/auth/login` conformance test-login route is unchanged.
+
 ## Server skeleton and authorization-code/PKCE slice
 
 `src/main.ts` boots a Fastify shell serving `GET /health` (503 when storage is unreachable). `src/oauth.ts` adds the authorization-code grant: `GET /oauth/authorize`, `POST /oauth/par`, `POST /oauth/token`, `/oauth/device_authorization` and `GET`/`POST /oauth/device/verify`, `/oauth/introspect`, `/oauth/revoke`, `/oauth/userinfo`, `/oauth/logout`, discovery (`/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration`, `/.well-known/jwks.json`) and `/connect/register` dynamic registration. Authorization requests use S256 PKCE (required), exact redirect URI match, `state` and `iss` on redirect responses, duplicate-parameter rejection, atomic one-time code redemption, and confidential (scrypt-hashed secret, Basic or form) plus public client authentication. No implicit or password grant exists. Resource-owner login and the consent UI are supplied by the embedder. Both `authenticate` and `consent` are injected hooks on `buildServer`, and `GET /oauth/authorize` fails closed with `access_denied` when either is absent, so this is not a deployable authorization server on its own. The consent hook has the signature `(subject, clientId, request) => boolean`, where `request` is `{ scope: string[]; prompt: string[]; fresh: boolean }`. `request.scope` is the validated requested scope set; the embedder must approve every requested scope, and must treat a wider request as a new decision. `request.prompt` carries the parsed OIDC prompt values and `request.fresh` is true for `prompt=consent`, which requires obtaining a new decision instead of reusing a cached approval. `prompt=none` with no decision returns `consent_required`. No hook means no grant, including when `authenticate` is configured. The `createConsentDecider` helper records approved scopes per subject/client (`approve`, `decisionsFor`) and enforces subset and re-prompt rules; `consentAll` is a test-only hook that approves every request. Migration from the former two-argument hook: add the third `request` parameter and scope-check the recorded decision; a missing hook now denies instead of granting.
