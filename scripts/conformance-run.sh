@@ -16,7 +16,9 @@
 # --sut-config; unset leaves the runner arguments unchanged.
 #
 # The seed pins issuer==http://localhost:8080, which OAUTH2_ISSUER must match.
-# A throwaway ES256 key is generated; it is test-only and discarded at exit.
+# A throwaway ES256 key and session secret are generated; both are test-only and
+# discarded at exit. Generating the secret avoids committing a high-entropy
+# literal that secret scanners (gitleaks, Semgrep) flag even when fake.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -40,6 +42,7 @@ trap cleanup EXIT
 openssl ecparam -name prime256v1 -genkey -noout -out "$work/key.pem"
 openssl pkcs8 -topk8 -nocrypt -in "$work/key.pem" -out "$work/key.p8"
 key_pem="$(cat "$work/key.p8")"
+session_secret="$(openssl rand -hex 32)"
 
 # Allocate a free loopback port (parsePort forbids 0, so pick a real ephemeral one).
 free_port="$(node scripts/free-port.mjs)"
@@ -71,7 +74,7 @@ fi
 sut_env=(
   OAUTH2_ENV=test
   OAUTH2_ISSUER=http://localhost:8080
-  OAUTH2_SESSION_SECRET=0123456789abcdef0123456789abcdef
+  "OAUTH2_SESSION_SECRET=$session_secret"
   "OAUTH2_SIGNING_KEY_PEM=$key_pem"
   OAUTH2_SIGNING_KEY_ID=k1
   OAUTH2_HOST=127.0.0.1
