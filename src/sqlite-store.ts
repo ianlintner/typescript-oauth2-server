@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { closeSync, openSync, statSync, unlinkSync } from 'node:fs';
 import type {
   AccessTokenRecord, AuthorizationCodeRecord, ClientRecord, DeviceCodeRecord, DeviceCodeStatus, ParRecord, RefreshTokenRecord, Store,
   TrustedIssuerRecord, WindowCount,
@@ -794,8 +795,40 @@ export class SqliteStore implements Store {
   }
 
   async init(): Promise<void> {
+    // SQLite serializes writes, but journal_mode and the first schema/migration
+    // batch race across processes: 8 simultaneous fresh starts in the shared
+    // conformance mode produced SQLITE_BUSY on 7 of them. Serialize the whole
+    // init sequence with a file lock next to the DB (atomic O_EXCL create).
+    // The lock is a conformance/dev tool artifact, never a durable store.
+    const lockPath = `${this.#path}.init.lock`;
+    let lockFd: number | null = null;
+    const deadline = Date.now() + 15_000;
+    while (lockFd === null) {
+      try {
+        lockFd = openSync(lockPath, 'wx');
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        try {
+          if (Date.now() - statSync(lockPath).mtimeMs > 60_000) unlinkSync(lockPath);
+        } catch { /* another process cleared it; retry */ }
+        if (Date.now() > deadline) throw new Error(`timed out waiting for SQLite init lock ${lockPath}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+    try {
+      await this.#initialize();
+    } finally {
+      closeSync(lockFd);
+      try { unlinkSync(lockPath); } catch { /* already removed */ }
+    }
+  }
+
+  async #initialize(): Promise<void> {
     const db = new DatabaseSync(this.#path);
-    db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+    // busy_timeout must be set before journal_mode: node:sqlite's PRAGMA
+    // journal_mode does not honour a global timeout if the DB is freshly
+    // created and another process still holds the schema lock.
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;');
     db.exec(SCHEMA);
     // Databases created before dynamic registration lack the column.
     const cols = db.prepare('PRAGMA table_info(clients)').all() as unknown as Array<{ name: string }>;

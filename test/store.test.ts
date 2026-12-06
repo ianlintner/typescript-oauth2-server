@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -171,6 +172,31 @@ test('root-store writes made during an open transaction are not swallowed by its
     assert.equal(await s.getClient('tx-only'), null);
     assert.equal(await s.consumeAuthorizationCode('h1', 1001), null, 'consume survived the rollback');
   });
+});
+
+test('two processes can initialise the same fresh shared SQLite file concurrently', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'store-init-race-'));
+  const path = join(dir, 'shared.sqlite');
+  const root = process.cwd();
+  // Start all children at once behind a barrier so they race the first
+  // PRAGMA/SCHEMA writes on the same fresh file, then require every one to
+  // succeed (a partial success hides SQLITE_BUSY in the other processes).
+  const barrier = join(dir, 'go');
+  const script = join(root, 'test/fixtures/sqlite-init-once.ts');
+  const output: string[] = [];
+  const children = Array.from({ length: 8 }, () => new Promise<number>((resolve) => {
+    const child = spawn(process.execPath,
+      ['node_modules/tsx/dist/cli.mjs', script, path, barrier],
+      { cwd: root });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+    child.on('exit', (code) => { output.push(stderr); resolve(code ?? 1); });
+  }));
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  writeFileSync(barrier, 'go');
+  const codes = await Promise.all(children);
+  assert.ok(codes.every((code) => code === 0),
+    `concurrent init failed in ${codes.filter((c) => c !== 0).length}/8 processes: ${output.join('\n')}`);
 });
 
 test('a transaction handle cannot be used after the transaction ends', async () => {
