@@ -4,6 +4,7 @@ export const ROUTES: Record<string, string> = {
   '/oauth/device_authorization': 'device', '/oauth/device': 'device', '/oauth/device/verify': 'device',
   '/oauth/par': 'par', '/connect/register': 'registration', '/connect/register/:client_id': 'registration',
   '/health': 'health', '/ready': 'ready', '/events/health': 'events', '/metrics': 'metrics',
+  '/auth/login/:provider': 'social-login', '/auth/callback/:provider': 'social-login',
   '/.well-known/jwks.json': 'discovery', '/.well-known/oauth-authorization-server': 'discovery',
   '/.well-known/openid-configuration': 'discovery',
 };

@@ -88,6 +88,8 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     conformance,
     conformanceControls,
     adminToken: config.adminToken,
+    socialProviders: config.socialProviders,
+    socialStateSecret: config.sessionSecret,
     maxDelegationDepth: config.maxDelegationDepth,
     trustProxy: config.trustedProxies,
     dpopNonce: config.dpopNonce === 'required' ? { key: deriveDpopNonceKey(config.sessionSecret), required: true } : undefined,

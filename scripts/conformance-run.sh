@@ -55,6 +55,8 @@ OAUTH2_PORT="$free_port" \
 OAUTH2_DATABASE_PATH=:memory: \
 OAUTH2_CONFORMANCE_MODE=1 \
 OAUTH2_CONFORMANCE_SEED="$seed" \
+OAUTH2_GOOGLE_CLIENT_ID=conformance-dummy-client \
+OAUTH2_GOOGLE_CLIENT_SECRET=conformance-dummy-secret \
 pnpm start >"$work/server.log" 2>&1 &
 srv_pid=$!
 

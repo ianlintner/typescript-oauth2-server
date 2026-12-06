@@ -13,23 +13,4 @@ implementation: ts-oauth2-server
 contract: c10e6d15c9d3f5fd666d847365a3d97c7cb0c463
 profiles: [core, token-lifecycle, oidc-basic, extended-grants, sender-constrained, operations]
 endpoint: http://localhost:8080
-deviations:
-  # Ticket 2/6 runtime guards all pass; only ticket 4/6 social-login gaps remain.
-  - requirement: OPS-4.3-callback-provider-mismatch-invalid-request
-    profile: operations
-    reason: 'T-06 pending: 4/6 — social-login callback provider binding not implemented'
-  - requirement: OPS-4.2-callback-state-mismatch-access-denied
-    profile: operations
-    reason: 'T-06 pending: 4/6 — social-login callback state validation not implemented'
-  - requirement: OPS-4.2-callback-state-missing-access-denied
-    profile: operations
-    reason: 'T-06 pending: 4/6 — social-login callback state validation not implemented'
-  - requirement: OPS-4.3-callback-unsupported-provider-invalid-request
-    profile: operations
-    reason: 'T-06 pending: 4/6 — social-login provider registry not implemented'
-  - requirement: OPS-4.2-login-redirect-state
-    profile: operations
-    reason: 'T-06 pending: 4/6 — social-login /login redirect not implemented'
-  - requirement: OPS-4.1-provider-not-configured
-    profile: operations
-    reason: 'T-06 pending: 4/6 — social-login provider lookup not implemented'
+deviations: []

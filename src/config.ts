@@ -8,6 +8,37 @@ export class ConfigError extends Error {
   }
 }
 
+/** A social login provider known to this server, with its credentials (if any). */
+export interface SocialProviderConfig {
+  name: string;
+  authorizeUrl: string;
+  clientId: string | null;
+  clientSecret: string | null;
+}
+
+/** Known providers only; a provider is enabled when both credentials are set. */
+export type SocialProviders = Readonly<Record<string, SocialProviderConfig>>;
+
+export const SOCIAL_PROVIDERS: Readonly<Record<string, string>> = {
+  google: 'https://accounts.google.com/o/oauth2/v2/auth',
+  microsoft: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
+  github: 'https://github.com/login/oauth/authorize',
+  azure: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
+  okta: 'https://dev-okta.okta.com/oauth2/default/v1/authorize',
+  auth0: 'https://dev-auth0.auth0.com/authorize',
+};
+
+function parseSocialProviders(env: Env): SocialProviders {
+  const providers: Record<string, SocialProviderConfig> = {};
+  for (const [name, authorizeUrl] of Object.entries(SOCIAL_PROVIDERS)) {
+    const prefix = `OAUTH2_${name.toUpperCase()}_`;
+    const id = env[`${prefix}CLIENT_ID`]?.trim() || null;
+    const secret = env[`${prefix}CLIENT_SECRET`]?.trim() || null;
+    providers[name] = { name, authorizeUrl, clientId: id, clientSecret: secret };
+  }
+  return providers;
+}
+
 export interface Config {
   env: 'development' | 'test' | 'production';
   issuer: string;
@@ -29,7 +60,9 @@ export interface Config {
   trustedProxies: string | undefined;
   /** RFC 9449 §8 DPoP nonces: 'off' (default) or 'required' (every proof must carry a server nonce). */
   dpopNonce: 'off' | 'required';
-  /** Per-source bound on /oauth/userinfo and /oauth/logout: 'off', 'on' (default), or a positive integer requests/60s. */
+  /** Social providers known to this server; configured only with both credentials. */
+  socialProviders: SocialProviders;
+  /** Per-source request bound on /oauth/userinfo and /oauth/logout: 'off', 'on' (default), or a positive integer requests/60s. */
   rateLimit: 'off' | 'on' | number;
 }
 
@@ -202,6 +235,7 @@ export function loadConfig(env: Env): Config {
     maxDelegationDepth,
     trustedProxies,
     dpopNonce,
+    socialProviders: parseSocialProviders(env),
     rateLimit,
   };
 }
