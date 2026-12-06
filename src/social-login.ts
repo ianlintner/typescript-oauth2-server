@@ -34,10 +34,16 @@ export interface SocialLoginOptions {
   issuer: string;
   /** Injectable for tests; defaults to wall clock seconds. */
   now?: () => number;
+  /** Optional per-route cap on social login requests (requests per 60s), applied by buildServer. */
+  rateLimit?: { max: number; timeWindow: number };
 }
 
 const fail = (reply: FastifyReply, status: number, error: string) =>
   reply.status(status).send({ error });
+
+/** Own-property lookup only: URL names like __proto__ must not resolve to Object.prototype. */
+const lookup = (providers: SocialProviders, name: string) =>
+  Object.hasOwn(providers, name) ? providers[name] : undefined;
 
 function sign(payload: string, key: Buffer): string {
   return createHmac('sha256', key).update(payload).digest('base64url');
@@ -78,8 +84,8 @@ function cookieValue(header: string | undefined): string | undefined {
   return undefined;
 }
 
-const clearCookie = (reply: FastifyReply) =>
-  reply.header('set-cookie', `${SOCIAL_STATE_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+const clearCookie = (reply: FastifyReply, secure: boolean) =>
+  reply.header('set-cookie', `${SOCIAL_STATE_COOKIE}=; Path=/; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}; Max-Age=0`);
 
 /** Register GET /auth/login/:provider and GET /auth/callback/:provider. */
 export function registerSocialLoginRoutes(app: FastifyInstance, options: SocialLoginOptions): void {
@@ -89,12 +95,15 @@ export function registerSocialLoginRoutes(app: FastifyInstance, options: SocialL
   // value, so consumed states are also tracked process-locally until the
   // cookie TTL elapses. Ticket 5 keeps this single-use rule in the store.
   const consumed = new Map<string, number>();
+  const secure = new URL(options.issuer).protocol === 'https:';
+  const cookieAttrs = `Path=/; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
+  const routeOpts = options.rateLimit ? { config: { rateLimit: options.rateLimit } } : {};
 
-  app.get('/auth/login/:provider', async (req, reply) => {
+  app.get('/auth/login/:provider', routeOpts, async (req, reply) => {
     const { provider } = req.params as { provider: string };
-    const config = options.providers[provider];
+    const config = lookup(options.providers, provider);
     if (!config) return fail(reply, 400, 'invalid_request');
-    if (!config.clientId || !config.clientSecret) return fail(reply, 400, 'provider_not_configured');
+    if (!config.configured || !config.authorizeUrl || !config.clientId) return fail(reply, 400, 'provider_not_configured');
 
     const state = options.random.token(STATE_BYTES);
     const verifier = options.random.token(STATE_BYTES);
@@ -102,13 +111,15 @@ export function registerSocialLoginRoutes(app: FastifyInstance, options: SocialL
     const payload = encode({ p: provider, s: state, v: verifier, e: now() + COOKIE_TTL_SECONDS }, key);
     reply.header(
       'set-cookie',
-      `${SOCIAL_STATE_COOKIE}=${payload}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${COOKIE_TTL_SECONDS}`,
+      `${SOCIAL_STATE_COOKIE}=${payload}; ${cookieAttrs}; Max-Age=${COOKIE_TTL_SECONDS}`,
     );
 
     const target = new URL(config.authorizeUrl);
     target.searchParams.set('client_id', config.clientId);
     target.searchParams.set('response_type', 'code');
-    target.searchParams.set('redirect_uri', new URL(`/auth/callback/${provider}`, options.issuer).toString());
+    // Preserve any path component in the issuer when building the callback URL.
+    const callback = new URL(`auth/callback/${encodeURIComponent(provider)}`, `${options.issuer.replace(/\/$/, '')}/`);
+    target.searchParams.set('redirect_uri', callback.toString());
     target.searchParams.set('scope', 'openid profile email');
     target.searchParams.set('state', state);
     target.searchParams.set('code_challenge', challenge);
@@ -116,11 +127,11 @@ export function registerSocialLoginRoutes(app: FastifyInstance, options: SocialL
     return reply.status(302).header('location', target.toString()).send();
   });
 
-  app.get('/auth/callback/:provider', async (req, reply) => {
+  app.get('/auth/callback/:provider', routeOpts, async (req, reply) => {
     const { provider } = req.params as { provider: string };
     // Provider support is checked first: an unsupported provider is invalid_request
     // regardless of the state or session presented.
-    if (!options.providers[provider]) return fail(reply, 400, 'invalid_request');
+    if (!lookup(options.providers, provider)) return fail(reply, 400, 'invalid_request');
 
     const payload = decode(cookieValue(req.headers.cookie), key, now());
     const query = req.query as { code?: unknown; state?: unknown };
@@ -129,7 +140,7 @@ export function registerSocialLoginRoutes(app: FastifyInstance, options: SocialL
     // Single-use: any callback carrying a session clears the bound state, even
     // when a guard below rejects it. A copied cookie cannot resurrect it.
     if (payload) {
-      clearCookie(reply);
+      clearCookie(reply, secure);
       const fingerprint = sign(payload.s, key);
       for (const [value, expires] of consumed) if (expires <= now()) consumed.delete(value);
       if (consumed.has(fingerprint)) return fail(reply, 403, 'access_denied');

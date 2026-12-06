@@ -18,15 +18,21 @@ Conformance mode (loopback bind, in-memory SQLite, guarded seed) additionally ex
 `GET /auth/login/:provider` starts a social login for the six known providers
 (`google`, `microsoft`, `github`, `azure`, `okta`, `auth0`). A provider is
 configured only when **both** `OAUTH2_<PROVIDER>_CLIENT_ID` and
-`OAUTH2_<PROVIDER>_CLIENT_SECRET` are non-empty; a known but unconfigured
-provider answers `400 {"error":"provider_not_configured"}`, an unknown one
+`OAUTH2_<PROVIDER>_CLIENT_SECRET` are non-empty. `okta` and `auth0` additionally
+require `OAUTH2_OKTA_DOMAIN` / `OAUTH2_AUTH0_DOMAIN` — a bare host name such as
+`tenant.okta.com`, from which the authorize URL is built. Without a valid
+domain these two are always unconfigured, so no browser is sent to a tenant
+this deployment does not control. A known but unconfigured provider answers `400 {"error":"provider_not_configured"}`, an unknown one
 `400 {"error":"invalid_request"}`. Configured providers get a `302` to their
 public authorize endpoint with `client_id`, `response_type=code`,
 `redirect_uri=<issuer>/auth/callback/<provider>`, `scope`, a fresh 256-bit
 `state` and an S256 PKCE challenge. `Set-Cookie` carries a signed, HttpOnly,
-SameSite=Lax cookie (`oauth2_social_state`, five-minute TTL) binding
-`{provider, state, verifier}`. The cookie signature uses the session secret
-(`OAUTH2_SESSION_SECRET`); tampered or expired cookies are rejected.
+SameSite=Lax cookie (`oauth2_social_state`, five-minute TTL, plus `Secure` when
+the issuer is https) binding `{provider, state, verifier}`. The cookie signature
+uses the session secret (`OAUTH2_SESSION_SECRET`); tampered or expired cookies
+are rejected. `redirect_uri` preserves any path component in the issuer. Both
+social routes share the `OAUTH2_RATE_LIMIT` budget (300 requests/60s by default)
+to bound the process-local consumed-state set.
 
 `GET /auth/callback/:provider` checks, in order and before any code exchange:
 unsupported provider → `400 invalid_request`; missing/tampered session or

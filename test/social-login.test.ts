@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { exportPKCS8, generateKeyPair } from 'jose';
-import type { FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance } from 'fastify';
 import { loadConfig, type Config } from '../src/config.js';
 import { createJoseSigner } from '../src/signer.js';
 import { SqliteStore } from '../src/sqlite-store.js';
@@ -160,6 +160,74 @@ test('valid callback answers documented 501 placeholder and clears state (single
   });
   assert.equal(reuse.statusCode, 403);
   assert.deepEqual(reuse.json(), { error: 'access_denied' });
+});
+
+test('unsupported provider names that collide with Object.prototype are invalid_request', async () => {
+  const s = await setup();
+  for (const name of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+    const loginRes = await s.server.inject({ method: 'GET', url: `/auth/login/${name}`, headers: { accept: 'application/json' } });
+    assert.equal(loginRes.statusCode, 400, `login ${name}`);
+    assert.deepEqual(loginRes.json(), { error: 'invalid_request' }, `login ${name}`);
+    const cb = await s.server.inject({ method: 'GET', url: `/auth/callback/${name}?code=dummy-code&state=s`, headers: { accept: 'application/json' } });
+    assert.equal(cb.statusCode, 400, `callback ${name}`);
+    assert.deepEqual(cb.json(), { error: 'invalid_request' }, `callback ${name}`);
+  }
+});
+
+test('okta and auth0 require an explicit tenant domain before they count as configured', () => {
+  const both = { OAUTH2_OKTA_CLIENT_ID: 'id', OAUTH2_OKTA_CLIENT_SECRET: 'secret-value' };
+  const withoutDomain = loadConfig({ ...BASE_ENV, ...both });
+  assert.equal(withoutDomain.socialProviders.okta?.configured, false);
+  const withDomain = loadConfig({ ...BASE_ENV, ...both, OAUTH2_OKTA_DOMAIN: 'tenant.okta.com' });
+  assert.equal(withDomain.socialProviders.okta?.configured, true);
+  assert.ok(withDomain.socialProviders.okta?.authorizeUrl);
+  assert.equal(new URL(withDomain.socialProviders.okta!.authorizeUrl as string).hostname, 'tenant.okta.com');
+  assert.equal(loadConfig({ ...BASE_ENV, ...both, OAUTH2_OKTA_DOMAIN: 'https://evil.example/@tenant.okta.com' }).socialProviders.okta?.configured, false);
+  const auth0Both = { OAUTH2_AUTH0_CLIENT_ID: 'id', OAUTH2_AUTH0_CLIENT_SECRET: 'secret-value' };
+  assert.equal(loadConfig({ ...BASE_ENV, ...auth0Both }).socialProviders.auth0?.configured, false);
+  assert.equal(loadConfig({ ...BASE_ENV, ...auth0Both, OAUTH2_AUTH0_DOMAIN: 'tenant.eu.auth0.com' }).socialProviders.auth0?.configured, true);
+});
+
+test('login redirect_uri preserves the issuer path component', async () => {
+  const base = { ...BASE_ENV, OAUTH2_ISSUER: 'https://auth.example.com/tenant' };
+  const config = loadConfig(base);
+  const app = Fastify();
+  registerSocialLoginRoutes(app, { providers: config.socialProviders, secret: config.sessionSecret, random: cryptoRandom, issuer: config.issuer });
+  const res = await app.inject({ method: 'GET', url: '/auth/login/google' });
+  assert.equal(res.statusCode, 302);
+  assert.equal(new URL(res.headers.location as string).searchParams.get('redirect_uri'), 'https://auth.example.com/tenant/auth/callback/google');
+  await app.close();
+});
+
+test('https issuers set a Secure attribute on the state cookie', async () => {
+  const config = loadConfig({ ...BASE_ENV, OAUTH2_ISSUER: 'https://auth.example.com' });
+  const app = Fastify();
+  registerSocialLoginRoutes(app, { providers: config.socialProviders, secret: config.sessionSecret, random: cryptoRandom, issuer: config.issuer });
+  const res = await app.inject({ method: 'GET', url: '/auth/login/google' });
+  const raw = res.headers['set-cookie'] as string;
+  assert.match(raw, /Secure/i);
+  await app.close();
+});
+
+test('social routes are rate limited through buildServer', async () => {
+  const config = loadConfig(BASE_ENV);
+  const pair = await generateKeyPair('ES256', { extractable: true });
+  const signer = await createJoseSigner(await exportPKCS8(pair.privateKey), 'k1');
+  const store = new SqliteStore(':memory:');
+  await store.init();
+  const app = buildServer({
+    store, signer, clock: { now: () => 1_000_000 }, random: cryptoRandom, issuer: ISSUER,
+    socialProviders: config.socialProviders, socialStateSecret: config.sessionSecret,
+    rateLimit: 2,
+  });
+  const statuses = [];
+  for (let i = 0; i < 4; i += 1) {
+    const res = await app.inject({ method: 'GET', url: '/auth/login/google', headers: { accept: 'application/json' } });
+    statuses.push(res.statusCode);
+  }
+  assert.deepEqual(statuses, [302, 302, 429, 429]);
+  await app.close();
+  await store.close();
 });
 
 test('callback validation order: unsupported provider before state checks', async () => {

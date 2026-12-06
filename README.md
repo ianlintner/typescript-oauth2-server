@@ -19,8 +19,9 @@ The four live PKCE, redirect, and code-replay fixtures are deferred until real a
 `GET /auth/login/:provider` and `GET /auth/callback/:provider` cover the six
 providers `google`, `microsoft`, `github`, `azure`, `okta` and `auth0`. A provider
 is enabled by setting both `OAUTH2_<PROVIDER>_CLIENT_ID` and
-`OAUTH2_<PROVIDER>_CLIENT_SECRET`; a known but unconfigured provider answers
-`provider_not_configured`. Login redirects with a signed, single-use state
+`OAUTH2_<PROVIDER>_CLIENT_SECRET`; `okta` and `auth0` also need their tenant
+host in `OAUTH2_OKTA_DOMAIN` / `OAUTH2_AUTH0_DOMAIN` (a bare hostname, no
+scheme). A known but unconfigured provider answers `provider_not_configured`. Login redirects with a signed, single-use state
 cookie; the callback validates the session, state and provider binding before
 any code exchange and currently answers `501 not_implemented` after those
 checks. The code exchange and real-provider integrations are intentionally

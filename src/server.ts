@@ -263,12 +263,17 @@ export function buildServer(deps: Deps): FastifyInstance {
   });
 
   if (deps.socialProviders && deps.socialStateSecret) {
-    registerSocialLoginRoutes(app, {
-      providers: deps.socialProviders,
-      secret: deps.socialStateSecret,
+    app.after(() => registerSocialLoginRoutes(app, {
+      providers: deps.socialProviders!,
+      secret: deps.socialStateSecret!,
       random: deps.random,
       issuer: deps.issuer,
-    });
+      ...(deps.rateLimit === false ? {} : {
+        // Share the bounded-route budget: cookies are free to mint, so the
+        // consumed-state map must not be growable without a cap.
+        rateLimit: { max: boundedMax, timeWindow: 60_000 },
+      }),
+    }));
   }
 
   return app;
