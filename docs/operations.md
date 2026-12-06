@@ -10,7 +10,7 @@ For local parity tests, start disposable PostgreSQL and MongoDB replica-set inst
 
 Conformance mode (loopback bind, in-memory SQLite, guarded seed) additionally exposes two process-local control routes:
 
-- `GET /conformance/capabilities` returns `200` `{interface_version: 2, capabilities: ['storage-fault']}`, validated against the shared contract's `schemas/sut-capabilities.schema.json`. Only implemented, tested capabilities are advertised; future tickets add other capabilities (`provider-base-url-configurable`, `restart`, `multi-instance`) once they exist and are tested. With conformance mode off the route is `404`, like all `/conformance/*` paths.
+- `GET /conformance/capabilities` returns `200` `{interface_version: 2, capabilities: ['storage-fault', 'provider-base-url-configurable']}`, validated against the shared contract's `schemas/sut-capabilities.schema.json`. Only implemented, tested capabilities are advertised; future tickets add other capabilities (`restart`, `multi-instance`) once they exist and are tested. With conformance mode off the route is `404`, like all `/conformance/*` paths.
 - `POST /conformance/storage-fault` accepts exactly `{"enabled": true|false}` and answers `200` `{"enabled": <bool>}`. Missing, non-boolean or malformed input gets `400` and changes nothing. Default is `false`. While enabled, `GET /ready` answers `503` with `{status:'unavailable', checks:{database:'unavailable'}}` (no `checks.database: ok`) and `GET /health` stays `200`, so harness readiness polling still works. The toggle wraps the store health check — it never mutates or closes the store — and is process-local, resetting on restart. Production bootstraps never construct the control surface, so the fault cannot be enabled outside conformance mode.
 
 ## Social login (login redirect and callback guards)
@@ -40,12 +40,38 @@ missing/mismatched `state` → `403 access_denied`; provider different from the
 session's → `400 invalid_request`; state replay → `403 access_denied`. Errors
 are JSON and never echo the code or state. The state is single-use: every
 callback with a valid session clears it (client cookie plus process-local
-consumed-state marker). Until the next T-06 ticket lands, a fully valid
-callback answers the documented placeholder `501 {"error":"not_implemented"}`:
-there is no provider code exchange yet. Real-provider integrations are
-intentionally untested — conformance uses placeholder Google credentials only
-and never follows the redirect or contacts a provider. The two draft contract
-scenarios that need a runner-owned mock IdP stay deferred.
+consumed-state marker).
+
+After those guards the callback POSTs a form `authorization_code` exchange to
+the provider's token URL (`client_id`, `client_secret`, `redirect_uri`,
+`code_verifier`) and GETs its userinfo endpoint with the synthetic bearer.
+Both calls use `net-guard` address checks, a 2 s timeout, no redirect following and a 64 KiB response cap. Any upstream failure collapses to `502 {"error":"upstream_unavailable"}`
+with no upstream status, body, token or credential echoed. A success establishes
+a signed one-hour login cookie (`oauth2_login`) for the stable local subject
+`<provider>:<sub>` and redirects to `/profile`. `GET /profile` answers `200` with
+`{sub, provider}` for that session, otherwise `302 /auth/login`.
+
+`return_to` on the login route accepts only a same-origin relative path: one
+leading `/`, no second slash, no backslash, no scheme. Anything else (`https://attacker.example/`,
+`//attacker.example`, `/\attacker.example`) falls back to `/profile`. The value
+is carried inside the signed state cookie. This behaviour is implemented even
+though the contract's `post-login-redirect-validated` remains a draft.
+
+Endpoint configuration uses three explicit per-provider variables:
+`OAUTH2_<PROVIDER>_AUTH_URL`, `OAUTH2_<PROVIDER>_TOKEN_URL` and
+`OAUTH2_<PROVIDER>_USERINFO_URL`. They default to the provider's real endpoints
+(Google, Microsoft, Azure, GitHub, Okta/Auth0 tenant URLs). All three must be
+`https` URLs; loopback `http` is allowed only when `OAUTH2_CONFORMANCE_MODE=1`
+and is required to have an explicit port. In conformance mode outbound provider
+calls are additionally restricted to the origin of the configured google
+authorize URL — the runner-owned mock IdP at `http://127.0.0.1:8098` — so no
+live provider is contacted. Conformance runs point all three google endpoints at
+that origin with placeholder credentials only.
+
+Real-provider integrations are intentionally untested: conformance uses
+placeholder Google credentials only and follows a redirect solely to the
+runner-owned mock IdP. `callback-success-with-mock-idp` now reports `pass`;
+`post-login-redirect-validated` stays deferred pending an owner decision.
 
 The `operations` profile is claimed against contract `c10e6d1` (`c10e6d15c9d3f5fd666d847365a3d97c7cb0c463`). CI runs that profile with `conformance/sut-config.operations.yaml`; after ticket 4/6 the manifest declares no deviations. The runtime guards and all six stable social-login scenarios pass. The ratchet remains: an undeclared stable failure fails CI, and a re-passing deviation must be deleted in the same PR.
 

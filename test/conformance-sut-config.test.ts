@@ -15,7 +15,7 @@ function runnerArgs(sutConfig?: string): { args: string[]; dir: string } {
   const dir = mkdtempSync(path.join(tmpdir(), 'sut-config-'));
   try {
     mkdirSync(path.join(dir, 'scripts'));
-    for (const name of ['conformance-run.sh', 'free-port.mjs']) {
+    for (const name of ['conformance-run.sh', 'free-port.mjs', 'mock-idp-origin.mjs']) {
       copyFileSync(path.join(repo, 'scripts', name), path.join(dir, 'scripts', name));
     }
 

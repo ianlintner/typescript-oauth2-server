@@ -1,3 +1,8 @@
+# Ticket 5 exposes the runner-owned mock IdP on this fixed loopback origin;
+# scripts/conformance-run.sh points the SUT's google endpoints at the same
+# origin so both sides agree without generating config at run time.
+mockIdp:
+  origin: http://127.0.0.1:8098
 # Runner-side metric family names for the operations profile (contract §7.7).
 # Ticket 2 exposes these aggregate families; the per-operation oauth_http_*
 # families stay unchanged.

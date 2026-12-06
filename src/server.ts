@@ -96,6 +96,10 @@ export interface Deps {
   /** Known social providers and the secret used to sign their one-time state cookie. */
   socialProviders?: SocialProviders | undefined;
   socialStateSecret?: string | undefined;
+  /** Conformance mode: only this origin may receive outbound provider calls. */
+  socialProviderOrigin?: string | undefined;
+  /** Test seam for outbound provider timeouts. */
+  socialTimeoutMs?: number | undefined;
   /** Bounds on failed client authentication and anonymous record creation. Defaults apply; `false` disables. */
   throttle?: OAuthDeps['throttle'] | undefined;
   /** Maximum request body in bytes (default 64 KiB; Fastify's own default is 1 MiB). */
@@ -268,6 +272,8 @@ export function buildServer(deps: Deps): FastifyInstance {
       secret: deps.socialStateSecret!,
       random: deps.random,
       issuer: deps.issuer,
+      ...(deps.socialProviderOrigin !== undefined ? { allowedProviderOrigin: deps.socialProviderOrigin } : {}),
+      ...(deps.socialTimeoutMs !== undefined ? { timeoutMs: deps.socialTimeoutMs } : {}),
       ...(deps.rateLimit === false ? {} : {
         // Share the bounded-route budget: cookies are free to mint, so the
         // consumed-state map must not be growable without a cap.

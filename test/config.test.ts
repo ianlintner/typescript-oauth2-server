@@ -53,6 +53,18 @@ test('rate limit setting defaults on and accepts off or a positive integer', () 
   for (const bad of ['0', '-1', 'abc', '1.5']) rejects({ ...dev, OAUTH2_RATE_LIMIT: bad }, /OAUTH2_RATE_LIMIT/);
 });
 
+test('provider endpoint variables default to real endpoints and validate scheme', () => {
+  const google = loadConfig({ ...dev, OAUTH2_GOOGLE_CLIENT_ID: 'id', OAUTH2_GOOGLE_CLIENT_SECRET: 'placeholder-secret-value' }).socialProviders.google!;
+  assert.match(google.authorizeUrl!, /^https:\/\/accounts\.google\.com\//);
+  assert.match(google.tokenUrl!, /^https:\/\/oauth2\.googleapis\.com\//);
+  assert.match(google.userinfoUrl!, /^https:\/\/openidconnect\.googleapis\.com\//);
+  assert.equal(google.configured, true);
+  rejects({ ...dev, OAUTH2_GOOGLE_TOKEN_URL: 'http://127.0.0.1:9999/token' }, /OAUTH2_GOOGLE_TOKEN_URL must use https/);
+  const conformance = loadConfig({ ...dev, OAUTH2_CONFORMANCE_MODE: '1', OAUTH2_GOOGLE_TOKEN_URL: 'http://127.0.0.1:8098/token' });
+  assert.equal(conformance.socialProviders.google!.tokenUrl, 'http://127.0.0.1:8098/token');
+  rejects({ ...dev, OAUTH2_CONFORMANCE_MODE: '1', OAUTH2_GOOGLE_AUTH_URL: 'http://attacker.example:8080/auth' }, /OAUTH2_GOOGLE_AUTH_URL must use https/);
+});
+
 test('missing issuer fails closed', () => {
   rejects({ ...dev, OAUTH2_ISSUER: undefined }, /OAUTH2_ISSUER/);
   rejects({ ...dev, OAUTH2_ISSUER: '  ' }, /OAUTH2_ISSUER/);

@@ -65,7 +65,7 @@ test('GET /conformance/capabilities advertises only implemented capabilities and
   assert.equal(res.headers['cache-control'], 'no-store');
   const body = res.json();
   assertValidCapabilities(body);
-  assert.deepEqual(body.capabilities, ['storage-fault']);
+  assert.deepEqual(body.capabilities, ['storage-fault', 'provider-base-url-configurable']);
   await server.close();
   await store.close();
 });

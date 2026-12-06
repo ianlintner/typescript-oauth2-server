@@ -90,6 +90,11 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     adminToken: config.adminToken,
     socialProviders: config.socialProviders,
     socialStateSecret: config.sessionSecret,
+    // In conformance mode every provider endpoint is pinned to the runner's
+    // loopback mock IdP; only that origin may receive an outbound code or token.
+    ...(mode.enabled && config.socialProviders.google?.authorizeUrl
+      ? { socialProviderOrigin: new URL(config.socialProviders.google.authorizeUrl).origin }
+      : {}),
     maxDelegationDepth: config.maxDelegationDepth,
     trustProxy: config.trustedProxies,
     dpopNonce: config.dpopNonce === 'required' ? { key: deriveDpopNonceKey(config.sessionSecret), required: true } : undefined,
