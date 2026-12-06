@@ -7,6 +7,8 @@ import { registerExtensionRoutes, type RegistrationPolicy } from './device-grant
 import { registerAdminTrustedIssuerRoutes } from './admin-trusted-issuers.js';
 import type { Clock, Random, Signer, Store } from './ports.js';
 import { Metrics, ROUTES } from './metrics.js';
+import type { ConformanceControls } from './sut/capabilities.js';
+import { registerConformanceRoutes } from './sut/capabilities.js';
 
 export interface ConformanceReadiness {
   seedApplied: boolean;
@@ -67,6 +69,12 @@ export interface Deps {
    * and signing-key ids, never key material or client/user data.
    */
   conformance?: ConformanceReadiness | undefined;
+  /**
+   * Conformance-only control surface (capability advertisement and storage
+   * fault injection). Set exclusively by the guarded conformance bootstrap;
+   * absent in production so the fault cannot be enabled there.
+   */
+  conformanceControls?: ConformanceControls | undefined;
   /**
    * Shared secret authorizing the admin trusted-issuer routes. Fail-closed:
    * leave unset and the admin routes are not registered.
@@ -194,7 +202,7 @@ export function buildServer(deps: Deps): FastifyInstance {
       };
     }
     try {
-      await deps.store.healthcheck();
+      await (deps.conformanceControls?.readinessHealthcheck(deps.store) ?? deps.store.healthcheck());
       return body;
     } catch {
       return reply.status(503).send({ status: 'unavailable', checks: { database: 'unavailable' } });
@@ -202,6 +210,9 @@ export function buildServer(deps: Deps): FastifyInstance {
   });
 
   app.get('/events/health', async () => ({ enabled: false, plugins: [] }));
+
+  // /conformance/* controls exist only when the guarded bootstrap supplies them.
+  if (deps.conformanceControls) registerConformanceRoutes(app, deps.conformanceControls);
 
   if (deps.metrics) app.get('/metrics', async (_req, reply) => reply.type('text/plain; version=0.0.4').send(deps.metrics!.render()));
 

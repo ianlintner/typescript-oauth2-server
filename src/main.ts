@@ -13,6 +13,7 @@ import { startSweeper, type Sweeper } from './sweep.js';
 import type { Store } from './ports.js';
 import type { ConsentHook } from './oauth.js';
 import { assertSafeForConformance, conformanceModeFromEnv } from './sut/mode.js';
+import { buildConformanceControls } from './sut/capabilities.js';
 import { applySeed, assertProvisionable, loadSeed } from './sut/seed.js';
 import { createTestRegistry, LOGIN_PATH, makeConsent, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, makeTestSessionId, registerTestLoginRoutes, rememberLoginRequest } from './sut/routes.js';
 import { createBackchannelLogoutHandler } from './backchannel-logout.js';
@@ -44,6 +45,9 @@ export async function startServer(env: Record<string, string | undefined>): Prom
   let registry: ReturnType<typeof createTestRegistry> | undefined;
   let consent: ConsentHook | undefined;
   let conformance: ConformanceReadiness | undefined;
+  // Process-local and built only inside the guarded conformance branch; a
+  // production bootstrap has no handle to the storage-fault toggle.
+  const conformanceControls = mode.enabled ? buildConformanceControls() : undefined;
   if (mode.enabled) {
     assertSafeForConformance(env, config);
     // Conformance is loopback-only and fail-closed; allow the contract's
@@ -82,6 +86,7 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     // guarded and loopback-only, so it never exposes this on a public interface.
     metrics: mode.enabled || config.metricsEnabled ? new Metrics() : undefined,
     conformance,
+    conformanceControls,
     adminToken: config.adminToken,
     maxDelegationDepth: config.maxDelegationDepth,
     trustProxy: config.trustedProxies,
