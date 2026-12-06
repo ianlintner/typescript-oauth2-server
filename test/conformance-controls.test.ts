@@ -33,12 +33,12 @@ function assertValidCapabilities(body: unknown): void {
   }
 }
 
-async function app(opts: { conformance?: boolean } = {}) {
+async function app(opts: { conformance?: boolean; sharedStore?: { instances: string[] } } = {}) {
   const { privateKey } = await generateKeyPair('ES256', { extractable: true });
   const signer = await createJoseSigner(await exportPKCS8(privateKey), 'k1');
   const store = new SqliteStore(':memory:');
   await store.init();
-  const controls = opts.conformance ? buildConformanceControls() : undefined;
+  const controls = opts.conformance ? buildConformanceControls(opts.sharedStore) : undefined;
   const server = buildServer({ store, signer, clock: systemClock, random: cryptoRandom, issuer: 'http://localhost:8080',
     ...(controls ? { conformanceControls: controls } : {}) });
   return { server, store, controls };
@@ -66,6 +66,20 @@ test('GET /conformance/capabilities advertises only implemented capabilities and
   const body = res.json();
   assertValidCapabilities(body);
   assert.deepEqual(body.capabilities, ['storage-fault', 'provider-base-url-configurable']);
+  await server.close();
+  await store.close();
+});
+
+test('shared-store conformance advertises restart and multi-instance with instance origins', async () => {
+  const { server, store } = await app({
+    conformance: true,
+    sharedStore: { instances: ['http://127.0.0.1:18083', 'http://127.0.0.1:18085'] },
+  });
+  const body = (await server.inject('/conformance/capabilities')).json();
+  assertValidCapabilities(body);
+  assert.ok(body.capabilities.includes('restart'));
+  assert.ok(body.capabilities.includes('multi-instance'));
+  assert.deepEqual(body.instances, ['http://127.0.0.1:18083', 'http://127.0.0.1:18085']);
   await server.close();
   await store.close();
 });

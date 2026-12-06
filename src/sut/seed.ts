@@ -2,7 +2,7 @@ import { createPublicKey, type webcrypto } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { parse as parseYaml } from 'yaml';
 import { logoutUriError } from '../redirect-uri.js';
-import { hashClientSecret, sealClientHmacSecret } from '../client-auth.js';
+import { hashClientSecret, sealClientHmacSecret, unsealClientHmacSecret, verifyClientSecret } from '../client-auth.js';
 import type { ClientRecord, Jwks, Store } from '../ports.js';
 
 /** Validated, normalized conformance seed (contract/sut-interface.md §2, schemas/seed.schema.json). */
@@ -352,8 +352,47 @@ export function assertProvisionable(seed: Seed, config: { issuer: string; signin
   }
 }
 
+/** Options for seed application. `idempotent` is only for disposable shared-store conformance runs. */
+export interface ApplySeedOptions {
+  /** Accept an already-present seed client when it matches the seed exactly. */
+  idempotent?: boolean;
+}
+
+/**
+ * Compare a stored client with a seed-derived record. Scrypt hashes carry a
+ * random salt, so the plaintext secret is verified directly; sealed HMAC keys
+ * carry a random IV and are compared by unsealing with the same key.
+ */
+async function sameClient(
+  stored: ClientRecord,
+  expected: ClientRecord,
+  plaintextSecret: string | null,
+  hmacKey: Buffer | undefined,
+): Promise<boolean> {
+  if (stored.clientSecretHash === null || expected.clientSecretHash === null) {
+    if (stored.clientSecretHash !== expected.clientSecretHash) return false;
+  } else if (plaintextSecret === null || !(await verifyClientSecret(plaintextSecret, stored.clientSecretHash))) {
+    return false;
+  }
+  const storedKey = stored.clientSecretKey ?? null;
+  const expectedKey = expected.clientSecretKey ?? null;
+  if (storedKey !== expectedKey) {
+    if (!hmacKey || plaintextSecret === null) return false;
+    const a = await unsealClientHmacSecret(storedKey, stored.clientId, hmacKey);
+    const b = await unsealClientHmacSecret(expectedKey, expected.clientId, hmacKey);
+    if (a !== b || a === null) return false;
+  }
+  const fields = ['redirectUris', 'grantTypes', 'scopes', 'enabled', 'tokenEndpointAuthMethod', 'jwks', 'allowedActors',
+    'postLogoutRedirectUris', 'backchannelLogoutUri', 'backchannelLogoutSessionRequired',
+    'frontchannelLogoutUri', 'frontchannelLogoutSessionRequired'] as const;
+  for (const key of fields) {
+    if (JSON.stringify(stored[key] ?? null) !== JSON.stringify(expected[key] ?? null)) return false;
+  }
+  return true;
+}
+
 /** Apply the seed atomically to a store. Existing clients are never overwritten: the store must be empty of them. */
-export async function applySeed(seed: Seed, store: Store, hmacKey?: Buffer): Promise<void> {
+export async function applySeed(seed: Seed, store: Store, hmacKey?: Buffer, options?: ApplySeedOptions): Promise<void> {
   const records: ClientRecord[] = [];
   for (const c of seed.clients) {
     const sealed = c.clientSecret !== null && c.tokenEndpointAuthMethod === 'client_secret_jwt' && hmacKey
@@ -376,10 +415,15 @@ export async function applySeed(seed: Seed, store: Store, hmacKey?: Buffer): Pro
       ...(c.frontchannelLogoutSessionRequired !== undefined ? { frontchannelLogoutSessionRequired: c.frontchannelLogoutSessionRequired } : {}),
     });
   }
+  const plaintextByClient = new Map(seed.clients.map((c) => [c.clientId, c.clientSecret]));
   await store.transaction(async (tx) => {
     for (const record of records) {
-      if ((await tx.getClient(record.clientId)) !== null) {
-        throw new SeedError(`cannot apply seed: client ${JSON.stringify(record.clientId)} already exists`);
+      const existing = await tx.getClient(record.clientId);
+      if (existing !== null) {
+        if (!options?.idempotent || !(await sameClient(existing, record, plaintextByClient.get(record.clientId) ?? null, hmacKey))) {
+          throw new SeedError(`cannot apply seed: client ${JSON.stringify(record.clientId)} already exists`);
+        }
+        continue;
       }
       await tx.saveClient(record);
     }

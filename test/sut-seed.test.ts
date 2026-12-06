@@ -138,6 +138,33 @@ test('applySeed aborts on pre-existing conflicting state rather than overwriting
   await store.close();
 });
 
+test('idempotent applySeed accepts an identical seed twice without touching runtime state', async () => {
+  const store = new SqliteStore(':memory:');
+  await store.init();
+  const seed = parseSeed(EXAMPLE);
+  await applySeed(seed, store);
+  await store.saveAuthorizationCode({
+    codeHash: 'live-code', clientId: 'client-a', redirectUri: 'https://client.example/callback', subject: 'alice',
+    scope: 'read', codeChallenge: 'x', expiresAt: 9999999999999, consumedAt: null, nonce: null, authTime: null,
+  });
+  await applySeed(seed, store, undefined, { idempotent: true });
+  const record = await store.getClient('client-a');
+  assert.ok(await verifyClientSecret('test-only-secret', record!.clientSecretHash!));
+  assert.deepEqual(record?.redirectUris, ['https://client.example/callback']);
+  assert.equal((await store.consumeAuthorizationCode('live-code', 1))?.subject, 'alice');
+  await store.close();
+});
+
+test('idempotent applySeed still refuses a seed that conflicts with stored clients', async () => {
+  const store = new SqliteStore(':memory:');
+  await store.init();
+  await store.saveClient({
+    clientId: 'client-a', clientSecretHash: null, redirectUris: ['https://x.example/'], grantTypes: [], scopes: [], enabled: true,
+  });
+  await assert.rejects(applySeed(parseSeed(EXAMPLE), store, undefined, { idempotent: true }), /already exists/);
+  await store.close();
+});
+
 test('a private_key_jwt seed client keeps its public jwks and needs no secret', async () => {
   const seed = parseSeed(EXAMPLE);
   const jwt = seed.clients.find((c) => c.clientId === 'client-jwt');
