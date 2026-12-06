@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, realpathSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { ConfigError, loadConfig } from '../src/config.js';
-import { assertSafeForConformance, conformanceModeFromEnv } from '../src/sut/mode.js';
+import { assertSafeForConformance, conformanceModeFromEnv, sharedConformanceStore } from '../src/sut/mode.js';
 
 const base = {
   OAUTH2_ENV: 'test',
@@ -90,5 +93,66 @@ test('guard refuses persistent database paths', () => {
 test('guard refuses non-loopback binding', () => {
   for (const host of ['0.0.0.0', '::', '192.168.1.10', 'example.com']) {
     refused({ ...base, OAUTH2_HOST: host }, /loopback/);
+  }
+});
+
+// -- opt-in shared disposable store (contract §7.4/§7.5) --
+
+function tempDir(): string {
+  return realpathSync(mkdtempSync(join(tmpdir(), 'oauth2-conformance-mode-')));
+}
+
+test('shared store is refused without the explicit opt-in flag', () => {
+  const dir = tempDir();
+  refused({ ...base, OAUTH2_DATABASE_PATH: join(dir, 'shared.sqlite') }, /in-memory/);
+});
+
+test('shared store is accepted for a file inside the OS temp directory with the flag', () => {
+  const dir = tempDir();
+  const dbPath = join(dir, 'shared.sqlite');
+  const env = { ...base, OAUTH2_DATABASE_PATH: dbPath, OAUTH2_CONFORMANCE_SHARED_STORE: '1' };
+  assert.doesNotThrow(() => assertSafeForConformance(env, loadConfig(env)));
+  assert.equal(sharedConformanceStore(env, loadConfig(env)), true);
+});
+
+test('shared store flag does not legalize a database outside the OS temp directory', () => {
+  for (const path of ['/var/lib/oauth2/db.sqlite', join(realpathSync(tmpdir()), '..', 'outside.sqlite')]) {
+    refused({ ...base, OAUTH2_DATABASE_PATH: path, OAUTH2_CONFORMANCE_SHARED_STORE: '1' }, /temp/);
+  }
+});
+
+test('shared store flag does not legalize network storage', () => {
+  for (const [storage, url] of [
+    ['postgres', 'postgres://127.0.0.1/oauth2'],
+    ['mongo', 'mongodb://127.0.0.1/oauth2'],
+  ]) {
+    refused(
+      { ...base, OAUTH2_STORAGE: storage, OAUTH2_DATABASE_URL: url, OAUTH2_CONFORMANCE_SHARED_STORE: '1' },
+      /in-memory/,
+    );
+  }
+});
+
+test('shared store flag does not legalize a non-loopback bind', () => {
+  const dir = tempDir();
+  for (const host of ['0.0.0.0', '192.168.1.10']) {
+    refused(
+      { ...base, OAUTH2_DATABASE_PATH: join(dir, 'shared.sqlite'), OAUTH2_CONFORMANCE_SHARED_STORE: '1', OAUTH2_HOST: host },
+      /loopback/,
+    );
+  }
+});
+
+test('shared store flag refuses a symlink that escapes the OS temp directory', () => {
+  const dir = tempDir();
+  const link = join(dir, 'escape.sqlite');
+  symlinkSync(join(process.cwd(), 'conformance.yaml'), link);
+  refused({ ...base, OAUTH2_DATABASE_PATH: link, OAUTH2_CONFORMANCE_SHARED_STORE: '1' }, /temp/);
+});
+
+test('shared store flag accepts only 1 as an explicit opt-in', () => {
+  const dir = tempDir();
+  for (const value of ['0', 'false', 'yes', '2']) {
+    refused({ ...base, OAUTH2_DATABASE_PATH: join(dir, 'shared.sqlite'), OAUTH2_CONFORMANCE_SHARED_STORE: value }, /in-memory/);
   }
 });
