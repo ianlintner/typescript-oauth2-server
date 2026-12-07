@@ -35,13 +35,14 @@ export interface RunningServer {
 export async function startServer(env: Record<string, string | undefined>): Promise<RunningServer> {
   const config = loadConfig(env);
   const signer = await createJoseSigner(config.signingKeyPem, config.signingKeyId);
-  const store: Store = config.storage === 'postgres'
-    ? new PostgresStore(config.databaseUrl!)
-    : config.storage === 'mongo' ? new MongoStore(config.databaseUrl!) : new SqliteStore(config.databasePath);
-  await store.init();
-
   const mode = conformanceModeFromEnv(env);
   const sharedStore = mode.enabled && sharedConformanceStore(env, config);
+  const store: Store = config.storage === 'postgres'
+    ? new PostgresStore(config.databaseUrl!)
+    : config.storage === 'mongo' ? new MongoStore(config.databaseUrl!)
+      : new SqliteStore(config.databasePath, { initLock: sharedStore });
+  await store.init();
+
   const instances = env.OAUTH2_CONFORMANCE_INSTANCES?.split(',').map((s) => s.trim()).filter(Boolean);
   let registry: ReturnType<typeof createTestRegistry> | undefined;
   let consent: ConsentHook | undefined;

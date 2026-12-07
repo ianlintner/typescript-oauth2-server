@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -207,4 +207,51 @@ test('a transaction handle cannot be used after the transaction ends', async () 
     });
     await assert.rejects(() => leaked.saveClient(client), /transaction/);
   });
+});
+
+test('an in-memory store does not create an init lock file in cwd', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'store-mem-lock-'));
+  const cwd = process.cwd();
+  try {
+    process.chdir(dir);
+    const s = new SqliteStore(':memory:');
+    await s.init();
+    await s.close();
+    assert.equal(existsSync(join(dir, ':memory:.init.lock')), false, 'no lock file for :memory:');
+  } finally {
+    process.chdir(cwd);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a file-backed store without initLock does not create a lock file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'store-file-nolock-'));
+  const path = join(dir, 'db.sqlite');
+  try {
+    const s = new SqliteStore(path);
+    await s.init();
+    await s.close();
+    assert.equal(existsSync(`${path}.init.lock`), false, 'no lock file without initLock');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a stale init lock is reclaimed within the deadline', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'store-stale-lock-'));
+  const path = join(dir, 'db.sqlite');
+  const lockPath = `${path}.init.lock`;
+  try {
+    // Simulate a process killed mid-init: a lock file older than the stale
+    // threshold must not strand the next start.
+    writeFileSync(lockPath, '');
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, old, old);
+    const s = new SqliteStore(path, { initLock: true });
+    await s.init();
+    await s.close();
+    assert.equal(existsSync(lockPath), false, 'stale lock removed after init');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

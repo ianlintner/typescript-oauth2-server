@@ -13,7 +13,7 @@ if (barrier) {
     await new Promise((resolve) => setTimeout(resolve, 2));
   }
 }
-const store = new SqliteStore(path);
+const store = new SqliteStore(path, { initLock: true });
 await store.init();
 await store.close();
 process.stdout.write('ok\n');
