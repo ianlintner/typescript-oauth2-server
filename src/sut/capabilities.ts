@@ -1,6 +1,11 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { Store } from '../ports.js';
 
+export interface SharedConformanceStoreControls {
+  /** Origins of the SUT processes sharing one disposable store. */
+  readonly instances: string[];
+}
+
 export interface ConformanceControls {
   /** Process-local storage-fault flag. Never persisted; resets on restart. */
   readonly enabled: boolean;
@@ -17,11 +22,17 @@ export interface ConformanceControls {
  * this to buildServer from the guarded conformance bootstrap: production code
  * paths never construct it, so the fault can never be enabled outside mode.
  */
-export function buildConformanceControls(): ConformanceControls {
+export function buildConformanceControls(sharedStore?: SharedConformanceStoreControls): ConformanceControls {
   let enabled = false;
+  const capabilities = ['storage-fault', 'provider-base-url-configurable'];
+  if (sharedStore) capabilities.push('restart', 'multi-instance');
   return {
     get enabled() { return enabled; },
-    capabilities: { interface_version: 2, capabilities: ['storage-fault', 'provider-base-url-configurable'] },
+    capabilities: {
+      interface_version: 2 as const,
+      capabilities,
+      ...(sharedStore ? { instances: [...sharedStore.instances] } : {}),
+    },
     async readinessHealthcheck(store: Store) {
       await store.healthcheck();
       if (enabled) throw new Error('conformance storage fault: storage healthcheck is unavailable');

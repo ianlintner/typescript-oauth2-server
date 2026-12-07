@@ -12,7 +12,7 @@ import { Metrics } from './metrics.js';
 import { startSweeper, type Sweeper } from './sweep.js';
 import type { Store } from './ports.js';
 import type { ConsentHook } from './oauth.js';
-import { assertSafeForConformance, conformanceModeFromEnv } from './sut/mode.js';
+import { assertSafeForConformance, conformanceModeFromEnv, sharedConformanceStore } from './sut/mode.js';
 import { buildConformanceControls } from './sut/capabilities.js';
 import { applySeed, assertProvisionable, loadSeed } from './sut/seed.js';
 import { createTestRegistry, LOGIN_PATH, makeConsent, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, makeTestSessionId, registerTestLoginRoutes, rememberLoginRequest } from './sut/routes.js';
@@ -35,19 +35,23 @@ export interface RunningServer {
 export async function startServer(env: Record<string, string | undefined>): Promise<RunningServer> {
   const config = loadConfig(env);
   const signer = await createJoseSigner(config.signingKeyPem, config.signingKeyId);
+  const mode = conformanceModeFromEnv(env);
+  const sharedStore = mode.enabled && sharedConformanceStore(env, config);
   const store: Store = config.storage === 'postgres'
     ? new PostgresStore(config.databaseUrl!)
-    : config.storage === 'mongo' ? new MongoStore(config.databaseUrl!) : new SqliteStore(config.databasePath);
+    : config.storage === 'mongo' ? new MongoStore(config.databaseUrl!)
+      : new SqliteStore(config.databasePath, { initLock: sharedStore });
   await store.init();
 
-  const mode = conformanceModeFromEnv(env);
-
+  const instances = env.OAUTH2_CONFORMANCE_INSTANCES?.split(',').map((s) => s.trim()).filter(Boolean);
   let registry: ReturnType<typeof createTestRegistry> | undefined;
   let consent: ConsentHook | undefined;
   let conformance: ConformanceReadiness | undefined;
   // Process-local and built only inside the guarded conformance branch; a
   // production bootstrap has no handle to the storage-fault toggle.
-  const conformanceControls = mode.enabled ? buildConformanceControls() : undefined;
+  const conformanceControls = mode.enabled
+    ? buildConformanceControls(sharedStore ? { instances: instances ?? [] } : undefined)
+    : undefined;
   if (mode.enabled) {
     assertSafeForConformance(env, config);
     // Conformance is loopback-only and fail-closed; allow the contract's
@@ -55,7 +59,7 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     setNetGuard({ allowLoopback: true });
     const seed = await loadSeed(mode.seedPath!);
     assertProvisionable(seed, { issuer: config.issuer, signingKeyId: config.signingKeyId });
-    await applySeed(seed, store, deriveClientHmacKey(config.sessionSecret));
+    await applySeed(seed, store, deriveClientHmacKey(config.sessionSecret), { idempotent: sharedStore });
     registry = createTestRegistry(seed.users, systemClock);
     consent = makeConsent(seed.users, seed.clients);
     // Only the guarded conformance bootstrap publishes this detail. It carries
