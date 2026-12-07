@@ -105,3 +105,8 @@ jobs:
         run: |
           CONFORMANCE_PROFILE=operations CONFORMANCE_SUT_CONFIG=conformance/sut-config.operations.yaml scripts/conformance-run.sh build/conformance-report-operations.json .contract
           node scripts/check-conformance-report.mjs conformance.yaml build/conformance-report-operations.json
+
+      - name: Run the operations/persistence drafts (shared store, restart + multi-instance)
+        run: |
+          scripts/conformance-persistence-run.sh build/conformance-report-persistence.json .contract
+          node scripts/check-conformance-report.mjs --drafts-only conformance.yaml build/conformance-report-persistence.json

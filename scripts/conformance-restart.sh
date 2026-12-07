@@ -19,20 +19,23 @@ esac
 
 cd "$(dirname "$0")/.."
 
-old_pid="$(fuser -n tcp "$port" 2>/dev/null | tr -d ' ')"
+old_pid="$(fuser -n tcp "$port" 2>/dev/null | tr -d ' ' || true)"
 if [ -n "$old_pid" ]; then
   kill -TERM $old_pid 2>/dev/null || true
   for _ in $(seq 1 300); do
-    now="$(fuser -n tcp "$port" 2>/dev/null | tr -d ' ')"
+    now="$(fuser -n tcp "$port" 2>/dev/null | tr -d ' ' || true)"
     [ -z "$now" ] && break
     sleep 0.05
   done
-  now="$(fuser -n tcp "$port" 2>/dev/null | tr -d ' ')"
+  now="$(fuser -n tcp "$port" 2>/dev/null | tr -d ' ' || true)"
   [ -z "$now" ] || { echo "port $port did not release after TERM" >&2; exit 3; }
 fi
 
 # Same env, same store, same seed — only a fresh process. The parent harness
-# redirects this command's stdout/stderr to its own log, so relaunch the server
-# detached with that same log to keep readiness output observable.
-nohup env pnpm start >>"$OAUTH2_CONFORMANCE_SERVER_LOG" 2>&1 </dev/null &
+# exports OAUTH2_DATABASE_PATH (the shared store) and every secret; the only
+# per-instance value is the port, which is re-derived from the base URL the
+# runner supplied so the relaunched process binds the SAME loopback port the
+# old one died on (otherwise it would default to 8080 and lose the store).
+nohup env OAUTH2_PORT="$port" OAUTH2_DATABASE_PATH="${OAUTH2_DATABASE_PATH:-}" \
+  pnpm start >>"$OAUTH2_CONFORMANCE_SERVER_LOG" 2>&1 </dev/null &
 disown || true

@@ -53,6 +53,9 @@ for port in "$port_a" "$port_b"; do
 done
 
 shared_db="$work/shared.sqlite"
+# Exported so scripts/conformance-restart.sh inherits the SAME shared store when
+# it relaunches instance a; only the port stays per-instance.
+export OAUTH2_DATABASE_PATH="$shared_db"
 restart_script="$PWD/scripts/conformance-restart.sh"
 sed \
   -e "s/__PORT_A__/$port_a/" \
@@ -91,8 +94,7 @@ fi
 
 start_instance() {
   local port="$1"
-  OAUTH2_PORT="$port" OAUTH2_DATABASE_PATH="$shared_db" \
-    env pnpm start >>"$work/server-$port.log" 2>&1 &
+  OAUTH2_PORT="$port" env pnpm start >>"$work/server-$port.log" 2>&1 &
   pids="$pids $!"
 }
 
