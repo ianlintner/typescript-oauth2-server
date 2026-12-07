@@ -125,8 +125,10 @@ pnpm --dir "$contract_dir/runner" exec tsx src/cli.ts run \
   --profile operations --contract "$pin" \
   --implementation "$(sed -n 's/^implementation:[[:space:]]*//p' conformance.yaml)" \
   --report "$report" --sut-config "$sut_config"
-runner_rc=$?
 set -e
 
+# The runner's own verdict is all-or-nothing (fail on any deferred draft), so
+# its exit code is deliberately ignored here, exactly as scripts/conformance-run.sh
+# does: the gate scripts/check-conformance-report.mjs --drafts-only reads the
+# report and treats draft scenarios as acceptable-deferred.
 echo "conformance persistence report written to $report"
-exit "$runner_rc"
