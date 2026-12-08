@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -146,7 +146,12 @@ test('shared store flag does not legalize a non-loopback bind', () => {
 test('shared store flag refuses a symlink that escapes the OS temp directory', () => {
   const dir = tempDir();
   const link = join(dir, 'escape.sqlite');
-  symlinkSync(join(process.cwd(), 'conformance.yaml'), link);
+  // The target must exist and live outside the temp directory: a dangling link inside a
+  // checkout that is itself under TMPDIR (this agent sandbox) would be accepted regardless.
+  // A process-unique name keeps parallel runs from racing on the same file.
+  const target = join(realpathSync(tmpdir()), '..', `${dir.slice(dir.lastIndexOf('-') + 1)}-escape.sqlite`);
+  writeFileSync(target, '');
+  symlinkSync(target, link);
   refused({ ...base, OAUTH2_DATABASE_PATH: link, OAUTH2_CONFORMANCE_SHARED_STORE: '1' }, /temp/);
 });
 

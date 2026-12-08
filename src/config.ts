@@ -1,5 +1,7 @@
 import { isIP } from 'node:net';
 import { DEFAULT_SWEEP_INTERVAL_SECONDS } from './sweep.js';
+import { X509Certificate } from 'node:crypto';
+import { DEFAULT_CERT_HEADER, type MtlsConfig } from './mtls.js';
 
 export class ConfigError extends Error {
   constructor(message: string) {
@@ -162,6 +164,8 @@ export interface Config {
   socialProviders: SocialProviders;
   /** Per-source request bound on /oauth/userinfo and /oauth/logout: 'off', 'on' (default), or a positive integer requests/60s. */
   rateLimit: 'off' | 'on' | number;
+  /** RFC 8705 trusted-proxy mTLS ingress; undefined = mTLS disabled (fail closed). */
+  mtls: MtlsConfig | undefined;
 }
 
 type Env = Record<string, string | undefined>;
@@ -301,6 +305,23 @@ export function loadConfig(env: Env): Config {
     throw new ConfigError('OAUTH2_RATE_LIMIT must be off, on, or a positive integer (requests per 60s)');
   }
 
+  // RFC 8705 trusted-proxy mTLS. A configured CA must parse now, not on first request.
+  let mtls: MtlsConfig | undefined;
+  const proxySecret = env.OAUTH2_MTLS_PROXY_SECRET?.trim();
+  if (proxySecret) {
+    if (proxySecret.length < MIN_SECRET_LENGTH) throw new ConfigError(`OAUTH2_MTLS_PROXY_SECRET must be at least ${MIN_SECRET_LENGTH} characters`);
+    if (PLACEHOLDER.test(proxySecret)) throw new ConfigError('OAUTH2_MTLS_PROXY_SECRET looks like a placeholder');
+    const certHeader = (env.OAUTH2_MTLS_CERT_HEADER?.trim() || DEFAULT_CERT_HEADER).toLowerCase();
+    if (!/^[a-z0-9-]+$/.test(certHeader) || certHeader === 'authorization') throw new ConfigError('OAUTH2_MTLS_CERT_HEADER is not a valid header name');
+    const caPem = env.OAUTH2_MTLS_CA_PEM?.trim() || undefined;
+    if (caPem !== undefined) {
+      try { new X509Certificate(caPem); } catch { throw new ConfigError('OAUTH2_MTLS_CA_PEM is not a valid PEM certificate'); }
+    }
+    mtls = { proxySecret, certHeader, caPem };
+  } else if (env.OAUTH2_MTLS_CERT_HEADER || env.OAUTH2_MTLS_CA_PEM) {
+    throw new ConfigError('OAUTH2_MTLS_CERT_HEADER / OAUTH2_MTLS_CA_PEM require OAUTH2_MTLS_PROXY_SECRET');
+  }
+
   let databasePath = env.OAUTH2_DATABASE_PATH;
   if (production && storage === 'sqlite') {
     if (databasePath === undefined || databasePath.trim() === '' || databasePath === ':memory:') {
@@ -336,5 +357,6 @@ export function loadConfig(env: Env): Config {
     dpopNonce,
     socialProviders: parseSocialProviders(env, conformance),
     rateLimit,
+    mtls,
   };
 }

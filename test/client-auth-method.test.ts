@@ -169,7 +169,10 @@ test('introspection requires a credential, not a public client_id', async () => 
 test('authentication performs one verification with a precomputed dummy hash', async () => {
   const source = readFileSync(new URL('../src/oauth.ts', import.meta.url), 'utf8');
   const auth = source.slice(source.indexOf('async function authenticateClientUnthrottled'), source.indexOf('export function bearerToken'));
-  // One derivation for every client-id shape: no per-request hash of a dummy secret.
-  assert.equal(auth.match(/verifyClientSecret\(/g)?.length ?? 0, 1);
+  // One derivation for every client-id shape: no per-request hash of a dummy secret. The
+  // certificate branch cannot return without one, so the body has exactly two call sites
+  // while any single request executes at most one of them.
+  const calls = auth.match(/verifyClientSecret\(/g)?.length ?? 0;
+  assert.equal(calls, auth.includes('isMtlsAuthMethod(client.tokenEndpointAuthMethod)') ? 2 : 1);
   assert.doesNotMatch(auth, /hashClientSecret\(/);
 });
