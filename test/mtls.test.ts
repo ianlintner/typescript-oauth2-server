@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { X509Certificate } from 'node:crypto';
+import { X509Certificate, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -176,4 +177,78 @@ test('config: mtls is off by default and validated when enabled', async () => {
   assert.throws(() => loadConfig({ ...env, OAUTH2_MTLS_PROXY_SECRET: 'short' }), ConfigError);
   assert.throws(() => loadConfig({ ...env, OAUTH2_MTLS_CERT_HEADER: 'x-cert' }), ConfigError);
   assert.throws(() => loadConfig({ ...env, OAUTH2_MTLS_PROXY_SECRET: PROXY_SECRET, OAUTH2_MTLS_CA_PEM: 'junk' }), ConfigError);
+});
+
+/** Send raw HTTP over a real socket so Node joins repeated headers exactly as a proxy would. */
+function rawRequest(port: number, lines: string[], body: string): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const socket = createConnection({ host: '127.0.0.1', port });
+    let data = '';
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk) => { data += chunk; if (data.includes('\r\n\r\n') && data.length > data.indexOf('\r\n\r\n') + 4) socket.end(); });
+    socket.on('error', reject);
+    socket.on('close', () => {
+      const match = /^HTTP\/1\.1 (\d{3})/i.exec(data);
+      resolve({ status: match ? Number(match[1]) : 0, body: data.slice(data.indexOf('\r\n\r\n') + 4) });
+    });
+    socket.on('connect', () => {
+      socket.write(`POST /oauth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n${lines.join('\r\n')}\r\n\r\n${body}`);
+    });
+  });
+}
+
+test('duplicate cert headers over a real socket fail closed (no first-cert selection)', async () => {
+  const { server } = await setup({ mtls: cfg, clients: [dnClient] });
+  await server.listen({ port: 0, host: '127.0.0.1' });
+  try {
+    const port = (server.server.address() as { port: number }).port;
+    const payload = form({ grant_type: 'client_credentials', client_id: 'dn', scope: 'read' });
+    const base = [
+      'content-type: application/x-www-form-urlencoded',
+      `content-length: ${Buffer.byteLength(payload)}`,
+      `x-mtls-proxy-secret: ${PROXY_SECRET}`,
+    ];
+    const single = await rawRequest(port, [...base, `x-client-cert: ${enc(pemA)}`], payload);
+    assert.equal(single.status, 200, single.body);
+    // Attacker's cert first, legitimate one second: X509Certificate would pick the first.
+    const duplicate = await rawRequest(port, [...base,
+      `x-client-cert: ${enc(pemB)}`, `x-client-cert: ${enc(pemA)}`,
+    ], payload);
+    assert.equal(duplicate.status, 401, duplicate.body);
+    assert.match(duplicate.body, /invalid_client/);
+    // Duplicate proxy secret headers are rejected too.
+    const dupSecret = await rawRequest(port, [
+      'content-type: application/x-www-form-urlencoded', `content-length: ${Buffer.byteLength(payload)}`,
+      `x-mtls-proxy-secret: ${PROXY_SECRET}`, `x-mtls-proxy-secret: ${PROXY_SECRET}`, `x-client-cert: ${enc(pemA)}`,
+    ], payload);
+    assert.equal(dupSecret.status, 401, dupSecret.body);
+  } finally {
+    await server.close();
+  }
+});
+
+test('token-exchange binds the issued token to the mTLS certificate', async () => {
+  const secret = 'exchange-bound-client-secret-value';
+  const clients: Array<Partial<ClientRecord> & { clientId: string }> = [
+    { clientId: 'tx-bound', clientSecretHash: await hashClientSecret(secret), grantTypes: ['client_credentials', 'urn:ietf:params:oauth:grant-type:token-exchange'], scopes: ['read'], mtls: { boundTokens: true } },
+  ];
+  const { server, store, signer } = await setup({ mtls: cfg, clients });
+  const now = clock.now();
+  const jti = randomUUID();
+  const subject = await signer.sign({ iss: ISSUER, sub: 'user-1', aud: 'tx-bound', client_id: 'tx-bound', iat: now, exp: now + 600, jti, scope: 'read' }, { typ: 'at+jwt' });
+  await store.saveAccessToken({ jti, clientId: 'tx-bound', subject: 'user-1', scope: 'read', expiresAt: now + 600, revokedAt: null, tokenHash: null });
+  const basic = { authorization: `Basic ${Buffer.from(`tx-bound:${secret}`).toString('base64')}` };
+  const exchange = (headers: Record<string, string>) => server.inject({
+    method: 'POST', url: '/oauth/token', headers: { ...FORM, ...basic, ...headers },
+    payload: form({ grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange', subject_token: subject, subject_token_type: 'urn:ietf:params:oauth:token-type:access_token', scope: 'read' }),
+  });
+  // No certificate: a bound client gets no token at all.
+  assert.equal((await exchange({})).statusCode, 401);
+  const ok = await exchange(viaProxy(pemA));
+  assert.equal(ok.statusCode, 200, ok.body);
+  assert.deepEqual(decodeJwt(ok.json().access_token).cnf, { 'x5t#S256': thumb(pemA) });
+  // Introspection reports the binding on the exchanged token.
+  const intro = await server.inject({ method: 'POST', url: '/oauth/introspect', headers: { ...FORM, ...basic, ...viaProxy(pemA) },
+    payload: form({ token: ok.json().access_token }) });
+  assert.deepEqual(intro.json().cnf, { 'x5t#S256': thumb(pemA) });
 });

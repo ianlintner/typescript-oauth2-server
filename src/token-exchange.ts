@@ -157,7 +157,8 @@ export interface TokenExchangeResult {
 /**
  * Handle a token-exchange request for an already-authenticated, grant-authorized,
  * confidential client. `presentedJkt` is the thumbprint of a validated DPoP proof sent
- * with this request, or null.
+ * with this request, or null. `presentedX5t` is the RFC 8705 certificate thumbprint from client
+ * authentication/binding, or null; it is merged into the issued token's `cnf`.
  */
 export async function tokenExchangeGrant(
   deps: OAuthDeps,
@@ -165,6 +166,7 @@ export async function tokenExchangeGrant(
   form: URLSearchParams,
   presentedJkt: string | null,
   accessTokenTtlSeconds: number,
+  presentedX5t: string | null = null,
 ): Promise<Record<string, unknown>> {
   const maxDepth = deps.maxDelegationDepth ?? DEFAULT_MAX_DELEGATION_DEPTH;
   const get = (name: string): string | undefined => {
@@ -261,7 +263,7 @@ export async function tokenExchangeGrant(
     jti,
   };
   if (scope.length > 0) claims.scope = scope.join(' ');
-  if (presentedJkt) claims.cnf = { jkt: presentedJkt };
+  if (presentedJkt || presentedX5t) claims.cnf = { ...(presentedJkt ? { jkt: presentedJkt } : {}), ...(presentedX5t ? { 'x5t#S256': presentedX5t } : {}) };
   const issuedAct = actClaim(act);
   if (issuedAct) claims.act = issuedAct;
   const accessToken = await deps.signer.sign(claims, { typ: ACCESS_TOKEN_TYP });

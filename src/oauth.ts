@@ -401,7 +401,7 @@ async function authenticateClientUnthrottled(deps: OAuthDeps, req: FastifyReques
   if (client !== null && isMtlsAuthMethod(client.tokenEndpointAuthMethod)) {
     // A certificate method never consults a secret, so the verification below is the single
     // derivation this path performs, exactly like every secret shape.
-    const cert = secret !== undefined || header !== undefined ? null : presentedCertificate(deps.mtls, req.headers);
+    const cert = secret !== undefined || header !== undefined ? null : presentedCertificate(deps.mtls, req.headers, req.raw.rawHeaders);
     if (!client.enabled || !deps.mtls || !cert || !certificateAuthenticates(deps.mtls, client, cert, deps.clock.now())) {
       await verifyClientSecret('dummy-secret', await DUMMY_SECRET_HASH);
       throw invalid;
@@ -501,7 +501,7 @@ async function signAccessToken(deps: OAuthDeps, client: ClientRecord, t: {
  */
 function certBinding(deps: OAuthDeps, req: FastifyRequest, client: ClientRecord): string | null {
   if (!isMtlsAuthMethod(client.tokenEndpointAuthMethod) && client.mtls?.boundTokens !== true) return null;
-  const cert = presentedCertificate(deps.mtls, req.headers);
+  const cert = presentedCertificate(deps.mtls, req.headers, req.raw.rawHeaders);
   if (!cert) throw new OAuthError('invalid_client', 'client certificate required');
   return certThumbprint(cert);
 }
@@ -1242,10 +1242,13 @@ export function registerOAuthRoutes(
     // -- token-exchange (RFC 8693) --
     if (grantType === TOKEN_EXCHANGE_GRANT_TYPE) {
       const client = await authenticateClient(deps, req, form);
+      // RFC 8705: mTLS-authenticated and boundTokens clients get certificate-bound
+      // access tokens on every grant, including token exchange.
+      const x5t = certBinding(deps, req, client);
       if (isPublicClient(client)) throw new OAuthError('invalid_client', 'public clients cannot use token-exchange');
       if (!client.grantTypes.includes(TOKEN_EXCHANGE_GRANT_TYPE)) throw new OAuthError('unauthorized_client');
       const jkt = await tokenEndpointProof(req);
-      const body = await tokenExchangeGrant(deps, client, form, jkt, ACCESS_TOKEN_TTL_SECONDS);
+      const body = await tokenExchangeGrant(deps, client, form, jkt, ACCESS_TOKEN_TTL_SECONDS, x5t);
       return reply.header('pragma', 'no-cache').send(body);
     }
 
@@ -1450,7 +1453,7 @@ export function registerOAuthRoutes(
     // RFC 8705 §3: a certificate-bound token is only usable over a connection presenting that certificate.
     const boundCert = boundX5t(payload);
     if (boundCert !== null) {
-      const cert = presentedCertificate(deps.mtls, req.headers);
+      const cert = presentedCertificate(deps.mtls, req.headers, req.raw.rawHeaders);
       if (!cert || !safeEqual(certThumbprint(cert), boundCert)) {
         return reply.status(401).header('www-authenticate', `${scheme} error="invalid_token"`).send({ error: 'invalid_token' });
       }

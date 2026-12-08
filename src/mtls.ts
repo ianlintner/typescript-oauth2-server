@@ -19,6 +19,8 @@ export interface MtlsConfig {
   certHeader: string;
   /** Optional PEM CA the app additionally requires `tls_client_auth` certs to be directly issued by. */
   caPem?: string | undefined;
+  /** Parsed form of `caPem`, cached at config load so requests do not reparse it. */
+  caCert?: X509Certificate | undefined;
 }
 
 export const MTLS_SECRET_HEADER = 'x-mtls-proxy-secret';
@@ -34,19 +36,48 @@ function parseCert(raw: string): X509Certificate | null {
     const v = raw.trim();
     let decoded = v;
     if (v.includes('%')) decoded = decodeURIComponent(v);
+    // Node joins repeated headers into one comma-separated string, and X509Certificate
+    // ignores everything after the first PEM block. A second certificate (e.g. added by a
+    // proxy that appends rather than replaces) must never be silently ignored: fail closed.
+    if (v.includes('-----BEGIN')) {
+      const begins = decoded.match(/-----BEGIN CERTIFICATE-----/g)?.length ?? 0;
+      const ends = decoded.match(/-----END CERTIFICATE-----/g)?.length ?? 0;
+      if (begins !== 1 || ends !== 1) return null;
+    }
     return decoded.startsWith('-----BEGIN') ? new X509Certificate(decoded) : new X509Certificate(Buffer.from(decoded, 'base64'));
   } catch {
     return null;
   }
 }
 
-/** The client certificate forwarded by the trusted proxy, or null (disabled, untrusted hop, missing, malformed). */
-export function presentedCertificate(cfg: MtlsConfig | undefined, headers: Record<string, string | string[] | undefined>): X509Certificate | null {
+/** Count case-insensitive occurrences of a header in Node's raw header array. */
+function countRawHeader(rawHeaders: readonly string[] | undefined, name: string): number {
+  if (!rawHeaders) return 0;
+  let count = 0;
+  const lower = name.toLowerCase();
+  for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+    if (typeof rawHeaders[i] === 'string' && rawHeaders[i]!.toLowerCase() === lower) count++;
+  }
+  return count;
+}
+
+/**
+ * The client certificate forwarded by the trusted proxy, or null (disabled, untrusted hop, missing,
+ * duplicated, malformed). `rawHeaders` is the raw request header array (Node's `req.rawHeaders`,
+ * available on Fastify as `req.raw.rawHeaders`); it is required to detect duplicates that Node
+ * would otherwise join into one comma-separated value.
+ */
+export function presentedCertificate(
+  cfg: MtlsConfig | undefined,
+  headers: Record<string, string | string[] | undefined>,
+  rawHeaders?: readonly string[] | undefined,
+): X509Certificate | null {
   if (!cfg) return null;
+  if (countRawHeader(rawHeaders, MTLS_SECRET_HEADER) > 1 || countRawHeader(rawHeaders, cfg.certHeader) > 1) return null;
   const secret = headers[MTLS_SECRET_HEADER];
   if (typeof secret !== 'string' || !safeEqual(secret, cfg.proxySecret)) return null;
   const raw = headers[cfg.certHeader];
-  if (typeof raw !== 'string' || raw === '') return null; // duplicates arrive as arrays: reject
+  if (typeof raw !== 'string' || raw === '') return null; // duplicates arrive as arrays or joined strings: reject
   return parseCert(raw);
 }
 
@@ -81,8 +112,8 @@ export function certificateAuthenticates(cfg: MtlsConfig, client: ClientRecord, 
   const identifiers = [m?.subjectDn, m?.sanDns].filter((v) => v !== undefined);
   if (identifiers.length !== 1) return false;
   if (cfg.caPem !== undefined) {
+    const ca = cfg.caCert ?? new X509Certificate(cfg.caPem);
     try {
-      const ca = new X509Certificate(cfg.caPem);
       if (cert.issuer !== ca.subject || !cert.verify(ca.publicKey) || !withinValidity(ca, nowSeconds)) return false;
     } catch {
       return false;

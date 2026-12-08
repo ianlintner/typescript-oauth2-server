@@ -18,7 +18,10 @@ mutual-TLS handshake and forwards the client certificate:
 A direct hit, a mismatched proxy header value, a missing, duplicated or garbled cert, an expired cert, or mTLS left unconfigured all
 mean "no certificate": mTLS clients get an opaque `invalid_client`, bound-token clients get no token,
 and bound tokens are rejected at userinfo. The proxy must strip any client-supplied copies of both
-headers and must only forward the app over a private link.
+headers and must only forward the app over a private link. Duplicate cert or proxy-secret headers
+are rejected outright (Node joins repeated headers into one value, so the app checks the raw header
+array and requires exactly one PEM certificate block); a proxy that appends rather than replaces a
+client-supplied header disables mTLS instead of selecting the first certificate.
 
 **Client registration** (`ClientRecord`, set via the store; dynamic registration is not extended yet):
 - `tokenEndpointAuthMethod: 'tls_client_auth'` plus `mtls: { subjectDn }` **or** `{ sanDns }` (exactly one).
@@ -26,9 +29,15 @@ headers and must only forward the app over a private link.
 - Any secret-authenticated client may set `mtls: { boundTokens: true }` to require and bind to a cert.
 
 mTLS-authenticated clients always get tokens carrying `cnf: { "x5t#S256": <b64url sha256(DER)> }`
-(combined with `jkt` if DPoP is also used). Introspection reports `cnf`; `/oauth/userinfo` requires the
-bound certificate. Refresh tokens are not separately cert-bound: refreshing re-authenticates the client
-(and re-binds to the presented cert).
+on every grant, including token exchange (combined with `jkt` if DPoP is also used). Introspection
+reports `cnf`; this server checks the bound certificate only at `/oauth/userinfo` — **downstream
+resource servers must verify `cnf.x5t#S256` against their own TLS client certificate themselves**
+before accepting a bound token. Refresh tokens are not separately cert-bound: refreshing
+re-authenticates the client (and re-binds to the presented cert).
+
+`subjectDn` is compared with a simple comma/line-based normalization, not a full RFC 4514 parser:
+escaped commas inside an RDN value (e.g. `O=Acme\, Inc`) may not compare as expected. Such a
+mismatch fails closed (authentication is denied), never open.
 
 ## Alternatives considered
 

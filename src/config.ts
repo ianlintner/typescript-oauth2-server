@@ -314,10 +314,11 @@ export function loadConfig(env: Env): Config {
     const certHeader = (env.OAUTH2_MTLS_CERT_HEADER?.trim() || DEFAULT_CERT_HEADER).toLowerCase();
     if (!/^[a-z0-9-]+$/.test(certHeader) || certHeader === 'authorization') throw new ConfigError('OAUTH2_MTLS_CERT_HEADER is not a valid header name');
     const caPem = env.OAUTH2_MTLS_CA_PEM?.trim() || undefined;
+    let caCert: X509Certificate | undefined;
     if (caPem !== undefined) {
-      try { new X509Certificate(caPem); } catch { throw new ConfigError('OAUTH2_MTLS_CA_PEM is not a valid PEM certificate'); }
+      try { caCert = new X509Certificate(caPem); } catch { throw new ConfigError('OAUTH2_MTLS_CA_PEM is not a valid PEM certificate'); }
     }
-    mtls = { proxySecret, certHeader, caPem };
+    mtls = { proxySecret, certHeader, caPem, ...(caCert !== undefined ? { caCert } : {}) };
   } else if (env.OAUTH2_MTLS_CERT_HEADER || env.OAUTH2_MTLS_CA_PEM) {
     throw new ConfigError('OAUTH2_MTLS_CERT_HEADER / OAUTH2_MTLS_CA_PEM require OAUTH2_MTLS_PROXY_SECRET');
   }
