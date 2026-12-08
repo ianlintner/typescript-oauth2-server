@@ -273,7 +273,6 @@ export interface Store {
   consumeDpopJti(key: string, expiresAt: number, now: number): Promise<boolean>;
 
   /**
-  /**
    * Atomically add one hit to the fixed-window counter `key`. A missing or expired
    * window starts a new one of `windowSeconds`. Shared by every process using the store.
    */

@@ -84,10 +84,6 @@ sut_env=(
   "OAUTH2_CONFORMANCE_SEED=$seed"
   OAUTH2_GOOGLE_CLIENT_ID=conformance-dummy-client
   OAUTH2_GOOGLE_CLIENT_SECRET=conformance-dummy-secret
-  # The shared SUT serves every scenario. The contract's draft abuse scenario fires 100 failed
-  # auths at a seeded client (and is deferred, not coverage); a production-sized limit would lock
-  # that client out for the stable scenarios that follow, so the run raises the threshold.
-  OAUTH2_CLIENT_AUTH_MAX_FAILURES=1000
 )
 if [ -n "$mock_origin" ]; then
   sut_env+=(

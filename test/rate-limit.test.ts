@@ -117,6 +117,32 @@ test('Basic-header credentials are keyed to the same client counter', async () =
   assert.equal((await c.token('a', GOOD)).statusCode, 429);
 });
 
+test('throttle:false disables the RFC 9700 lockout too (conformance mode relies on it)', async () => {
+  const pair = await generateKeyPair('ES256', { extractable: true });
+  const signer = await createJoseSigner(await exportPKCS8(pair.privateKey), 'k1');
+  const store = new SqliteStore(':memory:');
+  await store.init();
+  const before = buildServer({ store, signer, clock: { now: () => 1_000_000 }, random: cryptoRandom, issuer: ISSUER, clientAuthLimit: LIMIT, throttle: false });
+  const post = (id: string, secret: string) => before.inject({
+    method: 'POST', url: '/oauth/token', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    payload: new URLSearchParams({ grant_type: 'client_credentials', client_id: id, client_secret: secret }).toString(),
+  });
+  for (let i = 0; i < LIMIT.maxFailures + 2; i++) assert.equal((await post('a', 'wrong')).statusCode, 401);
+  assert.equal(await store.peekWindow(authKey('a'), 1_000_000), null);
+  await before.close();
+});
+
+test('merge leftovers are absent: no ratelimit store kind or dead port methods', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const ports = await readFile(new URL('../src/ports.ts', import.meta.url), 'utf8');
+  const documents = await readFile(new URL('../src/document-store.ts', import.meta.url), 'utf8');
+  const sqlite = await readFile(new URL('../src/sqlite-store.ts', import.meta.url), 'utf8');
+  assert.equal(ports.includes('rateLimitCount') || ports.includes('rateLimitHit'), false);
+  assert.equal(documents.includes("'ratelimit'"), false);
+  assert.equal(sqlite.includes('rate_limits'), false);
+  assert.equal(/\/\*\*\s*\n\s*\/\*\*/.test(ports), false, 'no duplicated doc-comment marker');
+});
+
 test('authorize redirects carry no-referrer and no-store (RFC 9700 §4.2.4)', async () => {
   const c = await clientSetup();
   await c.store.saveClient({ clientId: 'web', clientSecretHash: null, redirectUris: ['https://app.example/cb'], grantTypes: ['authorization_code'], scopes: ['read'], enabled: true });
