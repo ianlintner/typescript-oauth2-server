@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { decodeJwt, exportPKCS8, generateKeyPair, SignJWT } from 'jose';
+import { decodeJwt, decodeProtectedHeader, exportPKCS8, generateKeyPair, SignJWT } from 'jose';
 import { hashClientSecret } from '../src/client-auth.js';
 import type { Clock } from '../src/ports.js';
 import { claimsForScope } from '../src/oauth.js';
 import { cryptoRandom } from '../src/runtime.js';
 import { createJoseSigner } from '../src/signer.js';
 import { SqliteStore } from '../src/sqlite-store.js';
+import { consentAll } from '../src/oauth.js';
 import { buildServer } from '../src/server.js';
 
 const ISSUER = 'http://localhost:8080';
@@ -30,12 +31,12 @@ async function setup(opts: { authTime?: number | null } = {}) {
   let ended = 0;
   const server = buildServer({
     store, signer, clock, random: cryptoRandom, issuer: ISSUER,
-    authenticate: async () => 'alice',
+    authenticate: async () => 'alice', consent: consentAll('alice'),
     authTime: () => (opts.authTime === undefined ? now : opts.authTime),
     userClaims: () => ({ email: 'alice@example.com', preferred_username: 'alice' }),
     endSession: () => { ended += 1; },
   });
-  return { server, signer, pair, advance: (s: number) => { now += s; }, ended: () => ended };
+  return { server, store, signer, pair, advance: (s: number) => { now += s; }, ended: () => ended };
 }
 
 const basic = { authorization: `Basic ${Buffer.from(`conf:${SECRET}`).toString('base64')}` };
@@ -88,11 +89,14 @@ test('max_age with a stale session re-authenticates; prompt=none yields login_re
   assert.equal(loc.searchParams.get('state'), 'st');
 });
 
-test('prompt=login forces re-authentication of an old session; a fresh login is accepted', async () => {
+test('prompt=login always forces re-authentication, even for a fresh session', async () => {
   const old = await setup({ authTime: 1_000_000 - 100 });
   assert.equal(new URL((await authorize(old, { prompt: 'login' })).headers.location as string).searchParams.get('error'), 'access_denied');
+  // No grace window: a session established moments ago is not a new
+  // authentication for this request. The conformance test-login replays an
+  // authorize URL with one-shot prompts stripped instead (see sut-startup).
   const fresh = await setup();
-  assert.ok(new URL((await authorize(fresh, { prompt: 'login' })).headers.location as string).searchParams.get('code'));
+  assert.equal(new URL((await authorize(fresh, { prompt: 'login' })).headers.location as string).searchParams.get('error'), 'access_denied');
 });
 
 test('prompt=none combined with another value and a malformed max_age are invalid_request', async () => {
@@ -161,8 +165,67 @@ test('logout rejects a hint whose audience is not a registered client, or that i
   assert.equal(s.ended(), 0);
 });
 
-test('logout without a hint still ends the session', async () => {
+test('logout without an id_token_hint does not end the session', async () => {
   const s = await setup();
-  assert.equal((await s.server.inject({ method: 'GET', url: '/oauth/logout' })).statusCode, 200);
+  const res = await s.server.inject({ method: 'GET', url: '/oauth/logout' });
+  assert.equal(res.statusCode, 400);
+  assert.equal((res.json() as { error: string }).error, 'invalid_request');
+  assert.equal(s.ended(), 0);
+});
+
+test('an access token is not accepted as id_token_hint, the id token is', async () => {
+  const s = await setup();
+  const body = await exchange(s, {});
+  const bad = await s.server.inject({ method: 'GET', url: `/oauth/logout?id_token_hint=${body.access_token}` });
+  assert.equal(bad.statusCode, 400);
+  assert.equal((bad.json() as { error: string }).error, 'invalid_request');
+  assert.equal(s.ended(), 0);
+  const ok = await s.server.inject({ method: 'GET', url: `/oauth/logout?id_token_hint=${body.id_token}` });
+  assert.equal(ok.statusCode, 200);
   assert.equal(s.ended(), 1);
+});
+
+test('logout rejects an access token as id_token_hint', async () => {
+  const s = await setup();
+  const body = await exchange(s, {});
+  assert.equal(decodeProtectedHeader(body.access_token).typ, 'at+jwt');
+  const res = await s.server.inject({ method: 'GET', url: `/oauth/logout?id_token_hint=${body.access_token}` });
+  assert.equal(res.statusCode, 400);
+  assert.equal((res.json() as { error: string }).error, 'invalid_request');
+  assert.equal(s.ended(), 0);
+});
+
+test('an id_token_hint for a disabled client is refused', async () => {
+  const s = await setup();
+  const body = await exchange(s, {});
+  const client = (await s.store.getClient('conf'))!;
+  await s.store.saveClient({ ...client, enabled: false });
+  const res = await s.server.inject({ method: 'GET', url: `/oauth/logout?id_token_hint=${body.id_token}` });
+  assert.equal(res.statusCode, 400);
+  assert.equal((res.json() as { error: string }).error, 'invalid_request');
+  assert.equal(s.ended(), 0);
+});
+
+test('logout rejects a pre-upgrade access token (typ JWT) as id_token_hint', async () => {
+  const s = await setup();
+  const exp = 2_000_000;
+  const legacy = await s.signer.sign({ iss: ISSUER, sub: 'alice', aud: 'conf', client_id: 'conf', scope: 'openid', iat: exp - 10, exp, jti: 'legacy' });
+  assert.equal(decodeProtectedHeader(legacy).typ, 'JWT');
+  const res = await s.server.inject({ method: 'GET', url: `/oauth/logout?id_token_hint=${legacy}` });
+  assert.equal(res.statusCode, 400);
+  assert.equal((res.json() as { error: string }).error, 'invalid_request');
+  assert.equal(s.ended(), 0);
+});
+
+test('userinfo works while the client is enabled and is refused after it is disabled', async () => {
+  const s = await setup();
+  const body = await exchange(s, {});
+  const call = () => s.server.inject({ method: 'GET', url: '/oauth/userinfo', headers: { authorization: `Bearer ${body.access_token}` } });
+  assert.equal((await call()).statusCode, 200);
+  const client = (await s.store.getClient('conf'))!;
+  await s.store.saveClient({ ...client, enabled: false });
+  const res = await call();
+  assert.equal(res.statusCode, 401);
+  assert.match(String(res.headers['www-authenticate']), /Bearer/);
+  assert.deepEqual(res.json(), { error: 'invalid_token' });
 });

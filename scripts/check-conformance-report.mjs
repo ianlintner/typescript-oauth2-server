@@ -63,7 +63,7 @@ function validateManifest(manifest) {
   }
 }
 
-function evaluate(manifest, report) {
+function evaluate(manifest, report, draftsOnly = false) {
   const problems = [];
   if (report.contract !== manifest.contract) {
     problems.push(`report contract ${JSON.stringify(report.contract)} != pinned ${JSON.stringify(manifest.contract)}`);
@@ -96,7 +96,10 @@ function evaluate(manifest, report) {
     }
   }
 
-  for (const requirement of [...declared].sort()) {
+  // In drafts-only mode a persistence report contains only draft scenarios:
+  // passing drafts count as evidence, and stable deviations from the normal
+  // profile reports must not be ratcheted here.
+  for (const requirement of draftsOnly ? [] : [...declared].sort()) {
     if (!failingRequirements.has(requirement)) {
       problems.push(
         `deviation ${requirement} no longer fails (or no scenario exercises it): remove it from conformance.yaml`,
@@ -104,17 +107,22 @@ function evaluate(manifest, report) {
     }
   }
 
-  if (!results.some((r) => r.outcome === 'pass' && r.status === 'stable')) {
-    problems.push('no passing stable scenario: an empty run is not evidence');
+  const evidence = (r) => r.outcome === 'pass' && (r.status === 'stable' || (draftsOnly && r.status === 'draft'));
+  if (!results.some(evidence)) {
+    problems.push(draftsOnly
+      ? 'no passing draft scenario: an empty run is not evidence'
+      : 'no passing stable scenario: an empty run is not evidence');
   }
 
   return problems;
 }
 
 function main(argv) {
+  const draftsOnly = argv[0] === '--drafts-only';
+  if (draftsOnly) argv = argv.slice(1);
   if (argv.length !== 2) {
     process.stderr.write(
-      'usage: node scripts/check-conformance-report.mjs <conformance.yaml> <report.json>\n',
+      'usage: node scripts/check-conformance-report.mjs [--drafts-only] <conformance.yaml> <report.json>\n',
     );
     return 2;
   }
@@ -132,7 +140,7 @@ function main(argv) {
     return 2;
   }
 
-  const problems = evaluate(manifest, report);
+  const problems = evaluate(manifest, report, draftsOnly);
   const results = report.results ?? [];
   const counts = {};
   for (const outcome of ['pass', 'fail', 'deferred']) {

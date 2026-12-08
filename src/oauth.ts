@@ -2,18 +2,87 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { refreshTokenId } from './token-digest.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { decodeProtectedHeader, importJWK, jwtVerify, type JWK } from 'jose';
-import { hashClientSecret, verifyClientSecret } from './client-auth.js';
-import { DPOP_SIGNING_ALGS, validateDpopProof } from './dpop.js';
+import { hashClientSecret, unsealClientHmacSecret, verifyClientSecret } from './client-auth.js';
+import { DPOP_SIGNING_ALGS, issueDpopNonce, validateDpopProof, type DpopNonceConfig } from './dpop.js';
 import { OAuthError } from './errors.js';
+import { buildFrontchannelLogoutPage } from './frontchannel-logout.js';
 import { ASSERTION_ALGS, candidateKeys as jwksCandidateKeys, fetchJwks } from './jwks.js';
-import { redirectUriMatches } from './redirect-uri.js';
-import type { ClientRecord, Clock, Random, Signer, Store, TrustedIssuerRecord } from './ports.js';
+import { parseAuthorizationDetails, mergeJarParams, REQUEST_OBJECT_SIGNING_ALGS, verifyJar } from './jar-rar.js';
+import { logoutUriError, redirectUriMatches } from './redirect-uri.js';
+import type { LogoutContext, SessionParticipation } from './session.js';
+import { TOKEN_EXCHANGE_GRANT_TYPE, tokenExchangeGrant } from './token-exchange.js';
+import type { ClientRecord, Clock, Jwks, Random, Signer, Store, TrustedIssuerRecord } from './ports.js';
+import { failureKey, resolveThrottle, tooManyRequests, type ThrottleConfig } from './throttle.js';
 
 export const CODE_TTL_SECONDS = 60;
 export const ACCESS_TOKEN_TTL_SECONDS = 3600;
 /** Unset unless the caller passes a value. */
 const DEFAULT_REFRESH_TOKEN_TTL_SECONDS = 86_400; // 24h default
-const REAUTH_GRACE_SECONDS = 5;
+/** Literal route bounds: CodeQL recognizes only literal `config.rateLimit` objects. */
+const AUTHORIZE_RATE_LIMIT = { max: 120, timeWindow: 60_000 };
+/**
+ * Conformance/test-only marker on a post-login replay: the original authorize
+ * request carried max_age. The numeric value is stripped from the replay so a
+ * freshly established session is not re-checked for staleness, but auth_time
+ * stays REQUIRED on the ID token (OIDC Core 2 / 3.1.2.1).
+ */
+export const MAX_AGE_REPLAY_MARKER = 'oauth2_test_max_age_requested';
+
+/**
+ * The resource-owner authorization decision for an authorization request.
+ * Return `true` only when the resource owner has approved this client and the
+ * *entire* requested scope set. `request.scope` contains the validated scopes
+ * (after client registration checks), `request.prompt` contains the parsed OIDC
+ * prompt values, and `request.fresh` is true when `prompt=consent` requires a
+ * new decision rather than a cached one.
+ *
+ * A wider scope set must be treated as a new decision; embedders may use
+ * {@link createConsentDecider} to keep an approved scope set per (subject,
+ * client). Consent is required for authorization_code in every deployment: when
+ * no hook is supplied the authorize endpoint fails closed with `access_denied`.
+ * The embedder owns any consent UI.
+ */
+export interface ConsentRequest {
+  scope: string[];
+  prompt: string[];
+  fresh: boolean;
+}
+export type ConsentHook = (subject: string, clientId: string, request: ConsentRequest) => boolean;
+
+/**
+ * Embedder/test helper: records approved scope sets per (subject, client) and
+ * answers authorization requests from them. A request is approved only when
+ * every requested scope is in the recorded set; `prompt=consent` ignores the
+ * recorded decision so the caller can obtain and record a fresh one.
+ */
+export function createConsentDecider(initial: Record<string, string[]> = {}) {
+  const decisions = new Map<string, Set<string>>();
+  for (const [key, scopes] of Object.entries(initial)) decisions.set(key, new Set(scopes));
+  const keyFor = (subject: string, clientId: string) => JSON.stringify([subject, clientId]);
+  return {
+    approve(subject: string, clientId: string, scope: string[]): void {
+      decisions.set(keyFor(subject, clientId), new Set(scope));
+    },
+    decisionsFor(subject: string, clientId: string): string[] {
+      return [...(decisions.get(keyFor(subject, clientId)) ?? [])];
+    },
+    consent(subject: string, clientId: string, request: ConsentRequest): boolean {
+      if (request.fresh) return false;
+      const approved = decisions.get(keyFor(subject, clientId));
+      return approved !== undefined && request.scope.every((s) => approved.has(s));
+    },
+  };
+}
+
+/**
+ * Test helper that approves every requested scope for a fixed subject. Does
+ * not cache decisions: each request is independently approved, including ones
+ * with `prompt=consent`. Never use in production — it is for test servers that
+ * deliberately focus on other protocol behaviour.
+ */
+export function consentAll(subject: string | null): ConsentHook {
+  return (s) => subject !== null && s === subject;
+}
 
 export interface OAuthDeps {
   store: Store;
@@ -24,6 +93,27 @@ export interface OAuthDeps {
   refreshTokenTtl?: number | undefined;
   /** Invalid-client rate limit; defaults to DEFAULT_CLIENT_AUTH_LIMIT. */
   clientAuthLimit?: { maxFailures: number; windowSeconds: number } | undefined;
+  /**
+   * Per-source bound (requests per 60s) declared on the bounded routes for static analysis.
+   * The hook enforces the operator's configured value; this only needs to be the effective max.
+   */
+  rateLimitMax?: number | undefined;
+  /** Bounds on failed client authentication and anonymous record creation. Defaults apply; `false` disables. */
+  throttle?: Partial<ThrottleConfig> | false | undefined;
+  /** RFC 8693 act-chain depth limit (levels); defaults to 4. */
+  maxDelegationDepth?: number | undefined;
+  /** RFC 9449 §8 server-provided DPoP nonces. Absent disables them. */
+  dpopNonce?: DpopNonceConfig | undefined;
+  /**
+   * Server key-encryption key used to unseal client HMAC secrets for
+   * `client_secret_jwt`. Derive from OAUTH2_SESSION_SECRET with
+   * `deriveClientHmacKey`. Absent disables that auth method.
+   */
+  hmacKey?: Buffer | undefined;
+  /** RFC 9396 authorization_details types accepted globally; a client-level list overrides this. */
+  authorizationDetailsTypesSupported?: string[] | undefined;
+  /** RFC 9101: require a signed request object on every authorize request. */
+  requireSignedRequestObject?: boolean | undefined;
   /**
    * Resolves the authenticated resource owner for an authorization request.
    * Login/consent UI is out of scope for this slice; when absent or when it
@@ -37,17 +127,24 @@ export interface OAuthDeps {
    */
   loginPath?: string | undefined;
   /**
-   * Conformance/test mode only. When set, consent is granted only if this
-   * returns true for (subject, clientId); otherwise the request fails closed
-   * with access_denied (no consent UI exists). Absent means no extra check.
+   * Conformance/test mode only. Invoked just before redirecting to `loginPath`
+   * so the test login can remember the original authorize request and replay it
+   * after credentials are posted. Never set in normal operation.
    */
-  consent?: ((subject: string, clientId: string) => boolean) | undefined;
+  rememberLoginRequest?: ((req: FastifyRequest, reply: FastifyReply) => void) | undefined;
+  consent?: ConsentHook | undefined;
   /** Epoch seconds at which the request's session authenticated; null when unknown. Feeds auth_time / max_age. */
   authTime?: ((req: FastifyRequest) => number | null) | undefined;
   /** End-user claims for a subject (OIDC Core 5.1). Absent or null means only `sub` is disclosed. */
   userClaims?: ((subject: string) => UserClaims | null) | undefined;
   /** Terminates the request's session (RP-initiated logout). */
   endSession?: ((req: FastifyRequest, reply: FastifyReply) => void) | undefined;
+  /** Opaque OP session identifier for the `sid` claim; never the cookie secret. */
+  sessionId?: ((req: FastifyRequest) => string | null) | undefined;
+  /** Relying parties that received ID tokens for each session (D2). */
+  sessionParticipation?: SessionParticipation | undefined;
+  /** Single internal hook for back-/front-channel notification (tickets 4/5 consume it). */
+  onLogout?: ((ctx: LogoutContext) => void | Promise<void>) | undefined;
 }
 
 export interface UserClaims {
@@ -67,7 +164,7 @@ export function claimsForScope(scope: string, user: UserClaims | null): Record<s
 
 // RFC 7636 §4.1/§4.2: verifier 43-128 unreserved chars; S256 challenge is 43 base64url chars.
 const VERIFIER_RE = /^[A-Za-z0-9\-._~]{43,128}$/;
-const CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
+export const CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
 
 export const sha256Hex = (value: string): string => createHash('sha256').update(value).digest('hex');
 
@@ -129,13 +226,16 @@ export function formDecode(value: string): string {
 export const CLIENT_ASSERTION_TYPE = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
 /** Algorithms accepted for private_key_jwt client assertions (RFC 7523 §2.2). */
 export const CLIENT_ASSERTION_ALGS = ['RS256', 'ES256'] as const;
+/** HMAC algorithms accepted for client_secret_jwt assertions (RFC 7523 §2.2 / RFC 7518 §3.2). */
+export const CLIENT_SECRET_JWT_ALGS = ['HS256', 'HS384', 'HS512'] as const;
 /** RFC 7523 §2.1 JWT-bearer authorization grant type. */
 export const JWT_BEARER_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:jwt-bearer';
 /** jti replay namespace for JWT-bearer assertions, prefixed per the parity card (`jwtb:`) and scoped by issuer. */
 const JWT_BEARER_JTI_PREFIX = 'jwtb:';
 
 /** A client with neither a secret nor a registered key cannot authenticate: it is public. */
-export const isPublicClient = (c: ClientRecord): boolean => c.clientSecretHash === null && c.tokenEndpointAuthMethod !== 'private_key_jwt';
+export const isPublicClient = (c: ClientRecord): boolean =>
+  c.clientSecretHash === null && c.tokenEndpointAuthMethod !== 'private_key_jwt' && c.tokenEndpointAuthMethod !== 'client_secret_jwt';
 
 function candidateKeys(client: ClientRecord, alg: string, kid: string | undefined): JWK[] {
   const kty = alg === 'ES256' ? 'EC' : 'RSA';
@@ -144,7 +244,8 @@ function candidateKeys(client: ClientRecord, alg: string, kid: string | undefine
 }
 
 /** private_key_jwt (RFC 7523 §2.2 / OIDC Core 9): every failure is the same opaque invalid_client. */
-async function authenticateByAssertion(deps: OAuthDeps, assertion: string, claimedId: string | undefined): Promise<ClientRecord> {
+async function authenticateByAssertion(deps: OAuthDeps, assertion: string, claimedId: string | undefined,
+  lookup: ClientLookup = { registered: false }): Promise<ClientRecord> {
   const invalid = new OAuthError('invalid_client', 'client authentication failed');
   let iss: unknown, alg: string, kid: string | undefined;
   try {
@@ -156,6 +257,7 @@ async function authenticateByAssertion(deps: OAuthDeps, assertion: string, claim
   if (typeof iss !== 'string' || iss === '' || (claimedId !== undefined && claimedId !== iss)) throw invalid;
   if (!(CLIENT_ASSERTION_ALGS as readonly string[]).includes(alg)) throw invalid;
   const client = await deps.store.getClient(iss);
+  lookup.registered = client !== null;
   if (!client || !client.enabled || client.tokenEndpointAuthMethod !== 'private_key_jwt') throw invalid;
   const now = deps.clock.now();
   let exp: number | undefined, jti: string | undefined;
@@ -179,53 +281,122 @@ async function authenticateByAssertion(deps: OAuthDeps, assertion: string, claim
 /** Invalid-client rate limit defaults (RFC 9700 §4.2): 10 failures per client per 5-minute fixed window. */
 export const DEFAULT_CLIENT_AUTH_LIMIT = { maxFailures: 10, windowSeconds: 300 } as const;
 
-/** Best-effort client identifier a request claims, used only to key the failure counter. Never trusted for auth. */
-function claimedClientId(req: FastifyRequest, form: URLSearchParams): string | undefined {
+/**
+ * client_secret_jwt (RFC 7523 §2.2): HS{256,384,512} assertion keyed by the
+ * client's symmetric secret. Only clients registered with that method and with
+ * sealed key material are accepted; every failure is the same opaque invalid_client.
+ */
+async function authenticateByClientSecretJwt(deps: OAuthDeps, assertion: string, claimedId: string | undefined,
+  lookup: ClientLookup): Promise<ClientRecord> {
+  const invalid = new OAuthError('invalid_client', 'client authentication failed');
+  let iss: unknown, alg: string;
   try {
-    const assertion = single(form, 'client_assertion');
-    if (assertion !== undefined) {
-      const iss = (JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString('utf8')) as Record<string, unknown>).iss;
-      return typeof iss === 'string' && iss !== '' ? iss : undefined;
-    }
-    const header = req.headers.authorization;
-    const m = header === undefined ? null : /^Basic ([A-Za-z0-9+/=]+)$/i.exec(header);
-    if (m) {
-      const decoded = Buffer.from(m[1]!, 'base64').toString('utf8');
-      const sep = decoded.indexOf(':');
-      return sep < 0 ? undefined : formDecode(decoded.slice(0, sep)) || undefined;
-    }
-    return single(form, 'client_id');
-  } catch {
-    return undefined;
-  }
+    alg = String(decodeProtectedHeader(assertion).alg);
+    const payload = JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString('utf8')) as Record<string, unknown>;
+    iss = payload.iss;
+  } catch { throw invalid; }
+  if (typeof iss !== 'string' || iss === '' || (claimedId !== undefined && claimedId !== iss)) throw invalid;
+  if (!(CLIENT_SECRET_JWT_ALGS as readonly string[]).includes(alg)) throw invalid;
+  const client = await deps.store.getClient(iss);
+  lookup.registered = client !== null;
+  if (!client || !client.enabled || client.tokenEndpointAuthMethod !== 'client_secret_jwt') throw invalid;
+  if (!deps.hmacKey || !client.clientSecretKey) throw invalid;
+  const secret = await unsealClientHmacSecret(client.clientSecretKey, client.clientId, deps.hmacKey);
+  if (secret === null) throw invalid;
+  const now = deps.clock.now();
+  let exp: number | undefined, jti: string | undefined;
+  try {
+    const { payload } = await jwtVerify(assertion, new TextEncoder().encode(secret), {
+      algorithms: [alg], issuer: client.clientId, subject: client.clientId,
+      audience: [`${deps.issuer}/oauth/token`, deps.issuer], currentDate: new Date(now * 1000),
+      requiredClaims: ['exp', 'iss', 'sub', 'aud', 'jti'],
+    });
+    if (typeof payload.jti !== 'string' || payload.jti === '' || typeof payload.exp !== 'number') throw invalid;
+    exp = payload.exp; jti = payload.jti;
+  } catch { throw invalid; }
+  // RFC 7523 §3 / RFC 9700: same (client, jti) namespace as private_key_jwt.
+  if (!await deps.store.consumeDpopJti(`cja:${createHash('sha256').update(JSON.stringify([client.clientId, jti])).digest('base64url')}`, exp, now)) throw invalid;
+  return client;
+}
+
+/** Client id the request presents (form or Basic header), without validating anything. */
+function presentedClientId(req: FastifyRequest, form: URLSearchParams): string | undefined {
+  const fromForm = form.getAll('client_id')[0];
+  const m = /^Basic ([A-Za-z0-9+/=]+)$/i.exec(req.headers.authorization ?? '');
+  if (!m) return fromForm;
+  const decoded = Buffer.from(m[1]!, 'base64').toString('utf8');
+  const sep = decoded.indexOf(':');
+  return sep < 0 ? fromForm : formDecode(decoded.slice(0, sep));
 }
 
 /**
- * Per-client invalid-client rate limiting (RFC 9700 §4.2). Failed authentications
- * (invalid_client) are counted in the shared Store, so the limit holds across
- * processes and restarts; successes are never counted. Once a client has hit the
- * limit in the current window every attempt, including one with correct
- * credentials, is refused with 429 + Retry-After until the window elapses. The
- * store is consulted before any credential check, and a store error fails closed.
+ * RFC 9700 §4.2 invalid-client lockout key: the client id the request *claims*
+ * (form `client_id`, Basic user, or JWT assertion `iss`). It is never trusted
+ * for authentication; it only chooses a failure counter. Hashed so arbitrary
+ * attacker-supplied ids cannot grow the store with readable keys.
+ */
+function clientAuthFailureKey(req: FastifyRequest, form: URLSearchParams): string | undefined {
+  let id = presentedClientId(req, form);
+  if (id === undefined || id === '') {
+    const assertion = single(form, 'client_assertion');
+    if (assertion !== undefined) {
+      try {
+        const iss = (JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString('utf8')) as Record<string, unknown>).iss;
+        if (typeof iss === 'string' && iss !== '') id = iss;
+      } catch { /* malformed assertions are refused by the verifier below */ }
+    }
+  }
+  return id === undefined || id === '' ? undefined : `cauth:${createHash('sha256').update(id).digest('base64url')}`;
+}
+
+/**
+ * Client authentication with bounded failures. Two independent store-backed
+ * defenses apply before any credential work runs: the general source/client
+ * throttle (`throttle.ts`) and the RFC 9700 per-claimed-client invalid-client
+ * lockout (`clientAuthLimit`). An invalid_client failure increments both.
+ * Assertion replay protection remains in the underlying credential checks.
  */
 export async function authenticateClient(deps: OAuthDeps, req: FastifyRequest, form: URLSearchParams): Promise<ClientRecord> {
-  const limit = deps.clientAuthLimit ?? DEFAULT_CLIENT_AUTH_LIMIT;
-  const id = claimedClientId(req, form);
-  const key = id === undefined ? undefined : `cauth:${createHash('sha256').update(id).digest('base64url')}`;
-  if (key !== undefined && await deps.store.rateLimitCount(key, deps.clock.now()) >= limit.maxFailures) {
-    throw new OAuthError('temporarily_unavailable', 'too many failed client authentication attempts', limit.windowSeconds);
+  const limits = resolveThrottle(deps);
+  // `throttle: false` disables every failure bound, including RFC 9700's
+  // invalid-client lockout (conformance mode relies on unbounded retries).
+  const authLimit = limits === null ? null : deps.clientAuthLimit ?? DEFAULT_CLIENT_AUTH_LIMIT;
+  const now = deps.clock.now();
+  const id = presentedClientId(req, form);
+  const authKey = limits === null ? undefined : clientAuthFailureKey(req, form);
+  const authWindow = authKey === undefined || authLimit === null ? null : await deps.store.peekWindow(authKey, now);
+  if (authWindow && authLimit && authWindow.count >= authLimit.maxFailures) {
+    throw new OAuthError('temporarily_unavailable', 'too many failed client authentication attempts',
+      { retryAfter: Math.max(1, authWindow.resetAt - now) });
   }
+  const sourceKey = limits ? failureKey.source(req) : undefined;
+  const sourceWindow = sourceKey === undefined ? null : await deps.store.peekWindow(sourceKey, now);
+  if (sourceWindow && limits && sourceWindow.count >= limits.maxFailuresPerSource) throw tooManyRequests(sourceWindow.resetAt, now);
+  const clientKey = limits && id ? failureKey.client(id) : undefined;
+  const clientWindow = clientKey === undefined ? null : await deps.store.peekWindow(clientKey, now);
+  if (clientWindow && limits && clientWindow.count >= limits.maxFailuresPerClient) throw tooManyRequests(clientWindow.resetAt, now);
+  const lookup: ClientLookup = { registered: false };
   try {
-    return await authenticateClientUncounted(deps, req, form);
+    return await authenticateClientUnthrottled(deps, req, form, lookup);
   } catch (err) {
-    if (key !== undefined && err instanceof OAuthError && err.code === 'invalid_client') {
-      await deps.store.rateLimitHit(key, limit.windowSeconds, deps.clock.now());
+    if (err instanceof OAuthError && err.code === 'invalid_client') {
+      if (authKey !== undefined && authLimit) await deps.store.recordWindowHit(authKey, authLimit.windowSeconds, now);
+      if (sourceKey !== undefined && limits) await deps.store.recordWindowHit(sourceKey, limits.windowSeconds, now);
+      // Only registered ids get their own counter, so rotating random ids cannot grow storage.
+      if (clientKey !== undefined && lookup.registered && limits) await deps.store.recordWindowHit(clientKey, limits.windowSeconds, now);
     }
     throw err;
   }
 }
 
-async function authenticateClientUncounted(deps: OAuthDeps, req: FastifyRequest, form: URLSearchParams): Promise<ClientRecord> {
+// Precomputed once so every client-id shape performs exactly one derivation; hashing a
+// dummy secret per request would leak existence/type through response time.
+const DUMMY_SECRET_HASH = hashClientSecret('dummy-secret');
+
+/** Filled in by the credential check: whether the presented id resolved to a stored client. */
+interface ClientLookup { registered: boolean }
+
+async function authenticateClientUnthrottled(deps: OAuthDeps, req: FastifyRequest, form: URLSearchParams, lookup: ClientLookup = { registered: false }): Promise<ClientRecord> {
   let id = single(form, 'client_id');
   let secret = single(form, 'client_secret');
   const assertionType = single(form, 'client_assertion_type');
@@ -234,9 +405,15 @@ async function authenticateClientUncounted(deps: OAuthDeps, req: FastifyRequest,
     // RFC 6749 §2.3: one authentication method per request.
     if (req.headers.authorization !== undefined || secret !== undefined) throw new OAuthError('invalid_request', 'multiple client authentication methods');
     if (assertionType !== CLIENT_ASSERTION_TYPE || assertion === undefined) throw new OAuthError('invalid_client', 'client authentication failed');
-    return authenticateByAssertion(deps, assertion, id);
+    let alg: string | undefined;
+    try { alg = String(decodeProtectedHeader(assertion).alg); } catch { /* handled by verifier */ }
+    if (alg !== undefined && (CLIENT_SECRET_JWT_ALGS as readonly string[]).includes(alg)) {
+      return authenticateByClientSecretJwt(deps, assertion, id, lookup);
+    }
+    return authenticateByAssertion(deps, assertion, id, lookup);
   }
   const header = req.headers.authorization;
+  let mechanism: 'basic' | 'post' | 'none' = secret === undefined ? 'none' : 'post';
   if (header !== undefined) {
     const match = /^Basic ([A-Za-z0-9+/=]+)$/i.exec(header);
     if (!match) throw new OAuthError('invalid_client', 'unsupported client authentication');
@@ -248,22 +425,39 @@ async function authenticateClientUncounted(deps: OAuthDeps, req: FastifyRequest,
     if (secret !== undefined) throw new OAuthError('invalid_request', 'multiple client authentication methods');
     id = headerId;
     secret = formDecode(decoded.slice(sep + 1));
+    mechanism = 'basic';
   }
   const invalid = new OAuthError('invalid_client', 'client authentication failed');
   if (!id) throw invalid;
   const client = await deps.store.getClient(id);
-  if (!client || !client.enabled) {
-    // Equalise work so response timing does not reveal which client ids exist.
-    if (secret) await verifyClientSecret(secret, await hashClientSecret('dummy-secret'));
-    throw invalid;
-  }
-  if (client.tokenEndpointAuthMethod === 'private_key_jwt') throw invalid; // must present an assertion
-  if (client.clientSecretHash === null) {
-    if (secret) throw invalid; // public clients never authenticate with a secret
-    return client;
-  }
-  if (!secret || !(await verifyClientSecret(secret, client.clientSecretHash))) throw invalid;
-  return client;
+  lookup.registered = client !== null;
+  // RFC 7591 §2: honour the registered method. Clients written directly to the store have
+  // no method, so they keep accepting either secret transport for compatibility.
+  const registered = client?.tokenEndpointAuthMethod ?? undefined;
+  // Clients written directly to the store have no registered method: secrets may travel by
+  // Basic or body when a hash exists; a client with no hash is an implicitly public client.
+  const effectiveMethod = registered ?? (client?.clientSecretHash === null ? 'none' : undefined);
+  const methodOk = effectiveMethod === undefined
+    ? mechanism === 'basic' || mechanism === 'post'
+    : effectiveMethod === 'client_secret_basic' ? mechanism === 'basic'
+      : effectiveMethod === 'client_secret_post' ? mechanism === 'post'
+        : effectiveMethod === 'none' ? mechanism === 'none'
+          : false; // private_key_jwt authenticates by assertion, handled above
+  // RFC 7591 §2 / RFC 9700 §2.3: `none` is only coherent for a public client. A record
+  // with method `none` but a stored secret hash is inconsistent (embedders can write
+  // ClientRecords straight to the store); never let it authenticate on client_id alone.
+  const noneMethodValid = client?.clientSecretHash === null;
+  const usable = client !== null && client.enabled && methodOk
+    && (effectiveMethod === 'none' ? noneMethodValid : (client.clientSecretHash !== null
+      && client.tokenEndpointAuthMethod !== 'private_key_jwt' && client.tokenEndpointAuthMethod !== 'client_secret_jwt'));
+  // Public clients registered as `none` authenticate by client_id alone; they still pay the
+  // same single derivation against the dummy hash as every other request shape.
+  const targetHash = usable && effectiveMethod !== 'none' ? client!.clientSecretHash! : await DUMMY_SECRET_HASH;
+  // Exactly one derivation for every client-id shape: unknown ids, public clients and
+  // assertion-based clients all verify against the same precomputed synthetic hash.
+  const verified = await verifyClientSecret(secret ?? 'dummy-secret', targetHash);
+  if (!usable || !verified) throw invalid;
+  return client!;
 }
 
 export function bearerToken(req: FastifyRequest): string | undefined {
@@ -288,13 +482,45 @@ function boundJkt(payload: Record<string, unknown>): string | null {
   return typeof jkt === 'string' && jkt !== '' ? jkt : null;
 }
 
+/** JOSE `typ` of JWT access tokens (RFC 9068 §2.1). ID tokens keep the default `JWT`. */
+export const ACCESS_TOKEN_TYP = 'at+jwt';
+
+/**
+ * RFC 8707 §2: the optional `resource` parameter. Absent means no resource was requested; a value the
+ * client is not registered for is refused with invalid_target before anything is issued or consumed.
+ */
+function requestedResource(client: ClientRecord, form: URLSearchParams): string | undefined {
+  const resource = single(form, 'resource');
+  if (resource === undefined) return undefined;
+  if (!client.resources?.includes(resource)) throw new OAuthError('invalid_target', 'resource is not permitted for this client');
+  return resource;
+}
+
+/**
+ * The single place access-token claims and header are decided. `aud` is the requested resource when one
+ * was accepted (RFC 8707 §2, a single string), otherwise the client id.
+ */
+async function signAccessToken(deps: OAuthDeps, client: ClientRecord, t: {
+  subject: string; iat: number; jti: string; scope: string; jkt?: string | null | undefined; resource?: string | null | undefined;
+  authorizationDetails?: unknown[] | null | undefined;
+}): Promise<string> {
+  const claims: Record<string, unknown> = {
+    iss: deps.issuer, sub: t.subject, aud: t.resource ?? client.clientId, client_id: client.clientId,
+    iat: t.iat, exp: t.iat + ACCESS_TOKEN_TTL_SECONDS, jti: t.jti,
+  };
+  if (t.scope !== '') claims.scope = t.scope;
+  if (t.jkt) claims.cnf = { jkt: t.jkt };
+  if (t.authorizationDetails) claims.authorization_details = t.authorizationDetails;
+  return deps.signer.sign(claims, { typ: ACCESS_TOKEN_TYP });
+}
+
 /**
  * RFC 8628 §3.4 device token grant. Returns the token reply. On a pending
  * authorization the reply carries the authorization_pending error and a
  * Cache-Control: no-store (RFC 8628 §3.5). A poll faster than the device's
  * interval gets slow_down (+5s).
  */
-async function deviceCodeGrant(deps: OAuthDeps, client: ClientRecord, hash: string): Promise<Record<string, unknown>> {
+async function deviceCodeGrant(deps: OAuthDeps, client: ClientRecord, hash: string, resource: string | undefined): Promise<Record<string, unknown>> {
   const now = deps.clock.now();
   const record = await deps.store.getDeviceCode(hash);
   if (!record || record.clientId !== client.clientId) throw new OAuthError('invalid_grant', 'device_code is invalid');
@@ -324,16 +550,12 @@ async function deviceCodeGrant(deps: OAuthDeps, client: ClientRecord, hash: stri
 
   const iat = now;
   const atJti = deps.random.token(16);
-  const claims: Record<string, unknown> = {
-    iss: deps.issuer, sub: subject, aud: client.clientId, client_id: client.clientId,
-    iat, exp: iat + ACCESS_TOKEN_TTL_SECONDS, jti: atJti,
-  };
-  if (scopes !== '') claims.scope = scopes;
-  const accessToken = await deps.signer.sign(claims);
+  const accessToken = await signAccessToken(deps, client, { subject, iat, jti: atJti, scope: scopes, resource });
 
+  const grant = deps.random.token(24);
   await deps.store.saveAccessToken({
     jti: atJti, clientId: client.clientId, subject, scope: scopes,
-    expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null,
+    expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null, grant,
   });
 
   const body: Record<string, unknown> = {
@@ -354,7 +576,7 @@ async function deviceCodeGrant(deps: OAuthDeps, client: ClientRecord, hash: stri
     const rtId = refreshTokenId(rtValue);
     await deps.store.saveRefreshToken({
       jti: rtId, clientId: client.clientId, subject, scope: scopes, expiresAt: iat + (deps.refreshTokenTtl ?? 86_400),
-      family: rtId, parentJti: null, revokedByReplayAt: null, revokedAt: null,
+      family: grant, parentJti: null, revokedByReplayAt: null, revokedAt: null, resource: resource ?? null,
     });
     body.refresh_token = rtValue;
   }
@@ -362,8 +584,21 @@ async function deviceCodeGrant(deps: OAuthDeps, client: ClientRecord, hash: stri
   return body;
 }
 
-export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void {
+export function registerOAuthRoutes(
+  app: FastifyInstance,
+  deps: OAuthDeps,
+  routeLimits: {
+    token: { rateLimit: { max: number; timeWindow: number } };
+    /** false disables the bound on /oauth/userinfo and /oauth/logout. */
+    bounded: { rateLimit: { max: number; timeWindow: number } } | false;
+  },
+): void {
   const refreshTtl = deps.refreshTokenTtl ?? DEFAULT_REFRESH_TOKEN_TTL_SECONDS;
+  // Per-source bounds are declared inline on the routed endpoints so static analysis can see them;
+  // the @fastify/rate-limit plugin enforces them. `bounded: false` maps to an effectively unlimited max.
+  const bounded = routeLimits.bounded === false
+    ? { rateLimit: { max: Number.MAX_SAFE_INTEGER, timeWindow: 60_000 } }
+    : routeLimits.bounded;
 
   app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_req, body, done) => {
     done(null, new URLSearchParams(body as string));
@@ -410,6 +645,16 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
     const kid = typeof header.kid === 'string' && header.kid !== '' ? header.kid : undefined;
     if (!(ASSERTION_ALGS as readonly string[]).includes(alg)) throw invalid;
 
+    // Validate the requested scope against the authenticated client *before*
+    // resolving the trusted issuer (and any JWKS fetch). RFC 7523 keeps the
+    // assertion opaque: an unsupported scope must fail the same way whether or
+    // not the named issuer is trusted, so a caller cannot use the error
+    // difference to probe which issuers exist. Empty tokens (from doubled
+    // separators) are dropped, never matched against a registered scope.
+    const scope = (single(form, 'scope') ?? '').trim();
+    const scopesList = scope ? scope.split(' ').filter((s) => s !== '') : [];
+    if (scopesList.some((s) => !client.scopes.includes(s))) throw new OAuthError('invalid_scope');
+
     const iss = typeof payload.iss === 'string' ? payload.iss : undefined;
     if (!iss) throw invalid;
     const trusted = await deps.store.getTrustedIssuer(iss);
@@ -434,32 +679,16 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
     // Read the clock after the (potentially slow) JWKS fetch, so an assertion
     // that expires while keys are being retrieved is rejected rather than
     // verified against a stale timestamp and then exchanged for a token.
-    const now = deps.clock.now();
+    let now = deps.clock.now();
 
     const allowedAud = [deps.issuer, `${deps.issuer}/oauth/token`, ...trusted.allowedAudiences];
 
-    let verifiedPayload: Record<string, unknown> | undefined;
-    for (const jwk of jwksCandidateKeys(jwks, alg, kid)) {
-      try {
-        const { payload: p } = await jwtVerify(assertion, await importJWK(jwk, alg), {
-          algorithms: [alg],
-          issuer: trusted.issuer,
-          audience: allowedAud,
-          currentDate: new Date(now * 1000),
-          requiredClaims: ['exp', 'iat', 'jti'],
-        });
-        if (typeof p.sub !== 'string' || p.sub === '' || typeof p.jti !== 'string' || p.jti === '') continue;
-        verifiedPayload = p;
-        break;
-      } catch { /* try next candidate key */ }
-    }
-    // A URI-backed document that yielded no matching key may simply be stale
-    // (the issuer rotated keys); force one fresh fetch and retry before failing.
-    if (verifiedPayload === undefined && fetched && trusted.jwksUri) {
-      try {
-        jwks = await fetchJwks(trusted.jwksUri, true);
-      } catch { throw invalid; }
-      for (const jwk of jwksCandidateKeys(jwks, alg, kid)) {
+    // Verify the assertion signature against each candidate key, returning the
+    // verified payload (or undefined). Every key that fails (wrong key, wrong
+    // kid, or an assertion whose `sub`/`jti` is missing or empty) is skipped,
+    // so a mismatch collapses to the shared opaque invalid_grant.
+    const verifyAssertion = async (keys: Jwks | undefined): Promise<Record<string, unknown> | undefined> => {
+      for (const jwk of jwksCandidateKeys(keys, alg, kid)) {
         try {
           const { payload: p } = await jwtVerify(assertion, await importJWK(jwk, alg), {
             algorithms: [alg],
@@ -469,10 +698,24 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
             requiredClaims: ['exp', 'iat', 'jti'],
           });
           if (typeof p.sub !== 'string' || p.sub === '' || typeof p.jti !== 'string' || p.jti === '') continue;
-          verifiedPayload = p;
-          break;
+          return p;
         } catch { /* try next candidate key */ }
       }
+      return undefined;
+    };
+
+    let verifiedPayload = await verifyAssertion(jwks);
+    // A URI-backed document that yielded no matching key may simply be stale
+    // (the issuer rotated keys); force one fresh fetch and retry before failing.
+    if (verifiedPayload === undefined && fetched && trusted.jwksUri) {
+      const uri = trusted.jwksUri;
+      try {
+        jwks = await fetchJwks(uri, true);
+      } catch { throw invalid; }
+      // The forced fetch may itself be slow: re-read the clock so an assertion
+      // that expired during rotation is rejected, not verified at a stale instant.
+      now = deps.clock.now();
+      verifiedPayload = await verifyAssertion(jwks);
     }
     if (verifiedPayload === undefined) throw invalid;
 
@@ -490,9 +733,7 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
     // committing the assertion's replay entry: an unsupported scope must return
     // invalid_scope without burning the (issuer, jti) pair, so a retry with an
     // allowed scope still succeeds instead of failing as a replay.
-    const scope = (single(form, 'scope') ?? '').trim();
-    const scopesList = scope ? scope.split(' ') : [];
-    if (scopesList.some((s) => !client.scopes.includes(s))) throw new OAuthError('invalid_scope');
+    const resource = requestedResource(client, form);
 
     const jti = verifiedPayload.jti as string;
     const exp = verifiedPayload.exp as number;
@@ -503,17 +744,11 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
 
     const iat = deps.clock.now();
     const atJti = deps.random.token(16);
-    const claims: Record<string, unknown> = {
-      iss: deps.issuer, sub: subject, aud: client.clientId, client_id: client.clientId,
-      iat, exp: iat + ACCESS_TOKEN_TTL_SECONDS, jti: atJti,
-    };
-    if (scope) claims.scope = scope;
-    if (jkt) claims.cnf = { jkt };
-    const accessToken = await deps.signer.sign(claims);
+    const accessToken = await signAccessToken(deps, client, { subject, iat, jti: atJti, scope, jkt, resource });
 
     await deps.store.saveAccessToken({
       jti: atJti, clientId: client.clientId, subject, scope,
-      expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null,
+      expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null, grant: atJti,
     });
 
     return {
@@ -524,15 +759,22 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
     };
   };
 
-  app.get('/oauth/authorize', async (req, reply) => {
+  app.get('/oauth/authorize', { config: { rateLimit: AUTHORIZE_RATE_LIMIT } }, async (req, reply) => {
     let params = new URL(req.url, 'http://localhost').searchParams;
     // Until client and redirect_uri are trusted, errors are shown to the user agent and never redirected.
-    rejectDuplicates(params);
-
     // RFC 9126: a request_uri references a previously pushed request. Its stored
     // parameters supply client_id and redirect_uri; fields present on the GET are
-    // ignored (RFC 9126 §2/§3).
+    // ignored (RFC 9126 §2/§3). Only request_uri and client_id are read from the GET,
+    // so only those are checked for repetition when a request_uri is present.
+    // `single` treats an empty value as absent, so an empty request_uri is an ordinary
+    // authorization request; decide from that one value so the duplicate policy cannot
+    // diverge from the branch that actually processes the request.
     const requestUri = single(params, 'request_uri');
+    if (requestUri !== undefined) {
+      single(params, 'client_id');
+    } else {
+      rejectDuplicates(params);
+    }
     let parClientId: string | undefined;
     let parRedirectUri: string | undefined;
     if (requestUri !== undefined) {
@@ -550,11 +792,12 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
       if (parRedirectUri === undefined || parRedirectUri === '') {
         throw new OAuthError('invalid_request', 'pushed request is missing redirect_uri');
       }
-      // Merge: pushed params win; the client_id/redirect_uri come from the push.
-      const merged = new URLSearchParams();
-      for (const [k, v] of Object.entries(pushed.params)) if (k !== 'request_uri') merged.set(k, v);
-      for (const [k, v] of params.entries()) if (k !== 'request_uri' && !merged.has(k)) merged.set(k, v);
-      params = merged;
+      // RFC 9126 §4: the pushed request is processed as if it had arrived in the query
+      // component, and every other front-channel parameter is ignored. Only client_id and
+      // request_uri are read from the GET; nothing from it may add to or override the push.
+      const pushedParams = new URLSearchParams();
+      for (const [k, v] of Object.entries(pushed.params)) if (k !== 'request_uri') pushedParams.set(k, v);
+      params = pushedParams;
     }
 
     const clientId = single(params, 'client_id') ?? parClientId;
@@ -573,8 +816,43 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
       throw new OAuthError('invalid_request', 'unknown client or unregistered redirect_uri');
     }
 
+    // RFC 9101: resolve the request object before trusting any authorization parameter.
+    const requestObject = single(params, 'request');
+    const requiredSigned = deps.requireSignedRequestObject === true || client.requireSignedRequestObject === true;
+    if (requestObject !== undefined && requiredSigned) {
+      let alg: string | undefined;
+      try { alg = decodeProtectedHeader(requestObject).alg; } catch { alg = undefined; }
+      if (alg !== 'RS256' && alg !== 'ES256') throw new OAuthError('invalid_request', 'a signed request object is required');
+    }
+    let effectiveRedirectUri = redirectUri;
+    if (requestObject !== undefined) {
+      const claims = await verifyJar(requestObject, client, `${deps.issuer}/oauth/authorize`, deps.clock.now());
+      params = mergeJarParams(params, claims, client);
+      const effectiveRedirect = single(params, 'redirect_uri');
+      if (effectiveRedirect !== undefined && !redirectUriMatches(client.redirectUris, effectiveRedirect)) {
+        throw new OAuthError('invalid_request', 'JAR redirect_uri is not registered for this client');
+      }
+      if (effectiveRedirect !== undefined) effectiveRedirectUri = effectiveRedirect;
+    } else if (requiredSigned) {
+      throw new OAuthError('invalid_request', 'request object is required for this client');
+    }
+
     const state = single(params, 'state');
-    const fail = (error: string) => redirectTo(reply, redirectUri, { error, state, iss: deps.issuer });
+    const fail = (error: string) => redirectTo(reply, effectiveRedirectUri, { error, state, iss: deps.issuer });
+
+    // RFC 9396 §5: the client's redirect_uri is already validated above, so
+    // report invalid authorization_details through the redirect rather than a
+    // bare JSON error.
+    let authorizationDetails: ReturnType<typeof parseAuthorizationDetails>;
+    try {
+      authorizationDetails = parseAuthorizationDetails(
+        single(params, 'authorization_details'),
+        client.authorizationDetailsTypesSupported ?? deps.authorizationDetailsTypesSupported ?? [],
+      );
+    } catch (err) {
+      if (err instanceof OAuthError && err.code === 'invalid_authorization_details') return fail('invalid_authorization_details');
+      throw err;
+    }
 
     // RFC 6749 §4.1.2.1: a missing response_type is invalid_request; a present but unsupported
     // value (e.g. the implicit `token`) is unsupported_response_type.
@@ -594,22 +872,42 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
     const maxAgeRaw = single(params, 'max_age');
     if (maxAgeRaw !== undefined && !/^\d+$/.test(maxAgeRaw)) return fail('invalid_request');
     const maxAge = maxAgeRaw === undefined ? null : Number(maxAgeRaw);
+    // A post-login replay carries a marker (not the numeric max_age) when the
+    // original request asked for max_age. OIDC Core 2 still requires auth_time
+    // on the ID token, but the fresh session must not be re-checked for age.
+    const maxAgeReplay = deps.loginPath !== undefined && single(params, MAX_AGE_REPLAY_MARKER) === '1';
 
     let subject = deps.authenticate ? await deps.authenticate(req) : null;
     const authTime = subject && deps.authTime ? deps.authTime(req) : null;
-    // OIDC Core 3.1.2.1: prompt=login or a session older than max_age (or of unknown age) must re-authenticate.
-    // A login completed within REAUTH_GRACE_SECONDS counts as fresh so the post-login redirect does not loop.
+    // OIDC Core 3.1.2.1: prompt=login always forces a new authentication; a
+    // session older than max_age (or of unknown age) is stale. One-shot params
+    // are stripped from the post-login replay URL by the test login, so no
+    // grace window is needed here — a fresh session is not evidence that the
+    // user just re-authenticated for *this* request.
     const age = authTime === null ? null : deps.clock.now() - authTime;
-    const needsFresh = prompt.includes('login') || maxAge !== null;
-    const limit = (prompt.includes('login') ? 0 : maxAge ?? 0) + (needsFresh ? REAUTH_GRACE_SECONDS : 0);
-    if (subject && needsFresh && (age === null || age > limit)) subject = null;
+    if (subject && prompt.includes('login')) subject = null;
+    if (subject && maxAge !== null && (age === null || age > maxAge)) subject = null;
     if (!subject) {
       // prompt=none forbids any interactive login (OIDC Core 3.1.2.1).
       if (prompt.includes('none')) return fail('login_required');
-      if (deps.loginPath !== undefined) return reply.status(302).header('location', deps.loginPath).send();
+      if (deps.loginPath !== undefined) {
+        deps.rememberLoginRequest?.(req, reply);
+        return reply.status(302).header('location', deps.loginPath).send();
+      }
       return fail('access_denied');
     }
-    if (deps.consent && !deps.consent(subject, client.clientId)) return fail('access_denied');
+    // Consent is mandatory for every authorization_code request. The embedder
+    // owns the decision (and any UI); without a hook the request fails closed.
+    // prompt=consent requires a fresh decision, never a cached approval.
+    if (!deps.consent) {
+      if (prompt.includes('none')) return fail('consent_required');
+      return fail('access_denied');
+    }
+    const consentRequest = { scope: requested, prompt, fresh: prompt.includes('consent') };
+    if (!deps.consent(subject, client.clientId, consentRequest)) {
+      if (prompt.includes('none')) return fail('consent_required');
+      return fail('access_denied');
+    }
 
     // RFC 9126 §4: a request_uri is single-use; consume it only once the request is about to succeed.
     if (requestUri !== undefined) {
@@ -622,20 +920,35 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
     await deps.store.saveAuthorizationCode({
       codeHash: sha256Hex(code),
       clientId: client.clientId,
-      redirectUri,
+      redirectUri: effectiveRedirectUri,
       subject,
       scope: requested.join(' '),
       codeChallenge: challenge,
       expiresAt: deps.clock.now() + CODE_TTL_SECONDS,
       consumedAt: null,
       nonce,
-      // auth_time is claimed when max_age was requested (OIDC Core 2).
-      authTime: maxAge !== null ? authTime : null,
+      // auth_time is REQUIRED when max_age was requested, including on the
+      // post-login replay where the numeric max_age has been stripped.
+      authTime: maxAge !== null || maxAgeReplay ? authTime : null,
+      authorizationDetails,
+      sid: deps.sessionId?.(req) ?? null,
     });
-    return redirectTo(reply, redirectUri, { code, state, iss: deps.issuer });
+    return redirectTo(reply, effectiveRedirectUri, { code, state, iss: deps.issuer });
   });
 
-  app.post('/oauth/token', async (req, reply) => {
+  // RFC 9449 §8.2: hand the client the current nonce on every successful DPoP response so it can stay ahead of rotation.
+  if (deps.dpopNonce) {
+    const nonceCfg = deps.dpopNonce;
+    app.addHook('onSend', async (req, reply, payload) => {
+      const path = req.routeOptions.url;
+      if ((path === '/oauth/token' || path === '/oauth/userinfo') && req.headers.dpop !== undefined && reply.statusCode < 400 && !reply.hasHeader('dpop-nonce')) {
+        reply.header('dpop-nonce', issueDpopNonce(nonceCfg, deps.clock.now()));
+      }
+      return payload;
+    });
+  }
+
+  app.post('/oauth/token', { config: { rateLimit: routeLimits.token.rateLimit } }, async (req, reply) => {
     const form = req.body;
     if (!(form instanceof URLSearchParams)) {
       throw new OAuthError('invalid_request', 'content-type must be application/x-www-form-urlencoded');
@@ -650,6 +963,7 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
       if (!client.grantTypes.includes('authorization_code')) throw new OAuthError('unauthorized_client');
       // Validate the proof before consuming the code so a bad proof cannot burn it.
       const jkt = await tokenEndpointProof(req);
+      const resource = requestedResource(client, form);
 
       const code = single(form, 'code');
       const redirectUri = single(form, 'redirect_uri');
@@ -657,84 +971,90 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
       if (!code) throw new OAuthError('invalid_request', 'code is required');
       if (!redirectUri) throw new OAuthError('invalid_request', 'redirect_uri is required');
 
-      // Consume atomically; a code presented by the wrong client is rolled back so it cannot be burned by others.
-      const record = await deps.store.transaction(async (tx) => {
-        const consumed = await tx.consumeAuthorizationCode(sha256Hex(code), deps.clock.now());
-        if (!consumed) return null;
-        if (consumed.clientId !== client.clientId) throw new OAuthError('invalid_grant');
-        return consumed;
-      });
-      if (!record) throw new OAuthError('invalid_grant', 'authorization code is invalid, expired or already used');
-      if (record.redirectUri !== redirectUri) throw new OAuthError('invalid_grant', 'redirect_uri mismatch');
-      // RFC 7636 §4.3: a challenge was bound at authorization, so an exchange without a
-      // verifier fails verification (invalid_grant); the code is already consumed above.
-      if (
-        !verifier || !VERIFIER_RE.test(verifier)
-        || !safeEqual(createHash('sha256').update(verifier).digest('base64url'), record.codeChallenge)
-      ) {
-        throw new OAuthError('invalid_grant', 'PKCE verification failed');
-      }
+      // Consumption, validation and issuance share one transaction so a concurrent replay
+      // (which revokes the grant) is ordered either before the code is spent or after every
+      // descendant token exists. Validation failures after consumption still burn the code.
+      const outcome = await deps.store.transaction(async (tx): Promise<{ error: OAuthError } | { body: Record<string, unknown> }> => {
+        const record = await tx.consumeAuthorizationCode(sha256Hex(code), deps.clock.now());
+        if (!record) {
+          // A code that cannot be redeemed again also withdraws whatever its earlier redemption issued.
+          await tx.revokeGrant(sha256Hex(code), deps.clock.now(), client.clientId);
+          return { error: new OAuthError('invalid_grant', 'authorization code is invalid, expired or already used') };
+        }
+        // A code presented by the wrong client is rolled back so it cannot be burned by others.
+        if (record.clientId !== client.clientId) throw new OAuthError('invalid_grant');
+        if (record.redirectUri !== redirectUri) return { error: new OAuthError('invalid_grant', 'redirect_uri mismatch') };
+        // RFC 7636 §4.3: a challenge was bound at authorization, so an exchange without a
+        // verifier fails verification (invalid_grant); the code is already consumed above.
+        if (
+          !verifier || !VERIFIER_RE.test(verifier)
+          || !safeEqual(createHash('sha256').update(verifier).digest('base64url'), record.codeChallenge)
+        ) {
+          return { error: new OAuthError('invalid_grant', 'PKCE verification failed') };
+        }
 
-      const iat = deps.clock.now();
-      const scopes = record.scope;
-      const scopesList = scopes ? scopes.split(' ') : [];
-      const includesOpenid = scopesList.includes('openid');
+        const iat = deps.clock.now();
+        const scopes = record.scope;
+        const scopesList = scopes ? scopes.split(' ') : [];
+        const includesOpenid = scopesList.includes('openid');
 
-      const atJti = deps.random.token(16);
-      const claims: Record<string, unknown> = {
-        iss: deps.issuer,
-        sub: record.subject,
-        aud: client.clientId,
-        client_id: client.clientId,
-        iat,
-        exp: iat + ACCESS_TOKEN_TTL_SECONDS,
-        jti: atJti,
-      };
-      if (scopes !== '') claims.scope = scopes;
-      if (jkt) claims.cnf = { jkt };
-      const accessToken = await deps.signer.sign(claims);
-
-      await deps.store.saveAccessToken({
-        jti: atJti, clientId: client.clientId, subject: record.subject,
-        scope: scopes, expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null,
-      });
-
-      const body: Record<string, unknown> = {
-        access_token: accessToken,
-        token_type: jkt ? 'DPoP' : 'Bearer',
-        expires_in: ACCESS_TOKEN_TTL_SECONDS,
-        ...(scopes !== '' ? { scope: scopes } : {}),
-      };
-
-      // ID token for openid
-      if (includesOpenid) {
-        const idClaims: Record<string, unknown> = {
-          iss: deps.issuer,
-          sub: record.subject,
-          aud: client.clientId,
-          iat,
-          exp: iat + ACCESS_TOKEN_TTL_SECONDS,
-          jti: deps.random.token(16),
-        };
-        if (record.nonce) idClaims.nonce = record.nonce;
-        if (record.authTime !== null) idClaims.auth_time = record.authTime;
-        body.id_token = await deps.signer.sign(idClaims);
-      }
-
-      // Refresh token
-      if (client.grantTypes.includes('refresh_token') && scopesList.length > 0) {
-        const rtValue = deps.random.token(24);
-        const rtId = refreshTokenId(rtValue);
-        await deps.store.saveRefreshToken({
-          jti: rtId, clientId: client.clientId, subject: record.subject,
-          scope: scopes, expiresAt: iat + refreshTtl,
-          family: rtId, // each auth code creates a new family (digest of its first token)
-          parentJti: null, revokedByReplayAt: null, revokedAt: null, dpopJkt: jkt,
+        const atJti = deps.random.token(16);
+        const accessToken = await signAccessToken(deps, client, {
+          subject: record.subject, iat, jti: atJti, scope: scopes, jkt, resource,
+          authorizationDetails: record.authorizationDetails,
         });
-        body.refresh_token = rtValue;
-      }
 
-      return reply.header('pragma', 'no-cache').send(body);
+        await tx.saveAccessToken({
+          jti: atJti, clientId: client.clientId, subject: record.subject,
+          scope: scopes, expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null,
+          grant: record.codeHash,
+        });
+
+        const body: Record<string, unknown> = {
+          access_token: accessToken,
+          token_type: jkt ? 'DPoP' : 'Bearer',
+          expires_in: ACCESS_TOKEN_TTL_SECONDS,
+          ...(scopes !== '' ? { scope: scopes } : {}),
+          ...(record.authorizationDetails ? { authorization_details: record.authorizationDetails } : {}),
+        };
+
+        // ID token for openid
+        if (includesOpenid) {
+          const idClaims: Record<string, unknown> = {
+            iss: deps.issuer,
+            sub: record.subject,
+            aud: client.clientId,
+            iat,
+            exp: iat + ACCESS_TOKEN_TTL_SECONDS,
+            jti: deps.random.token(16),
+          };
+          if (record.nonce) idClaims.nonce = record.nonce;
+          if (record.authTime !== null) idClaims.auth_time = record.authTime;
+          if (record.sid) {
+            idClaims.sid = record.sid;
+            await deps.sessionParticipation?.record(record.sid, client.clientId);
+          }
+          body.id_token = await deps.signer.sign(idClaims);
+        }
+
+        // Refresh token
+        if (client.grantTypes.includes('refresh_token') && scopesList.length > 0) {
+          const rtValue = deps.random.token(24);
+          const rtId = refreshTokenId(rtValue);
+          await tx.saveRefreshToken({
+            jti: rtId, clientId: client.clientId, subject: record.subject,
+            scope: scopes, expiresAt: iat + refreshTtl,
+            family: record.codeHash, // each auth code starts a new family, which doubles as the grant id
+            parentJti: null, revokedByReplayAt: null, revokedAt: null, dpopJkt: jkt, resource: resource ?? null,
+            authorizationDetails: record.authorizationDetails,
+            sid: record.sid,
+          });
+          body.refresh_token = rtValue;
+        }
+        return { body };
+      });
+      if ('error' in outcome) throw outcome.error;
+      return reply.header('pragma', 'no-cache').send(outcome.body);
     }
 
     // -- client_credentials --
@@ -748,25 +1068,15 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
       const scope = (single(form, 'scope') ?? '').trim();
       const scopesList = scope ? scope.split(' ') : [];
       if (scopesList.some((s) => !client.scopes.includes(s))) throw new OAuthError('invalid_scope');
+      const resource = requestedResource(client, form);
 
       const iat = deps.clock.now();
       const atJti = deps.random.token(16);
-      const claims: Record<string, unknown> = {
-        iss: deps.issuer,
-        sub: client.clientId,
-        aud: client.clientId,
-        client_id: client.clientId,
-        iat,
-        exp: iat + ACCESS_TOKEN_TTL_SECONDS,
-        jti: atJti,
-      };
-      if (scope) claims.scope = scope;
-      if (jkt) claims.cnf = { jkt };
-      const accessToken = await deps.signer.sign(claims);
+      const accessToken = await signAccessToken(deps, client, { subject: client.clientId, iat, jti: atJti, scope, jkt, resource });
 
       await deps.store.saveAccessToken({
         jti: atJti, clientId: client.clientId, subject: client.clientId,
-        scope, expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null,
+        scope, expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null, grant: atJti,
       });
 
       return reply.header('pragma', 'no-cache').send({
@@ -797,73 +1107,102 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
         throw new OAuthError('invalid_dpop_proof', 'refresh token is bound to a different DPoP key');
       }
       const jkt = proofJkt;
-
-      const consumed = await deps.store.consumeRefreshToken(presentedId, deps.clock.now());
-      if (!consumed) throw new OAuthError('invalid_grant', 'refresh token is invalid, expired or already used');
-
-      // Check replay: if the family was revoked by replay, fail.
-      if (consumed.revokedByReplayAt !== null) throw new OAuthError('invalid_grant');
-
-      let allowedScope = consumed.scope;
-      const requestedScope = single(form, 'scope');
-      if (requestedScope !== undefined) {
-        const requested = requestedScope.split(' ').filter((s) => s !== '');
-        // Cannot escalate
-        const originalScopes = new Set(consumed.scope.split(' '));
-        if (requested.some((s) => !originalScopes.has(s))) throw new OAuthError('invalid_scope');
-        allowedScope = requested.join(' ');
+      // RFC 8707 §2.2: a refreshed token keeps its resource; a request may repeat it but never change it.
+      const resource = lookedUp.resource ?? undefined;
+      const requestedRes = single(form, 'resource');
+      if (requestedRes !== undefined && requestedRes !== resource) {
+        throw new OAuthError('invalid_target', 'resource does not match the original grant');
+      }
+      // The client's current allow-list still applies: a resource removed from it stops being issuable.
+      if (resource !== undefined && !client.resources?.includes(resource)) {
+        throw new OAuthError('invalid_target', 'resource is not permitted for this client');
       }
 
-      const iat = deps.clock.now();
-      const scopesList = allowedScope ? allowedScope.split(' ') : [];
-      const includesOpenid = scopesList.includes('openid');
+      // Rotation (consume + new tokens) is one transaction, so a concurrent replay's grant
+      // revocation is ordered before the token is spent or after its successors exist.
+      const outcome = await deps.store.transaction(async (tx): Promise<{ error: OAuthError } | { body: Record<string, unknown> }> => {
+        const consumed = await tx.consumeRefreshToken(presentedId, deps.clock.now());
+        if (!consumed) {
+          // The token passed the lookup but could not be consumed: another request already used it.
+          await tx.revokeGrant(lookedUp.family, deps.clock.now(), client.clientId);
+          return { error: new OAuthError('invalid_grant', 'refresh token is invalid, expired or already used') };
+        }
 
-      const atJti = deps.random.token(16);
-      const claims: Record<string, unknown> = {
-        iss: deps.issuer,
-        sub: consumed.subject,
-        aud: client.clientId,
-        client_id: client.clientId,
-        iat,
-        exp: iat + ACCESS_TOKEN_TTL_SECONDS,
-        jti: atJti,
-      };
-      if (allowedScope) claims.scope = allowedScope;
-      if (jkt) claims.cnf = { jkt };
-      const accessToken = await deps.signer.sign(claims);
+        // Check replay: if the family was revoked by replay, fail.
+        if (consumed.revokedByReplayAt !== null) return { error: new OAuthError('invalid_grant') };
 
-      await deps.store.saveAccessToken({
-        jti: atJti, clientId: client.clientId, subject: consumed.subject,
-        scope: allowedScope, expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null,
-      });
+        let allowedScope = consumed.scope;
+        const requestedScope = single(form, 'scope');
+        if (requestedScope !== undefined) {
+          const requested = requestedScope.split(' ').filter((s) => s !== '');
+          // Cannot escalate
+          const originalScopes = new Set(consumed.scope.split(' '));
+          if (requested.some((s) => !originalScopes.has(s))) return { error: new OAuthError('invalid_scope') };
+          allowedScope = requested.join(' ');
+        }
 
-      const newRtValue = deps.random.token(24);
-      const newRtId = refreshTokenId(newRtValue);
-      await deps.store.saveRefreshToken({
-        jti: newRtId, clientId: client.clientId, subject: consumed.subject,
-        scope: allowedScope, expiresAt: iat + refreshTtl,
-        family: consumed.family,
-        parentJti: consumed.jti,
-        revokedByReplayAt: null, revokedAt: null, dpopJkt: jkt,
-      });
+        const iat = deps.clock.now();
+        const scopesList = allowedScope ? allowedScope.split(' ') : [];
+        const includesOpenid = scopesList.includes('openid');
 
-      const body: Record<string, unknown> = {
-        access_token: accessToken,
-        token_type: jkt ? 'DPoP' : 'Bearer',
-        expires_in: ACCESS_TOKEN_TTL_SECONDS,
-        refresh_token: newRtValue,
-        ...(allowedScope ? { scope: allowedScope } : {}),
-      };
+        const newRtValue = deps.random.token(24);
+        const newRtId = refreshTokenId(newRtValue);
+        await tx.saveRefreshToken({
+          jti: newRtId, clientId: client.clientId, subject: consumed.subject,
+          scope: allowedScope, expiresAt: iat + refreshTtl,
+          family: consumed.family,
+          parentJti: consumed.jti,
+          revokedByReplayAt: null, revokedAt: null, dpopJkt: jkt,
+          resource: resource ?? null,
+          authorizationDetails: consumed.authorizationDetails,
+          sid: consumed.sid,
+        });
 
-      if (includesOpenid) {
-        const idClaims: Record<string, unknown> = {
-          iss: deps.issuer, sub: consumed.subject, aud: client.clientId,
-          iat, exp: iat + ACCESS_TOKEN_TTL_SECONDS, jti: deps.random.token(16),
+        // Rotation vs. replay race: a concurrent replay may revoke the family after the parent
+        // was consumed but before its replacement existed, missing it in the cascade. Revocation
+        // always marks the consumed parent, so a revoked parent here means we lost the race:
+        // kill the replacement and fail closed without issuing any token.
+        if (!(await tx.getRefreshToken(consumed.jti, deps.clock.now()))) {
+          await tx.revokeRefreshToken(newRtId, deps.clock.now());
+          return { error: new OAuthError('invalid_grant', 'refresh token is invalid, expired or already used') };
+        }
+
+        const atJti = deps.random.token(16);
+        const accessToken = await signAccessToken(deps, client, {
+          subject: consumed.subject, iat, jti: atJti, scope: allowedScope, jkt, resource,
+          authorizationDetails: consumed.authorizationDetails,
+        });
+
+        await tx.saveAccessToken({
+          jti: atJti, clientId: client.clientId, subject: consumed.subject,
+          scope: allowedScope, expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null,
+          grant: consumed.family,
+        });
+
+        const body: Record<string, unknown> = {
+          access_token: accessToken,
+          token_type: jkt ? 'DPoP' : 'Bearer',
+          expires_in: ACCESS_TOKEN_TTL_SECONDS,
+          refresh_token: newRtValue,
+          ...(allowedScope ? { scope: allowedScope } : {}),
+          ...(consumed.authorizationDetails ? { authorization_details: consumed.authorizationDetails } : {}),
         };
-        body.id_token = await deps.signer.sign(idClaims);
-      }
 
-      return reply.header('pragma', 'no-cache').send(body);
+        if (includesOpenid) {
+          const idClaims: Record<string, unknown> = {
+            iss: deps.issuer, sub: consumed.subject, aud: client.clientId,
+            iat, exp: iat + ACCESS_TOKEN_TTL_SECONDS, jti: deps.random.token(16),
+          };
+          if (consumed.sid) {
+            idClaims.sid = consumed.sid;
+            await deps.sessionParticipation?.record(consumed.sid, client.clientId);
+          }
+          body.id_token = await deps.signer.sign(idClaims);
+        }
+        return { body };
+      });
+      if ('error' in outcome) throw outcome.error;
+      return reply.header('pragma', 'no-cache').send(outcome.body);
     }
 
     // -- device_code (RFC 8628 §3.4) --
@@ -874,10 +1213,11 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
           !client.grantTypes.includes('device_code')) {
         throw new OAuthError('unauthorized_client', 'client is not allowed to use device_code grant');
       }
+      const resource = requestedResource(client, form);
       const deviceCode = single(form, 'device_code');
       if (!deviceCode) throw new OAuthError('invalid_request', 'device_code is required');
       const hash = sha256Hex(deviceCode);
-      return deviceCodeGrant(deps, client, hash);
+      return deviceCodeGrant(deps, client, hash, resource);
     }
 
     // -- jwt-bearer (RFC 7523 §2.1) --
@@ -886,6 +1226,16 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
       if (isPublicClient(client)) throw new OAuthError('invalid_client', 'public clients cannot use jwt-bearer');
       if (!client.grantTypes.includes(JWT_BEARER_GRANT_TYPE)) throw new OAuthError('unauthorized_client');
       const body = await jwtBearerGrant(client, form, req);
+      return reply.header('pragma', 'no-cache').send(body);
+    }
+
+    // -- token-exchange (RFC 8693) --
+    if (grantType === TOKEN_EXCHANGE_GRANT_TYPE) {
+      const client = await authenticateClient(deps, req, form);
+      if (isPublicClient(client)) throw new OAuthError('invalid_client', 'public clients cannot use token-exchange');
+      if (!client.grantTypes.includes(TOKEN_EXCHANGE_GRANT_TYPE)) throw new OAuthError('unauthorized_client');
+      const jkt = await tokenEndpointProof(req);
+      const body = await tokenExchangeGrant(deps, client, form, jkt, ACCESS_TOKEN_TTL_SECONDS);
       return reply.header('pragma', 'no-cache').send(body);
     }
 
@@ -926,7 +1276,10 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
       const id = refreshTokenId(token);
       const rt = await deps.store.getRefreshToken(id, now);
       if (!rt || rt.clientId !== client.clientId) return false;
-      await deps.store.revokeRefreshToken(id, now);
+      await deps.store.transaction(async (tx) => {
+        await tx.revokeRefreshToken(id, now);
+        await tx.revokeGrant(rt.family, now, client.clientId);
+      });
       return true;
     };
     if (hint === 'refresh_token') {
@@ -948,6 +1301,9 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
     let client: ClientRecord;
     try {
       client = await authenticateClient(deps, req, form);
+      // RFC 7662 §2.1: introspection discloses token metadata, so a caller that proved
+      // no credential must not be able to use it. Revocation (RFC 7009) is unaffected.
+      if (isPublicClient(client)) throw new OAuthError('invalid_client', 'introspection requires client authentication');
     } catch {
       throw new OAuthError('invalid_client', 'introspection requires client authentication');
     }
@@ -980,6 +1336,7 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
             iat: typeof decoded.iat === 'number' ? decoded.iat : undefined,
             jti: stored.jti,
             sub: stored.subject,
+            ...(decoded.authorization_details !== undefined ? { authorization_details: decoded.authorization_details } : {}),
           };
         }
       }
@@ -1000,6 +1357,17 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
     issuer: deps.issuer,
     authorization_endpoint: `${deps.issuer}/oauth/authorize`,
     token_endpoint: `${deps.issuer}/oauth/token`,
+    end_session_endpoint: `${deps.issuer}/oauth/logout`,
+    // OIDC Back-Channel Logout 1.0 (T-LOGOUT D1/D6). Advertise only what the
+    // host actually wired: an unwired onLogout would promise delivery that never
+    // happens, and without a sid source ID tokens carry no `sid`, so the
+    // session_supported claim would be false. Omit the keys rather than emit false.
+    ...(deps.onLogout !== undefined ? { backchannel_logout_supported: true } : {}),
+    ...(deps.onLogout !== undefined && deps.sessionId !== undefined ? { backchannel_logout_session_supported: true } : {}),
+    // OIDC Front-Channel Logout 1.0 (ticket 5): rendering needs the session
+    // participation set; sending `sid` additionally needs a session id source.
+    ...(deps.sessionParticipation !== undefined ? { frontchannel_logout_supported: true } : {}),
+    ...(deps.sessionParticipation !== undefined && deps.sessionId !== undefined ? { frontchannel_logout_session_supported: true } : {}),
     jwks_uri: `${deps.issuer}/.well-known/jwks.json`,
     userinfo_endpoint: `${deps.issuer}/oauth/userinfo`,
     revocation_endpoint: `${deps.issuer}/oauth/revoke`,
@@ -1009,12 +1377,18 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
     registration_endpoint: `${deps.issuer}/connect/register`,
     scopes_supported: ['openid', 'profile', 'email'],
     response_types_supported: ['code'],
-    grant_types_supported: ['authorization_code', 'refresh_token', 'client_credentials', 'urn:ietf:params:oauth:grant-type:device_code', 'urn:ietf:params:oauth:grant-type:jwt-bearer'],
-    token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post', 'private_key_jwt', 'none'],
-    token_endpoint_auth_signing_alg_values_supported: [...CLIENT_ASSERTION_ALGS],
+    grant_types_supported: ['authorization_code', 'refresh_token', 'client_credentials', 'urn:ietf:params:oauth:grant-type:device_code', 'urn:ietf:params:oauth:grant-type:jwt-bearer', TOKEN_EXCHANGE_GRANT_TYPE],
+    token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post', 'client_secret_jwt', 'private_key_jwt', 'none'],
+    token_endpoint_auth_signing_alg_values_supported: [...CLIENT_ASSERTION_ALGS, ...CLIENT_SECRET_JWT_ALGS],
+    request_parameter_supported: true,
+    request_object_signing_alg_values_supported: [...REQUEST_OBJECT_SIGNING_ALGS],
+    request_uri_parameter_supported: true,
+    require_signed_request_object: deps.requireSignedRequestObject === true,
+    authorization_details_types_supported: [...(deps.authorizationDetailsTypesSupported ?? [])],
     code_challenge_methods_supported: ['S256'],
     subject_types_supported: ['public'],
     id_token_signing_alg_values_supported: ['ES256'],
+    access_token_signing_alg_values_supported: ['ES256'],
     dpop_signing_alg_values_supported: [...DPOP_SIGNING_ALGS],
   } as const;
 
@@ -1027,7 +1401,9 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
   });
 
   // -- UserInfo --
-  app.get('/oauth/userinfo', async (req, reply) => {
+  // Rate limit bounds are declared inline on the bound endpoints (an object literal with
+  // `config.rateLimit.max`) for static analysis; @fastify/rate-limit enforces them at runtime.
+  app.get('/oauth/userinfo', { config: { rateLimit: { max: bounded.rateLimit.max, timeWindow: bounded.rateLimit.timeWindow } } }, async (req, reply) => {
     const presented = presentedToken(req);
     if (!presented) {
       return reply.status(401).header('www-authenticate', 'Bearer').send({ error: 'invalid_token' });
@@ -1053,17 +1429,25 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
           return reply.status(401).header('www-authenticate', 'DPoP error="invalid_token"').send({ error: 'invalid_token' });
         }
       } catch (err) {
-        if (!(err instanceof OAuthError) || err.code !== 'invalid_dpop_proof') throw err;
-        return reply.status(401).header('www-authenticate', `DPoP error="invalid_dpop_proof", algs="${DPOP_SIGNING_ALGS.join(' ')}"`)
-          .send({ error: 'invalid_dpop_proof', ...(err.description ? { error_description: err.description } : {}) });
+        if (!(err instanceof OAuthError) || (err.code !== 'invalid_dpop_proof' && err.code !== 'use_dpop_nonce')) throw err;
+        if (err.dpopNonce !== undefined) reply.header('dpop-nonce', err.dpopNonce);
+        return reply.status(401).header('www-authenticate', `DPoP error="${err.code}", algs="${DPOP_SIGNING_ALGS.join(' ')}"`)
+          .send({ error: err.code, ...(err.description ? { error_description: err.description } : {}) });
       }
+    }
+
+    // The token must be addressed to the client it was issued to (no `resource`): a token whose audience
+    // is another API is not usable here.
+    const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+    if (typeof payload.client_id !== 'string' || audiences.length !== 1 || audiences[0] !== payload.client_id) {
+      return reply.status(401).header('www-authenticate', `${scheme} error="invalid_token"`).send({ error: 'invalid_token' });
     }
 
     // Verify token is still alive in store (not revoked)
     const jti = payload.jti as string | undefined;
     const stored = jti ? await deps.store.getAccessToken(jti, deps.clock.now()) : null;
     // A client_credentials token represents an application, not an end-user (sub === client_id).
-    if (!stored || payload.sub === payload.client_id) {
+    if (!stored || payload.sub === payload.client_id || !(await clientEnabled(deps, stored.clientId))) {
       return reply.status(401).header('www-authenticate', 'Bearer error="invalid_token"').send({ error: 'invalid_token' });
     }
     const claims = claimsForScope(stored.scope, deps.userClaims?.(stored.subject) ?? null);
@@ -1071,28 +1455,129 @@ export function registerOAuthRoutes(app: FastifyInstance, deps: OAuthDeps): void
   });
 
   // -- RP-initiated logout (OIDC RP-Initiated Logout 1.0 §2) --
-  app.get('/oauth/logout', async (req, reply) => {
+  app.get('/oauth/logout', { config: { rateLimit: { max: bounded.rateLimit.max, timeWindow: bounded.rateLimit.timeWindow } } }, async (req, reply) => {
     const params = new URL(req.url, 'http://localhost').searchParams;
     rejectDuplicates(params);
     const hint = single(params, 'id_token_hint');
-    if (hint !== undefined) {
-      // The hint must be our own ID token (signature, issuer) addressed to a registered client.
-      // Expiry is ignored: RPs commonly present an expired hint.
-      let aud: unknown;
-      try {
-        const payload = await verifyOwnJwt(deps, hint, true);
-        aud = payload.aud;
-      } catch {
-        throw new OAuthError('invalid_request', 'id_token_hint is not a valid ID token');
-      }
-      const audiences = Array.isArray(aud) ? aud : [aud];
-      let registered = false;
-      for (const a of audiences) if (typeof a === 'string' && (await deps.store.getClient(a))) registered = true;
-      if (!registered) throw new OAuthError('invalid_request', 'id_token_hint audience is not a registered client');
+    // A bare GET must never end a session: the request has to carry a hint identifying the session's RP.
+    if (hint === undefined) throw new OAuthError('invalid_request', 'id_token_hint is required');
+    // The hint must be an ID token this server issued (signature, issuer) addressed to enabled clients.
+    // Expiry is ignored: RPs commonly present an expired hint.
+    let payload: Record<string, unknown>;
+    try {
+      payload = await verifyOwnJwt(deps, hint, true);
+    } catch {
+      throw new OAuthError('invalid_request', 'id_token_hint is not a valid ID token');
     }
+    // Access tokens always carry client_id/scope/cnf claims; ID tokens do not. The extra claim
+    // check also rejects pre-upgrade access tokens, whose JOSE header still says typ JWT.
+    if (payload.client_id !== undefined || payload.scope !== undefined || payload.cnf !== undefined
+        || typeof payload.sub !== 'string') {
+      throw new OAuthError('invalid_request', 'id_token_hint is not a valid ID token');
+    }
+    const audienceIds: string[] = [];
+    for (const a of Array.isArray(payload.aud) ? payload.aud : [payload.aud]) {
+      if (typeof a !== 'string' || !(await clientEnabled(deps, a))) {
+        throw new OAuthError('invalid_request', 'id_token_hint audience is not a registered client');
+      }
+      audienceIds.push(a);
+    }
+    const clientId = single(params, 'client_id');
+    if (clientId !== undefined && !audienceIds.includes(clientId)) {
+      throw new OAuthError('invalid_request', 'client_id is not an audience of id_token_hint');
+    }
+    const postLogoutRedirectUri = single(params, 'post_logout_redirect_uri');
+    const state = single(params, 'state');
+
+    // D3: an exact match only against the postLogoutRedirectUris of the hint's
+    // audience client(s) (or the client_id client). No redirect_uris fallback.
+    // Validate shape and registration before ending the session: an error response
+    // is never a redirect and must not terminate the session (RPINIT-2).
+    let redirectTarget: string | undefined;
+    if (postLogoutRedirectUri !== undefined) {
+      const reason = logoutUriError(postLogoutRedirectUri);
+      if (reason !== null) throw new OAuthError('invalid_request', `invalid post_logout_redirect_uri: ${reason}`);
+      const redirectClients = clientId !== undefined ? [clientId] : audienceIds;
+      let registered = false;
+      for (const id of redirectClients) {
+        const client = await deps.store.getClient(id);
+        if (client?.postLogoutRedirectUris?.includes(postLogoutRedirectUri) === true) {
+          registered = true;
+          break;
+        }
+      }
+      if (!registered) throw new OAuthError('invalid_request', 'unregistered post_logout_redirect_uri');
+      const target = new URL(postLogoutRedirectUri);
+      if (state !== undefined) target.searchParams.set('state', state);
+      redirectTarget = target.toString();
+    }
+
+    // D5: resolve the ending session's facts BEFORE endSession terminates it —
+    // conformance endSession deletes the session entry, so sessionId()/authenticate()
+    // return null afterwards. The live session is authoritative over a stale
+    // id_token_hint: a hint may come from an older session while the browser has
+    // since re-authenticated, and tickets 4/5 must notify the session that ends.
+    // Without a live session (RP logout from a different device), fall back to the hint.
+    const liveSid = deps.sessionId?.(req) ?? null;
+    const liveSub = deps.authenticate ? await deps.authenticate(req) : null;
+    const sid = liveSid ?? (typeof payload.sid === 'string' ? payload.sid : null);
+    const sub = liveSub ?? payload.sub;
+    const clients = sid !== null && deps.sessionParticipation !== undefined
+      ? await deps.sessionParticipation.clientsFor(sid)
+      : [];
+
     deps.endSession?.(req, reply);
+    // The notification hook is best-effort: a throwing consumer must not turn a
+    // completed logout into a 500 or skip clearing the ended session's participation.
+    // It is awaited so that cleanup cannot race delivery; each back-channel POST is
+    // bounded (<=5s, parallel), so a slow RP delays the response by at most that
+    // bound and can never change its status.
+    if (deps.onLogout !== undefined) {
+      try {
+        await deps.onLogout({ sid, sub, clients });
+      } catch {
+        // Tickets 4/5 own delivery; logout itself succeeds regardless of hook failure.
+      }
+    }
+    if (sid !== null) await deps.sessionParticipation?.end(sid);
+
+    // Ticket 5 (D2): one front-channel iframe per client that received an ID
+    // token in the ending session AND registered a frontchannel_logout_uri.
+    // The redirect target was validated above, before the session ended, so an
+    // unregistered or malformed URI can never reach this page.
+    if (clients.length > 0) {
+      const records = await Promise.all(clients.map((id) => deps.store.getClient(id)));
+      const frontchannelClients = records.filter(
+        (c): c is ClientRecord => c != null && c.enabled === true
+          && typeof c.frontchannelLogoutUri === 'string' && c.frontchannelLogoutUri !== '',
+      );
+      if (frontchannelClients.length > 0) {
+        const page = buildFrontchannelLogoutPage({
+          issuer: deps.issuer,
+          sid,
+          nonce: deps.random.token(16),
+          clients: frontchannelClients,
+          ...(redirectTarget !== undefined ? { redirectTarget } : {}),
+        });
+        return reply
+          .status(200)
+          .header('content-type', 'text/html; charset=utf-8')
+          .header('cache-control', page.cacheControl)
+          .header('content-security-policy', page.contentSecurityPolicy)
+          .send(page.body);
+      }
+    }
+    if (redirectTarget !== undefined) {
+      return reply.status(302).header('location', redirectTarget).send();
+    }
     return reply.status(200).header('content-type', 'text/plain; charset=utf-8').send('logged out');
   });
+}
+
+/** True while the client exists and is enabled. Read per request; never cached. */
+async function clientEnabled(deps: OAuthDeps, clientId: string): Promise<boolean> {
+  const client = await deps.store.getClient(clientId);
+  return client != null && client.enabled === true;
 }
 
 /**
@@ -1108,6 +1593,7 @@ async function verifyAccessJwt(deps: OAuthDeps, token: string): Promise<Record<s
     const result = await jwtVerify(token, key, {
       issuer: deps.issuer,
       algorithms: ['ES256'],
+      typ: ACCESS_TOKEN_TYP, // an ID token (typ JWT) is never an access token
       currentDate: new Date(deps.clock.now() * 1000),
     });
     return result.payload as Record<string, unknown>;
@@ -1115,7 +1601,7 @@ async function verifyAccessJwt(deps: OAuthDeps, token: string): Promise<Record<s
     return null;
   }
 }
-/** Verify a JWT this server signed (signature and issuer). `ignoreExpiry` is for id_token_hint only. */
+/** Verify an ID token this server signed (signature, issuer, `typ` JWT). `ignoreExpiry` is for id_token_hint only. */
 async function verifyOwnJwt(deps: OAuthDeps, token: string, ignoreExpiry: boolean): Promise<Record<string, unknown>> {
   const jwks = await deps.signer.publicJwks();
   const { jwtVerify, importJWK } = await import('jose');
@@ -1123,6 +1609,7 @@ async function verifyOwnJwt(deps: OAuthDeps, token: string, ignoreExpiry: boolea
   const result = await jwtVerify(token, key, {
     issuer: deps.issuer,
     algorithms: ['ES256'],
+    typ: 'JWT', // an access token (typ at+jwt) is never an ID token
     currentDate: ignoreExpiry ? new Date(0) : new Date(deps.clock.now() * 1000),
   });
   return result.payload as Record<string, unknown>;

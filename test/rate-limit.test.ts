@@ -1,18 +1,23 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
 import { exportPKCS8, generateKeyPair } from 'jose';
 import { hashClientSecret } from '../src/client-auth.js';
 import type { Clock } from '../src/ports.js';
+import { consentAll } from '../src/oauth.js';
 import { cryptoRandom } from '../src/runtime.js';
-import { buildServer } from '../src/server.js';
 import { createJoseSigner } from '../src/signer.js';
 import { SqliteStore } from '../src/sqlite-store.js';
+import { buildServer } from '../src/server.js';
 
 const ISSUER = 'http://localhost:8080';
+const CB = 'https://app.example/cb';
 const GOOD = 's3cret-value-long-enough';
 const LIMIT = { maxFailures: 3, windowSeconds: 60 };
+const authKey = (id: string) => `cauth:${createHash('sha256').update(id).digest('base64url')}`;
 
-async function setup(store?: SqliteStore, state = { v: 1_000_000 }) {
+/** Setup for the RFC 9700 invalid-client lockout tests (§4.2). */
+async function clientSetup(store?: SqliteStore, state = { v: 1_000_000 }) {
   const key = await generateKeyPair('ES256', { extractable: true });
   const signer = await createJoseSigner(await exportPKCS8(key.privateKey), 'k1');
   const s = store ?? new SqliteStore(':memory:');
@@ -30,46 +35,68 @@ async function setup(store?: SqliteStore, state = { v: 1_000_000 }) {
   return { store: s, server, state, token, signer, clock };
 }
 
+/** Setup for the main-line per-source /userinfo and /logout request throttle tests. */
+async function setup(opts: { rateLimit?: boolean | number } = {}) {
+  const pair = await generateKeyPair('ES256', { extractable: true });
+  const signer = await createJoseSigner(await exportPKCS8(pair.privateKey), 'k1');
+  const store = new SqliteStore(':memory:');
+  await store.init();
+  await store.saveClient({
+    clientId: 'conf', clientSecretHash: await hashClientSecret('confidential-client-secret-value'), redirectUris: [CB],
+    grantTypes: ['authorization_code'], scopes: ['openid'], enabled: true,
+  });
+  const server = buildServer({
+    store, signer, clock: { now: () => 1_700_000_000 }, random: cryptoRandom, issuer: ISSUER,
+    authenticate: async () => 'alice', consent: consentAll('alice'),
+    rateLimit: opts.rateLimit,
+  });
+  return { server };
+}
+
+const userinfo = (s: Awaited<ReturnType<typeof setup>>, address = '198.51.100.10') =>
+  s.server.inject({ method: 'GET', url: '/oauth/userinfo', headers: { authorization: 'Bearer not-a-token' }, remoteAddress: address });
+
+// --- RFC 9700 invalid-client lockout -------------------------------------------------------
+
 test('store window counter: counts, keeps window end, expires and restarts', async () => {
   const s = new SqliteStore(':memory:'); await s.init();
-  assert.equal(await s.rateLimitCount('k', 100), 0);
-  assert.equal(await s.rateLimitHit('k', 60, 100), 1);
-  assert.equal(await s.rateLimitHit('k', 60, 130), 2); // does not extend the window
-  assert.equal(await s.rateLimitCount('k', 159), 2);
-  assert.equal(await s.rateLimitCount('k', 160), 0); // window ended at 160
-  assert.equal(await s.rateLimitHit('k', 60, 160), 1);
-  assert.equal(await s.rateLimitCount('other', 160), 0);
+  await s.recordWindowHit('k', 60, 100);
+  assert.equal((await s.peekWindow('k', 100))?.count, 1);
+  assert.equal((await s.peekWindow('k', 130))?.count, 1); // does not extend the window
+  assert.equal((await s.peekWindow('k', 159))?.count, 1);
+  assert.equal(await s.peekWindow('k', 160), null); // window ended at 160
+  await s.recordWindowHit('k', 60, 160);
+  assert.equal((await s.peekWindow('k', 160))?.count, 1);
+  assert.equal(await s.peekWindow('other', 160), null);
   await s.close();
 });
 
 test('repeated invalid_client locks out that client with 429 + Retry-After, even for correct credentials', async () => {
-  const c = await setup();
+  const c = await clientSetup();
   for (let i = 0; i < LIMIT.maxFailures; i++) assert.equal((await c.token('a', 'wrong')).statusCode, 401);
   const locked = await c.token('a', GOOD);
   assert.equal(locked.statusCode, 429);
   assert.equal(locked.headers['retry-after'], String(LIMIT.windowSeconds));
   assert.equal(locked.json().error, 'temporarily_unavailable');
-  // another client is unaffected
-  assert.equal((await c.token('b', GOOD)).statusCode, 200);
-  // lockout lifts once the window elapses
-  c.state.v += LIMIT.windowSeconds;
+  assert.equal((await c.token('b', GOOD)).statusCode, 200); // another client is unaffected
+  c.state.v += LIMIT.windowSeconds; // lockout lifts once the window elapses
   assert.equal((await c.token('a', GOOD)).statusCode, 200);
 });
 
 test('successful authentications are not counted', async () => {
-  const c = await setup();
+  const c = await clientSetup();
   for (let i = 0; i < LIMIT.maxFailures * 3; i++) assert.equal((await c.token('a', GOOD)).statusCode, 200);
-  assert.equal(await c.store.rateLimitCount(`cauth:${(await import('node:crypto')).createHash('sha256').update('a').digest('base64url')}`, c.state.v), 0);
+  assert.equal(await c.store.peekWindow(authKey('a'), c.state.v), null);
 });
 
 test('unknown client ids are limited too, so existence is not probeable by volume', async () => {
-  const c = await setup();
+  const c = await clientSetup();
   for (let i = 0; i < LIMIT.maxFailures; i++) assert.equal((await c.token('ghost', 'x')).statusCode, 401);
   assert.equal((await c.token('ghost', 'x')).statusCode, 429);
 });
 
 test('limit is store-backed: a second server instance on the same database sees the lockout', async () => {
-  const c1 = await setup();
+  const c1 = await clientSetup();
   for (let i = 0; i < LIMIT.maxFailures; i++) await c1.token('a', 'wrong');
   const second = buildServer({ store: c1.store, signer: c1.signer, clock: c1.clock, random: cryptoRandom, issuer: ISSUER, clientAuthLimit: LIMIT });
   const res = await second.inject({
@@ -80,10 +107,10 @@ test('limit is store-backed: a second server instance on the same database sees 
 });
 
 test('Basic-header credentials are keyed to the same client counter', async () => {
-  const c = await setup();
+  const c = await clientSetup();
   const basic = (id: string, secret: string) => c.server.inject({
     method: 'POST', url: '/oauth/token',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: `Basic ${Buffer.from(`${id}:${secret}`).toString('base64')}` },
+    headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: 'Basic ' + Buffer.from(id + ':' + secret).toString('base64') },
     payload: 'grant_type=client_credentials',
   });
   for (let i = 0; i < LIMIT.maxFailures; i++) assert.equal((await basic('a', 'wrong')).statusCode, 401);
@@ -91,10 +118,46 @@ test('Basic-header credentials are keyed to the same client counter', async () =
 });
 
 test('authorize redirects carry no-referrer and no-store (RFC 9700 §4.2.4)', async () => {
-  const c = await setup();
+  const c = await clientSetup();
   await c.store.saveClient({ clientId: 'web', clientSecretHash: null, redirectUris: ['https://app.example/cb'], grantTypes: ['authorization_code'], scopes: ['read'], enabled: true });
   const res = await c.server.inject({ method: 'GET', url: '/oauth/authorize?client_id=web&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&response_type=token&state=s' });
   assert.equal(res.statusCode, 302);
   assert.equal(res.headers['referrer-policy'], 'no-referrer');
   assert.equal(res.headers['cache-control'], 'no-store');
+});
+
+// --- Main-line per-source request throttle -------------------------------------------------
+
+test('userinfo is refused with 429 after the configured number of requests from one source', async () => {
+  const s = await setup({ rateLimit: 3 });
+  for (let i = 0; i < 3; i += 1) assert.equal((await userinfo(s)).statusCode, 401);
+  const refused = await userinfo(s);
+  assert.equal(refused.statusCode, 429);
+  assert.equal((refused.json() as { error: string }).error, 'temporarily_unavailable');
+  assert.equal((await userinfo(s, '198.51.100.11')).statusCode, 401); // a different source has its own budget
+});
+
+test('logout is bounded independently of userinfo', async () => {
+  const s = await setup({ rateLimit: 3 });
+  for (let i = 0; i < 3; i += 1) assert.equal((await userinfo(s)).statusCode, 401);
+  const logout = await s.server.inject({ method: 'GET', url: '/oauth/logout', remoteAddress: '198.51.100.10' });
+  assert.equal(logout.statusCode, 400); // no hint: the hardening rejects it
+  for (let i = 0; i < 3; i += 1) {
+    await s.server.inject({ method: 'GET', url: '/oauth/logout', remoteAddress: '198.51.100.10' });
+  }
+  const refused = await s.server.inject({ method: 'GET', url: '/oauth/logout', remoteAddress: '198.51.100.10' });
+  assert.equal(refused.statusCode, 429);
+  assert.equal((refused.json() as { error: string }).error, 'temporarily_unavailable');
+  for (let i = 0; i < 8; i += 1) {
+    assert.equal((await s.server.inject({ method: 'GET', url: '/health' })).statusCode, 200);
+  }
+});
+
+test('unbounded routes and the disabled limiter are never refused', async () => {
+  const unbounded = await setup({ rateLimit: 3 });
+  for (let i = 0; i < 8; i += 1) {
+    assert.equal((await unbounded.server.inject({ method: 'GET', url: '/.well-known/openid-configuration' })).statusCode, 200);
+  }
+  const disabled = await setup({ rateLimit: false });
+  for (let i = 0; i < 8; i += 1) assert.equal((await userinfo(disabled)).statusCode, 401);
 });

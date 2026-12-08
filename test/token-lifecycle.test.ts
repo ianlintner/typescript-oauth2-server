@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import type { FastifyInstance } from 'fastify';
-import { exportPKCS8, generateKeyPair, decodeJwt } from 'jose';
+import { exportPKCS8, generateKeyPair, decodeJwt, decodeProtectedHeader } from 'jose';
 import { hashClientSecret } from '../src/client-auth.js';
 import type { ClientRecord, Clock } from '../src/ports.js';
 import { cryptoRandom } from '../src/runtime.js';
 import { createJoseSigner } from '../src/signer.js';
+import { refreshTokenId } from '../src/token-digest.js';
 import { SqliteStore } from '../src/sqlite-store.js';
+import { consentAll } from '../src/oauth.js';
 import { buildServer } from '../src/server.js';
 
 const ISSUER = 'http://localhost:8080';
@@ -39,15 +41,16 @@ async function setup(opts: { user?: string | null; refreshTokenTtl?: number } = 
     enabled: true,
   };
   await store.saveClient({ ...base, clientId: 'pub', clientSecretHash: null });
-  await store.saveClient({ ...base, clientId: 'conf', clientSecretHash: await hashClientSecret(SECRET) });
+  await store.saveClient({ ...base, clientId: 'conf', clientSecretHash: await hashClientSecret(SECRET), resources: ['https://api.example'] });
   // Internal RS (resource server) for introspection
+  await store.saveClient({ ...base, clientId: 'norc', clientSecretHash: await hashClientSecret('norc-secret') });
   await store.saveClient({ ...base, clientId: 'rs-1', clientSecretHash: await hashClientSecret('rs-secret'), grantTypes: [] });
   let now = 1_000_000;
   const clock: Clock = { now: () => now };
   const user = opts.user === undefined ? 'user-1' : opts.user;
   const server = buildServer({
     store, signer, clock, random: cryptoRandom, issuer: ISSUER,
-    authenticate: async () => user,
+    authenticate: async () => user, consent: consentAll(user),
     refreshTokenTtl: opts.refreshTokenTtl ?? 86_400,
   });
   return { server, store, signer, advance: (s: number) => { now += s; } };
@@ -236,6 +239,49 @@ test('refresh_token rotation replay revokes the token family', async () => {
   });
   assert.equal(killed.statusCode, 400);
   assert.equal(killed.json().error, 'invalid_grant');
+  await done(s);
+});
+
+async function rotate(s: Awaited<ReturnType<typeof setup>>, rt: string) {
+  return token(s.server, { grant_type: 'refresh_token', refresh_token: rt, client_id: 'conf', client_secret: SECRET });
+}
+
+async function chain(s: Awaited<ReturnType<typeof setup>>, rotations: number): Promise<string[]> {
+  const first = await exchangeCode(s.server, { client_id: 'conf', scope: 'read' }, { client_id: 'conf', client_secret: SECRET });
+  const rts: string[] = [first.json().refresh_token];
+  for (let i = 0; i < rotations; i++) {
+    const res = await rotate(s, rts[i]!);
+    assert.equal(res.statusCode, 200);
+    rts.push(res.json().refresh_token);
+  }
+  return rts;
+}
+
+test('refresh replay after four rotations still revokes the live family', async () => {
+  for (let replayIdx = 0; replayIdx < 4; replayIdx++) {
+    const s = await setup();
+    const rts = await chain(s, 4);
+    const replay = await rotate(s, rts[replayIdx]!);
+    assert.equal(replay.statusCode, 400);
+    assert.equal(replay.json().error, 'invalid_grant');
+    const live = await rotate(s, rts[4]!);
+    assert.equal(live.statusCode, 400);
+    assert.equal(live.json().error, 'invalid_grant');
+    await done(s);
+  }
+});
+
+test('linear rotation never flags a replay', async () => {
+  const s = await setup();
+  const rts = await chain(s, 3); // rt1..rt4, every rotation accepted
+  assert.equal(rts.length, 4);
+  // Nothing was revoked by rotating: the newest token is still redeemable via lookup.
+  assert.ok(await s.store.getRefreshToken(refreshTokenId(rts[3]!), 1_000_000));
+  assert.equal((await rotate(s, rts[0]!)).statusCode, 400);
+  const afterFirst = await rotate(s, rts[3]!);
+  assert.equal(afterFirst.statusCode, 400);
+  assert.equal((await rotate(s, rts[1]!)).statusCode, 400);
+  assert.equal((await rotate(s, rts[3]!)).statusCode, 400);
   await done(s);
 });
 
@@ -639,5 +685,275 @@ test('revoking an access token with a wrong refresh_token hint still revokes it'
   await revoke(s.server, at, 'refresh_token', { client_id: 'conf', client_secret: SECRET });
   const res = await introspect(s.server, at, 'access_token', { client_id: 'conf', client_secret: SECRET });
   assert.equal(res.json().active, false);
+  await done(s);
+});
+
+// -- Token typing and resource indicators --
+
+test('access tokens carry typ at+jwt and ID tokens carry typ JWT', async () => {
+  const s = await setup();
+  const body = (await exchangeCode(s.server, { scope: 'openid' })).json();
+  assert.equal(decodeProtectedHeader(body.access_token).typ, 'at+jwt');
+  assert.equal(decodeProtectedHeader(body.id_token).typ, 'JWT');
+  await done(s);
+});
+
+test('userinfo rejects an ID token presented as a bearer token', async () => {
+  const s = await setup();
+  const body = (await exchangeCode(s.server, { scope: 'openid' })).json();
+  const ui = await s.server.inject({ method: 'GET', url: '/oauth/userinfo', headers: { authorization: `Bearer ${body.id_token}` } });
+  assert.equal(ui.statusCode, 401);
+  assert.equal(ui.json().error, 'invalid_token');
+  await done(s);
+});
+
+test('resource parameter sets the access-token audience', async () => {
+  const s = await setup();
+  const ok = await token(s.server, { grant_type: 'client_credentials', client_id: 'conf', client_secret: SECRET, scope: 'read', resource: 'https://api.example' });
+  assert.equal(ok.statusCode, 200);
+  assert.equal(decodeJwt(ok.json().access_token).aud, 'https://api.example');
+  assert.equal(decodeJwt(ok.json().access_token).client_id, 'conf');
+
+  const none = await token(s.server, { grant_type: 'client_credentials', client_id: 'conf', client_secret: SECRET, scope: 'read' });
+  assert.equal(decodeJwt(none.json().access_token).aud, 'conf');
+
+  const bad = await token(s.server, { grant_type: 'client_credentials', client_id: 'conf', client_secret: SECRET, scope: 'read', resource: 'https://other.example' });
+  assert.equal(bad.statusCode, 400);
+  assert.equal(bad.json().error, 'invalid_target');
+  await done(s);
+});
+
+test('resource is refused for a client with no registered resources, and before the code is consumed', async () => {
+  const s = await setup();
+  const res = await token(s.server, { grant_type: 'client_credentials', client_id: 'norc', client_secret: 'norc-secret', scope: 'read', resource: 'https://api.example' });
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.json().error, 'invalid_target');
+
+  const authz = await s.server.inject({
+    method: 'GET',
+    url: `/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: 'conf', redirect_uri: CB, code_challenge: CHALLENGE, code_challenge_method: 'S256', scope: 'read' })}`,
+  });
+  const code = new URL(authz.headers.location as string).searchParams.get('code')!;
+  const form = { grant_type: 'authorization_code', code, redirect_uri: CB, client_id: 'conf', client_secret: SECRET, code_verifier: VERIFIER };
+  const refused = await token(s.server, { ...form, resource: 'https://other.example' });
+  assert.equal(refused.statusCode, 400);
+  assert.equal(refused.json().error, 'invalid_target');
+  // The refusal did not burn the code.
+  const retry = await token(s.server, { ...form, resource: 'https://api.example' });
+  assert.equal(retry.statusCode, 200);
+  assert.equal(decodeJwt(retry.json().access_token).aud, 'https://api.example');
+  await done(s);
+});
+
+test('refresh carries the resource audience forward', async () => {
+  const s = await setup();
+  const first = (await exchangeCode(s.server, { client_id: 'conf', scope: 'read' }, { client_secret: SECRET, resource: 'https://api.example' })).json();
+  assert.equal(decodeJwt(first.access_token).aud, 'https://api.example');
+
+  const refreshed = await token(s.server, { grant_type: 'refresh_token', client_id: 'conf', client_secret: SECRET, refresh_token: first.refresh_token });
+  assert.equal(refreshed.statusCode, 200);
+  assert.equal(decodeJwt(refreshed.json().access_token).aud, 'https://api.example');
+  assert.equal(decodeProtectedHeader(refreshed.json().access_token).typ, 'at+jwt');
+
+  // The resource cannot be changed on refresh, even to another allowed value, and the refusal does not burn the token.
+  const changed = await token(s.server, { grant_type: 'refresh_token', client_id: 'conf', client_secret: SECRET, refresh_token: refreshed.json().refresh_token, resource: 'https://other.example' });
+  assert.equal(changed.statusCode, 400);
+  assert.equal(changed.json().error, 'invalid_target');
+  const again = await token(s.server, { grant_type: 'refresh_token', client_id: 'conf', client_secret: SECRET, refresh_token: refreshed.json().refresh_token, resource: 'https://api.example' });
+  assert.equal(again.statusCode, 200);
+  assert.equal(decodeJwt(again.json().access_token).aud, 'https://api.example');
+  await done(s);
+});
+
+test('refresh of a token issued without a resource keeps aud = client id and rejects a new resource', async () => {
+  const s = await setup();
+  const first = (await exchangeCode(s.server, { client_id: 'conf', scope: 'read' }, { client_secret: SECRET })).json();
+  const widened = await token(s.server, { grant_type: 'refresh_token', client_id: 'conf', client_secret: SECRET, refresh_token: first.refresh_token, resource: 'https://api.example' });
+  assert.equal(widened.statusCode, 400);
+  assert.equal(widened.json().error, 'invalid_target');
+  const plain = await token(s.server, { grant_type: 'refresh_token', client_id: 'conf', client_secret: SECRET, refresh_token: first.refresh_token });
+  assert.equal(decodeJwt(plain.json().access_token).aud, 'conf');
+  await done(s);
+});
+
+test('refresh revalidates the resource against the client allow-list', async () => {
+  for (const repeat of [false, true]) {
+    const s = await setup();
+    const first = (await exchangeCode(s.server, { client_id: 'conf', scope: 'read' }, { client_secret: SECRET, resource: 'https://api.example' })).json();
+    const c = (await s.store.getClient('conf'))!;
+    await s.store.saveClient({ ...c, resources: [] });
+    const res = await token(s.server, {
+      grant_type: 'refresh_token', client_id: 'conf', client_secret: SECRET, refresh_token: first.refresh_token,
+      ...(repeat ? { resource: 'https://api.example' } : {}),
+    });
+    assert.equal(res.statusCode, 400);
+    assert.equal(res.json().error, 'invalid_target');
+    await done(s);
+  }
+});
+
+test('userinfo rejects an access token addressed to another API', async () => {
+  const s = await setup();
+  const body = (await exchangeCode(s.server, { client_id: 'conf', scope: 'openid' }, { client_secret: SECRET, resource: 'https://api.example' })).json();
+  assert.equal(decodeJwt(body.access_token).aud, 'https://api.example');
+  const ui = await s.server.inject({ method: 'GET', url: '/oauth/userinfo', headers: { authorization: `Bearer ${body.access_token}` } });
+  assert.equal(ui.statusCode, 401);
+  assert.equal(ui.json().error, 'invalid_token');
+  const plain = (await exchangeCode(s.server, { client_id: 'conf', scope: 'openid' }, { client_secret: SECRET })).json();
+  const ok = await s.server.inject({ method: 'GET', url: '/oauth/userinfo', headers: { authorization: `Bearer ${plain.access_token}` } });
+  assert.equal(ok.statusCode, 200);
+  await done(s);
+});
+
+test('discovery advertises access token signing algorithms', async () => {
+  const s = await setup();
+  const doc = (await s.server.inject({ method: 'GET', url: '/.well-known/openid-configuration' })).json();
+  assert.deepEqual(doc.access_token_signing_alg_values_supported, ['ES256']);
+  await done(s);
+});
+
+// -- Grant cascade --
+
+async function authorizeCode(server: FastifyInstance, clientId: string): Promise<string> {
+  const q = new URLSearchParams({
+    response_type: 'code', client_id: clientId, redirect_uri: CB, scope: 'read',
+    code_challenge: CHALLENGE, code_challenge_method: 'S256', state: 'st-1',
+  });
+  const res = await server.inject({ method: 'GET', url: `/oauth/authorize?${q.toString()}` });
+  assert.equal(res.statusCode, 302);
+  return new URL(res.headers.location as string).searchParams.get('code')!;
+}
+
+function redeemCode(server: FastifyInstance, code: string) {
+  return token(server, {
+    grant_type: 'authorization_code', code, redirect_uri: CB, code_verifier: VERIFIER,
+    client_id: 'conf', client_secret: SECRET,
+  });
+}
+
+const confAuth = { client_id: 'conf', client_secret: SECRET };
+
+async function accessTokenState(s: Awaited<ReturnType<typeof setup>>, at: string) {
+  const ui = await s.server.inject({ method: 'GET', url: '/oauth/userinfo', headers: { authorization: `Bearer ${at}` } });
+  const intro = await introspect(s.server, at, 'access_token', confAuth);
+  return { userinfo: ui.statusCode, active: intro.json().active as boolean };
+}
+
+test('authorization code replay revokes the tokens issued from it', async () => {
+  const s = await setup();
+  const code = await authorizeCode(s.server, 'conf');
+  const first = await redeemCode(s.server, code);
+  assert.equal(first.statusCode, 200);
+  assert.deepEqual(await accessTokenState(s, first.json().access_token), { userinfo: 200, active: true });
+
+  const again = await redeemCode(s.server, code);
+  assert.equal(again.statusCode, 400);
+  assert.equal(again.json().error, 'invalid_grant');
+
+  assert.deepEqual(await accessTokenState(s, first.json().access_token), { userinfo: 401, active: false });
+  const rot = await token(s.server, { grant_type: 'refresh_token', refresh_token: first.json().refresh_token, ...confAuth });
+  assert.equal(rot.statusCode, 400);
+  assert.equal(rot.json().error, 'invalid_grant');
+  await done(s);
+});
+
+test('authorization code replay leaves other grants of the same user untouched', async () => {
+  const s = await setup();
+  const one = await redeemCode(s.server, await authorizeCode(s.server, 'conf'));
+  const code2 = await authorizeCode(s.server, 'conf');
+  assert.equal((await redeemCode(s.server, code2)).statusCode, 200);
+  assert.equal((await redeemCode(s.server, code2)).statusCode, 400);
+  assert.deepEqual(await accessTokenState(s, one.json().access_token), { userinfo: 200, active: true });
+  assert.equal((await token(s.server, { grant_type: 'refresh_token', refresh_token: one.json().refresh_token, ...confAuth })).statusCode, 200);
+  await done(s);
+});
+
+test('refresh replay revokes access tokens issued from the family', async () => {
+  const s = await setup();
+  const first = await exchangeCode(s.server, { client_id: 'conf', scope: 'read' }, confAuth);
+  const rt1 = first.json().refresh_token;
+  const rot = await token(s.server, { grant_type: 'refresh_token', refresh_token: rt1, ...confAuth });
+  assert.equal(rot.statusCode, 200);
+  const at2 = rot.json().access_token;
+  assert.deepEqual(await accessTokenState(s, at2), { userinfo: 200, active: true });
+
+  const replay = await token(s.server, { grant_type: 'refresh_token', refresh_token: rt1, ...confAuth });
+  assert.equal(replay.statusCode, 400);
+  assert.deepEqual(await accessTokenState(s, at2), { userinfo: 401, active: false });
+  assert.deepEqual(await accessTokenState(s, first.json().access_token), { userinfo: 401, active: false });
+  await done(s);
+});
+
+test('revoking a refresh token revokes its access tokens', async () => {
+  const s = await setup();
+  const first = await exchangeCode(s.server, { client_id: 'conf', scope: 'read' }, confAuth);
+  const { access_token: at, refresh_token: rt } = first.json();
+  const res = await revoke(s.server, rt, 'refresh_token', confAuth);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body, '');
+  assert.deepEqual(await accessTokenState(s, at), { userinfo: 401, active: false });
+  await done(s);
+});
+
+test('revoking a refresh token with another client is a no-op that still answers 200', async () => {
+  const s = await setup();
+  const first = await exchangeCode(s.server, { client_id: 'conf', scope: 'read' }, confAuth);
+  await s.store.saveClient({
+    clientId: 'other', clientSecretHash: await hashClientSecret('other-secret'), redirectUris: [CB],
+    grantTypes: ['authorization_code', 'refresh_token'], scopes: ['read'], enabled: true,
+  });
+  const res = await revoke(s.server, first.json().refresh_token, 'refresh_token', { client_id: 'other', client_secret: 'other-secret' });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(await accessTokenState(s, first.json().access_token), { userinfo: 200, active: true });
+  await done(s);
+});
+
+test('concurrent authorization code redemption leaves no live token from a replayed code', async () => {
+  const s = await setup();
+  const code = await authorizeCode(s.server, 'conf');
+  const results = await Promise.all([redeemCode(s.server, code), redeemCode(s.server, code), redeemCode(s.server, code)]);
+  for (const r of results) {
+    if (r.statusCode !== 200) continue;
+    assert.deepEqual(await accessTokenState(s, r.json().access_token), { userinfo: 401, active: false });
+    const rot = await token(s.server, { grant_type: 'refresh_token', refresh_token: r.json().refresh_token, ...confAuth });
+    assert.equal(rot.statusCode, 400);
+  }
+  await done(s);
+});
+
+test('wrong-client authorization code replay does not revoke the issuing client tokens', async () => {
+  const s = await setup();
+  const otherSecret = 'another-confidential-secret-value';
+  await s.store.saveClient({
+    clientId: 'conf-2', clientSecretHash: await hashClientSecret(otherSecret),
+    redirectUris: [CB], grantTypes: ['authorization_code', 'refresh_token'],
+    scopes: ['openid', 'read', 'write'], enabled: true,
+  });
+  const code = await authorizeCode(s.server, 'conf');
+  const first = await redeemCode(s.server, code);
+  assert.equal(first.statusCode, 200);
+  assert.deepEqual(await accessTokenState(s, first.json().access_token), { userinfo: 200, active: true });
+
+  const wrongClient = await token(s.server, {
+    grant_type: 'authorization_code', code, redirect_uri: CB, code_verifier: VERIFIER,
+    client_id: 'conf-2', client_secret: otherSecret,
+  });
+  assert.equal(wrongClient.statusCode, 400);
+  assert.deepEqual(await accessTokenState(s, first.json().access_token), { userinfo: 200, active: true });
+  await done(s);
+});
+
+test('concurrent refresh rotation leaves no live token once the grant is revoked', async () => {
+  const s = await setup();
+  const first = await exchangeCode(s.server, { client_id: 'conf', scope: 'read' }, confAuth);
+  const rt = first.json().refresh_token;
+  const results = await Promise.all([1, 2, 3].map(() => token(s.server, { grant_type: 'refresh_token', refresh_token: rt, ...confAuth })));
+  assert.ok(results.some((r) => r.statusCode === 400));
+  for (const r of results) {
+    if (r.statusCode !== 200) continue;
+    assert.deepEqual(await accessTokenState(s, r.json().access_token), { userinfo: 401, active: false });
+    const rot = await token(s.server, { grant_type: 'refresh_token', refresh_token: r.json().refresh_token, ...confAuth });
+    assert.equal(rot.statusCode, 400);
+  }
   await done(s);
 });

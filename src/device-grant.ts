@@ -1,14 +1,17 @@
-import { createHash, randomInt } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { importJWK, type JWK } from 'jose';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { OAuthError } from './errors.js';
-import { redirectUriMatches } from './redirect-uri.js';
-import { hashClientSecret, verifyClientSecret } from './client-auth.js';
-import type { ClientRecord } from './ports.js';
+import { CHALLENGE_RE } from './oauth.js';
+import { parseAuthorizationDetails } from './jar-rar.js';
+import { logoutUriError, redirectUriMatches } from './redirect-uri.js';
+import { hashClientSecret, sealClientHmacSecret, verifyClientSecret } from './client-auth.js';
+import type { ClientRecord, Store } from './ports.js';
+import { creationKey, resolveThrottle, tooManyRequests, type ThrottleConfig } from './throttle.js';
 // Reuse the core module's shared helpers and client auth so slice semantics stay identical.
 import {
   authenticateClient, bearerToken, rejectDuplicates, safeEqual, single,
-  type OAuthDeps, JWT_BEARER_GRANT_TYPE,
+  type ConsentHook, type OAuthDeps, JWT_BEARER_GRANT_TYPE,
 } from './oauth.js';
 
 export const DEVICE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code';
@@ -69,16 +72,128 @@ export interface ExtDeps {
   random: OAuthDeps['random'];
   clock: OAuthDeps['clock'];
   issuer: OAuthDeps['issuer'];
+  /** Server key-encryption key for newly registered client_secret_jwt clients. */
+  hmacKey?: OAuthDeps['hmacKey'] | undefined;
   /** Device verification UI; when set, POST /oauth/device/verify approves/denies a code. */
   deviceLoginPath?: string | undefined;
   authenticate?: ((req: FastifyRequest) => Promise<string | null>) | undefined;
+  /**
+   * Decision policy for device approval, with the same shape as the authorization
+   * endpoint's consent hook (extended with the pending request's scope). When it
+   * returns false the device receives `access_denied`. Defaults to allowing when
+   * unset, since device verification already requires an explicit user POST.
+   */
+  deviceConsent?: ConsentHook | undefined;
+  /**
+   * Key for signing the device-verification anti-forgery value. Derive from the
+   * operator's session secret. The single-use record is held in process memory,
+   * so GET and POST for one approval must reach the same instance; supplying a
+   * shared key does not remove that requirement.
+   */
+  deviceApprovalKey?: Buffer | string | undefined;
   /** Whether dynamic client registration (RFC 7591) is enabled. Defaults off. */
   dynamicRegistration?: boolean | undefined;
+  /** Bounds on failed client authentication and anonymous record creation. Defaults apply; `false` disables. */
+  throttle?: Partial<ThrottleConfig> | false | undefined;
   /** Allow-lists and optional initial access token for dynamic registration. */
   registrationPolicy?: RegistrationPolicy | undefined;
+  authorizationDetailsTypesSupported?: OAuthDeps['authorizationDetailsTypesSupported'] | undefined;
+}
+
+/**
+ * Bound anonymous growth of device codes and pushed requests: a per-source creation rate, plus caps on
+ * unexpired records per client and overall. The cap check and the insert share one transaction.
+ */
+async function admitRecord(
+  deps: ExtDeps, req: FastifyRequest, kind: 'par' | 'device', clientId: string, save: (store: Store) => Promise<void>,
+): Promise<void> {
+  const limits = resolveThrottle(deps);
+  if (!limits) return save(deps.store);
+  const now = deps.clock.now();
+  const hit = await deps.store.recordWindowHit(creationKey(kind, req), limits.windowSeconds, now);
+  if (hit.count > limits.maxCreationsPerSource) throw tooManyRequests(hit.resetAt, now);
+  await deps.store.transaction(async (tx) => {
+    if (await tx.countLiveRecords(kind, now, clientId) >= limits.maxLiveRecordsPerClient
+      || await tx.countLiveRecords(kind, now) >= limits.maxLiveRecords) {
+      throw tooManyRequests(now + limits.windowSeconds, now);
+    }
+    await save(tx);
+  });
 }
 
 const sha256 = (value: string): string => createHash('sha256').update(value).digest('hex');
+
+const escapeHtml = (value: string): string => value.replace(/[&<>"']/g,
+  (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
+
+/**
+ * Tagged template for HTML responses: every interpolation is escaped at the point
+ * of insertion, so request-derived values cannot become markup. `SafeHtml` wraps
+ * pre-escaped fragments (only `html()` unwraps them) and nested `html` results.
+ */
+class SafeHtml {
+  constructor(readonly value: string) {}
+  toString(): string { return this.value; }
+}
+const trustedHtml = (value: string): SafeHtml => new SafeHtml(value);
+const html = (strings: TemplateStringsArray, ...values: (string | number | SafeHtml)[]): SafeHtml =>
+  new SafeHtml(strings.reduce((out, part, i) => out + part +
+    (i < values.length
+      ? values[i] instanceof SafeHtml ? values[i].value : escapeHtml(String(values[i]))
+      : ''), ''));
+
+/** Device approval CSRF state: single-use, bound to the shown code and authenticated subject. */
+const CSRF_TTL_SECONDS = 600;
+/** Hard cap on in-process single-use verification states, bounded per server instance. */
+const CSRF_MAX_ENTRIES = 10_000;
+
+type CsrfState = { nonce: string; userCode: string; subject: string; expiresAt: number };
+type CsrfStore = Map<string, CsrfState>;
+
+function csrfDigest(key: Buffer | string, nonce: string, userCode: string, subject: string, expiresAt: number): string {
+  return createHmac('sha256', key)
+    .update(`${nonce}|${normalizeUserCode(userCode)}|${subject}|${expiresAt}`)
+    .digest('hex');
+}
+
+/**
+ * Mint a signed value carrying the normalised user code, subject and expiry. Only
+ * a hash of the value and its nonce state are retained in-process; the signature
+ * prevents forgery and the map entry enforces single use.
+ */
+function issueCsrf(
+  key: Buffer | string, csrf: CsrfStore, now: number, userCode: string, subject: string,
+): string {
+  const nonce = randomBytes(24).toString('hex');
+  const expiresAt = now + CSRF_TTL_SECONDS;
+  const digest = csrfDigest(key, nonce, userCode, subject, expiresAt);
+  csrf.set(sha256(digest), { nonce, userCode, subject, expiresAt });
+  for (const [hash, state] of csrf) if (state.expiresAt <= now) csrf.delete(hash);
+  // Map iteration is insertion order: evict the oldest states first when a page
+  // flood outpaces expiry, so memory is bounded even without a clock advance.
+  while (csrf.size > CSRF_MAX_ENTRIES) {
+    const oldest = csrf.keys().next();
+    if (oldest.done) break;
+    csrf.delete(oldest.value);
+  }
+  return digest;
+}
+
+function verifyCsrf(
+  key: Buffer | string, csrf: CsrfStore, now: number, value: string | undefined, userCode: string, subject: string,
+): boolean {
+  if (!value) return false;
+  const entry = csrf.get(sha256(value));
+  if (!entry || entry.expiresAt <= now) return false;
+  const { nonce, expiresAt, userCode: shown, subject: bound } = entry;
+  const expected = csrfDigest(key, nonce, shown, bound, expiresAt);
+  const a = Buffer.from(expected);
+  const b = Buffer.from(value);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return false;
+  if (normalizeUserCode(shown) !== normalizeUserCode(userCode) || bound !== subject) return false;
+  csrf.delete(sha256(value));
+  return true;
+}
 
 /** Unbiased user code "ABCD-EFGH" (RFC 8628 §6.1); ~34 bits, short-lived and rate-limited by expiry. */
 function randomUserCode(): string {
@@ -93,6 +208,70 @@ const normalizeUserCode = (code: string): string => code.toUpperCase().replace(/
 /** RFC 8628 §5.1 brute-force guard: max failed user-code guesses per source per window. */
 const USER_CODE_MAX_FAILURES = 5;
 const USER_CODE_WINDOW_SECONDS = 60;
+
+type LogoutRegistration = Pick<ClientRecord,
+  'postLogoutRedirectUris' | 'backchannelLogoutUri' | 'backchannelLogoutSessionRequired' |
+  'frontchannelLogoutUri' | 'frontchannelLogoutSessionRequired'>;
+
+const LOGOUT_URI_KEYS = {
+  backchannel_logout_uri: 'backchannelLogoutUri',
+  frontchannel_logout_uri: 'frontchannelLogoutUri',
+} as const;
+const LOGOUT_FLAG_KEYS = {
+  backchannel_logout_session_required: 'backchannelLogoutSessionRequired',
+  frontchannel_logout_session_required: 'frontchannelLogoutSessionRequired',
+} as const;
+
+/**
+ * OIDC RP-Initiated Logout §2, Back-Channel Logout §2.2 and Front-Channel Logout §2
+ * client registration metadata. `null` clears a value; omitted keys are left untouched
+ * on update (consistent with the rest of the RFC 7592 PUT handler).
+ */
+function normalizeLogoutRegistration(meta: Record<string, unknown>): {
+  wire: Record<string, unknown>; record: LogoutRegistration;
+} {
+  const record: LogoutRegistration = {};
+  const wire: Record<string, unknown> = {};
+  if (meta.post_logout_redirect_uris !== undefined) {
+    const value = meta.post_logout_redirect_uris;
+    if (value === null) {
+      wire.post_logout_redirect_uris = undefined;
+      record.postLogoutRedirectUris = undefined;
+    } else {
+      if (!Array.isArray(value) || !value.every((u) => typeof u === 'string')) {
+        throw new OAuthError('invalid_client_metadata', 'post_logout_redirect_uris must be an array of absolute URIs');
+      }
+      for (const uri of value as string[]) {
+        const reason = logoutUriError(uri);
+        if (reason) throw new OAuthError('invalid_client_metadata', `post_logout_redirect_uris: ${reason}`);
+      }
+      wire.post_logout_redirect_uris = value;
+      record.postLogoutRedirectUris = [...(value as string[])];
+    }
+  }
+  for (const [wireKey, prop] of Object.entries(LOGOUT_URI_KEYS)) {
+    if (meta[wireKey] === undefined) continue;
+    const value = meta[wireKey];
+    if (value === null) {
+      wire[wireKey] = undefined;
+      record[prop] = undefined;
+    } else {
+      if (typeof value !== 'string') throw new OAuthError('invalid_client_metadata', `${wireKey} must be an absolute URI or null`);
+      const reason = logoutUriError(value);
+      if (reason) throw new OAuthError('invalid_client_metadata', `${wireKey}: ${reason}`);
+      wire[wireKey] = value;
+      record[prop] = value;
+    }
+  }
+  for (const [wireKey, prop] of Object.entries(LOGOUT_FLAG_KEYS)) {
+    if (meta[wireKey] === undefined) continue;
+    const value = meta[wireKey];
+    if (typeof value !== 'boolean') throw new OAuthError('invalid_client_metadata', `${wireKey} must be a boolean`);
+    wire[wireKey] = value;
+    record[prop] = value;
+  }
+  return { wire, record };
+}
 
 export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): void {
   const policy = resolvePolicy(deps.registrationPolicy);
@@ -122,7 +301,7 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     const deviceCodeHash = sha256(deviceCode);
     const userCodeHash = sha256(normalizeUserCode(userCode));
 
-    await deps.store.saveDeviceCode({
+    await admitRecord(deps, req, 'device', client.clientId, (store) => store.saveDeviceCode({
       deviceCodeHash,
       userCodeHash,
       clientId: client.clientId,
@@ -132,7 +311,7 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       lastPolledAt: null,
       status: 'pending',
       subject: null,
-    });
+    }));
 
     const verificationUri = `${deps.issuer}/oauth/device/verify`;
     return reply.header('cache-control', 'no-store').send({
@@ -148,22 +327,24 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
   app.post('/oauth/device', deviceAuth);
 
   // -- RFC 8628 device verification UI (approve/deny) --
-  app.get('/oauth/device/verify', async (_req, reply) =>
-    reply.type('text/html; charset=utf-8').send('<!doctype html><title>Device verification</title>'));
-  app.post('/oauth/device/verify', async (req, reply) => {
-    const form = req.body;
-    if (!(form instanceof URLSearchParams)) {
-      return reply.status(400).type('text/plain').send('content-type must be application/x-www-form-urlencoded');
-    }
-    const userCode = single(form, 'user_code');
-    const action = single(form, 'action');
-    if (!userCode || (action !== 'approve' && action !== 'deny')) {
-      return reply.status(400).type('text/plain').send('user_code and action (approve|deny) are required');
-    }
-    // Both decisions require an authenticated end user; anonymous callers cannot approve or deny.
-    const subject = deps.authenticate ? await deps.authenticate(req) : null;
-    if (!subject) return reply.status(403).type('text/plain').send('authentication required');
-    const status = action === 'approve' ? 'approved' : 'denied';
+  const approvalKey: Buffer | string = deps.deviceApprovalKey ?? randomBytes(32);
+  const csrf: CsrfStore = new Map();
+  const deny = (reply: FastifyReply, status: number, message: string) =>
+    reply.status(status).type('text/plain').send(message);
+  const sameOrigin = (origin: string): boolean => {
+    try {
+      // Compare full origins, not just hosts: an http:// Origin must not pass for an https issuer.
+      return new URL(origin).origin === new URL(deps.issuer).origin;
+    } catch { return false; }
+  };
+
+  /**
+   * Shared RFC 8628 §5.1 brute-force guard for user-code lookups. Returns the retry-after
+   * seconds when the source has exhausted its window, otherwise null; `noteFailure` counts
+   * a miss. Both the verification page and the decision POST call this so a page lookup
+   * cannot be used as an unlimited user-code oracle.
+   */
+  const guessGuard = (req: FastifyRequest, subject: string): { limited: number | null; noteFailure: () => void } => {
     const now = deps.clock.now();
     const key = `${req.ip}|${subject}`;
     let g = guessState.get(key);
@@ -171,16 +352,114 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       g = { count: 0, windowStart: now };
       guessState.set(key, g);
     }
-    if (g.count >= USER_CODE_MAX_FAILURES) {
-      return reply.status(429).header('retry-after', String(USER_CODE_WINDOW_SECONDS - (now - g.windowStart)))
-        .type('text/plain').send('too many attempts');
+    return {
+      limited: g.count >= USER_CODE_MAX_FAILURES
+        ? Math.max(1, USER_CODE_WINDOW_SECONDS - (now - g.windowStart)) : null,
+      noteFailure: () => { g!.count += 1; },
+    };
+  };
+  const tooManyGuesses = (reply: FastifyReply, retryAfter: number) =>
+    reply.status(429).header('retry-after', String(retryAfter)).type('text/plain').send('too many attempts');
+
+  app.get('/oauth/device/verify', async (req, reply) => {
+    const query = req.query as { user_code?: string } | undefined;
+    const rawCode = typeof query?.user_code === 'string' ? query.user_code : '';
+    // The verification page is an authenticated view of a pending request: unauthenticated
+    // callers get no page state and learn nothing about any user code.
+    const subject = deps.authenticate ? await deps.authenticate(req) : null;
+    if (!subject) return deny(reply, 403, 'authentication required');
+    const guard = guessGuard(req, subject);
+    if (guard.limited !== null) return tooManyGuesses(reply, guard.limited);
+    const code = normalizeUserCode(rawCode);
+    // Stores predating getDeviceCodeByUserCode cannot render client/scope. For a
+    // syntactically valid code they still render a neutral approve/deny form; the
+    // decision POST resolves atomically via resolveDeviceCode, so no page lookup
+    // and no guess failure is recorded on that compatibility path.
+    const canLookUp = typeof deps.store.getDeviceCodeByUserCode === 'function';
+    const pending = code && canLookUp
+      ? await deps.store.getDeviceCodeByUserCode!(sha256(code)) : null;
+    const live = pending && pending.expiresAt > deps.clock.now() && pending.status === 'pending' ? pending : null;
+    if (code && canLookUp && !live) guard.noteFailure();
+    // Without a code there is nothing to bind an approval to: show the entry form
+    // only, so a page flood cannot evict other users' single-use states.
+    const token = code ? issueCsrf(approvalKey, csrf, deps.clock.now(), rawCode, subject) : '';
+    // The template tag escapes every interpolated value; SafeHtml is used only for
+    // fragments already built from escaped values inside this handler.
+    const decisionForm = html`<form method="post" action="/oauth/device/verify">
+  <input type="hidden" name="user_code" value="${rawCode}">
+  <input type="hidden" name="csrf" value="${token}">
+  <button type="submit" name="action" value="approve">Approve</button>
+  <button type="submit" name="action" value="deny">Deny</button>
+  </form>`;
+    const unknownMessage = trustedHtml(code && canLookUp
+      ? '<p>That code is unknown, expired or already used.</p>' : '');
+    const body = html`<!doctype html><html><head><title>Device verification</title></head><body>
+  <h1>Device verification</h1>
+  ${live
+      ? html`<p>Client ${live.clientId}</p><p>Scope ${live.scope}</p>
+  ${decisionForm}`
+      : html`${unknownMessage}
+  <form method="get" action="/oauth/device/verify">
+  <label>User code <input name="user_code" value="${rawCode}"></label><button type="submit">Continue</button>
+  </form>
+  ${code ? decisionForm : ''}`}
+  </body></html>`;
+    // Every interpolated request value is escaped by the html tagged template above.
+    return reply.type('text/html; charset=utf-8').send(body.value);
+  });
+
+  app.post('/oauth/device/verify', async (req, reply) => {
+    const form = req.body;
+    if (!(form instanceof URLSearchParams)) {
+      return deny(reply, 400, 'content-type must be application/x-www-form-urlencoded');
     }
-    const ok = await deps.store.resolveDeviceCode(sha256(normalizeUserCode(userCode)), status, subject, deps.clock.now());
+    const userCode = single(form, 'user_code');
+    const action = single(form, 'action');
+    if (!userCode || (action !== 'approve' && action !== 'deny')) {
+      return deny(reply, 400, 'user_code and action (approve|deny) are required');
+    }
+    // Origin is only a supplementary check: browsers may omit it on same-origin posts.
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && !sameOrigin(origin)) return deny(reply, 403, 'origin not allowed');
+    // Both decisions require an authenticated end user; anonymous callers cannot approve or deny.
+    const subject = deps.authenticate ? await deps.authenticate(req) : null;
+    if (!subject) return deny(reply, 403, 'authentication required');
+    if (!verifyCsrf(approvalKey, csrf, deps.clock.now(), single(form, 'csrf'), userCode, subject)) {
+      return deny(reply, 403, 'invalid verification state');
+    }
+    const status = action === 'approve' ? 'approved' : 'denied';
+    const now = deps.clock.now();
+    const codeHash = sha256(normalizeUserCode(userCode));
+    const guard = guessGuard(req, subject);
+    if (guard.limited !== null) return tooManyGuesses(reply, guard.limited);
+    let consentDenied = false;
+    if (status === 'approved' && deps.deviceConsent) {
+      // A consent policy needs the client/scope to decide; stores without a user-code
+      // lookup cannot supply them, so such an embedder must provide the lookup method.
+      const pending = deps.store.getDeviceCodeByUserCode
+        ? await deps.store.getDeviceCodeByUserCode(codeHash) : null;
+      if (!pending || pending.expiresAt <= now || pending.status !== 'pending') {
+        guard.noteFailure();
+        return deny(reply, 400, 'unknown, expired or already used user code');
+      }
+      const scope = pending.scope.split(' ').filter((s) => s !== '');
+      if (!deps.deviceConsent(subject, pending.clientId, { scope, prompt: [], fresh: true })) {
+        // The device still needs a terminal answer: record a denial rather than
+        // leaving it to poll until expiry.
+        consentDenied = true;
+      }
+    }
+    const finalStatus = consentDenied ? 'denied' : status;
+    // resolveDeviceCode is the atomic decision: it rejects unknown, expired and already
+    // decided codes, so no separate pre-lookup is needed when no consent hook is set.
+    const ok = await deps.store.resolveDeviceCode(codeHash, finalStatus, subject, deps.clock.now());
     if (!ok) {
-      g.count += 1;
-      return reply.status(400).type('text/plain').send('unknown, expired or already used user code');
+      guard.noteFailure();
+      return deny(reply, 400, 'unknown, expired or already used user code');
     }
-    return reply.type('text/html; charset=utf-8').send(`<!doctype html><title>${status}</title>`);
+    if (consentDenied) return deny(reply, 403, 'approval denied');
+    // `status` is a fixed literal ('approved' | 'denied') and escaped by html``.
+    return reply.type('text/html; charset=utf-8').send(html`<!doctype html><title>${status}</title>`.value);
   });
 
   // -- RFC 9126 Pushed Authorization Request endpoint --
@@ -201,22 +480,39 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     // Never allow a request_uri to piggy-back into a pushed request.
     delete params.request_uri;
     // RFC 9126 §2.3: validate the request at push time as the authorization endpoint would.
-    if (params.response_type !== undefined && params.response_type !== 'code') {
+    // A pushed request must be complete on its own: the authorization endpoint ignores
+    // front-channel parameters when a request_uri is used (RFC 9126 §4).
+    if (params.response_type === undefined) {
+      throw new OAuthError('invalid_request', 'response_type is required');
+    }
+    if (params.response_type !== 'code') {
       throw new OAuthError('unsupported_response_type', 'only response_type=code is supported');
     }
-    if (params.redirect_uri !== undefined && !redirectUriMatches(client.redirectUris, params.redirect_uri)) {
+    if (params.redirect_uri === undefined || params.redirect_uri === '') {
+      throw new OAuthError('invalid_request', 'redirect_uri is required');
+    }
+    if (!redirectUriMatches(client.redirectUris, params.redirect_uri)) {
       throw new OAuthError('invalid_request', 'redirect_uri is not registered for this client');
     }
+    if (
+      params.code_challenge_method !== 'S256' ||
+      params.code_challenge === undefined || !CHALLENGE_RE.test(params.code_challenge)
+    ) {
+      throw new OAuthError('invalid_request', 'code_challenge with code_challenge_method=S256 is required');
+    }
+    // RFC 9396 §2: validate at push time as the authorization endpoint would.
+    parseAuthorizationDetails(params.authorization_details,
+      client.authorizationDetailsTypesSupported ?? deps.authorizationDetailsTypesSupported ?? []);
 
     const now = deps.clock.now();
     const requestUri = `urn:ietf:params:oauth:request_uri:${deps.random.token(32)}`;
-    await deps.store.savePar({
+    await admitRecord(deps, req, 'par', client.clientId, (store) => store.savePar({
       requestUriHash: sha256(requestUri),
       clientId: client.clientId,
       params,
       expiresAt: now + PAR_TTL_SECONDS,
       consumedAt: null,
-    });
+    }));
 
     return reply.status(201).header('cache-control', 'no-store').send({
       request_uri: requestUri,
@@ -242,6 +538,7 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     }
     const meta = body as Record<string, unknown>;
 
+    const logout = normalizeLogoutRegistration(meta);
     const redirectUris = normalizeRedirectUris(meta.redirect_uris, policy);
     if (redirectUris.length === 0) throw new OAuthError('invalid_redirect_uri', 'redirect_uris must not be empty');
     const authMethod = normalizeAuthMethod(meta.token_endpoint_auth_method);
@@ -255,6 +552,8 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     const clientSecret = authMethod === 'none' || jwks ? null : deps.random.token(32);
     const regToken = deps.random.token(32);
     const clientSecretHash = clientSecret === null ? null : await hashClientSecret(clientSecret);
+    const clientSecretKey = clientSecret !== null && authMethod === 'client_secret_jwt' && deps.hmacKey
+      ? await sealClientHmacSecret(clientSecret, clientId, deps.hmacKey) : null;
 
     const metadata: Record<string, unknown> = {
       client_name: typeof meta.client_name === 'string' ? meta.client_name : clientId,
@@ -263,6 +562,7 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       grant_types: grantTypes,
       response_types: responseTypes,
       scope,
+      ...logout.wire,
     };
     if (jwks) metadata.jwks = jwks;
     for (const k of ['client_uri', 'logo_uri', 'tos_uri', 'policy_uri', 'jwks_uri', 'contacts']) {
@@ -276,7 +576,10 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       grantTypes,
       scopes: scope.split(' ').filter((s) => s !== ''),
       enabled: true,
+      tokenEndpointAuthMethod: authMethod,
+      ...logout.record,
       ...(jwks ? { tokenEndpointAuthMethod: 'private_key_jwt', jwks } : {}),
+      ...(authMethod === 'client_secret_jwt' ? { tokenEndpointAuthMethod: authMethod, clientSecretKey: clientSecretKey ?? undefined } : {}),
       registration: { tokenHash: sha256(regToken), issuedAt: now, metadata },
     };
     await deps.store.saveClient(client);
@@ -309,18 +612,20 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       throw new OAuthError('invalid_client_metadata', 'request body must be a JSON object');
     }
     const meta = body as Record<string, unknown>;
+    const logout = normalizeLogoutRegistration(meta);
     const redirectUris = normalizeRedirectUris(meta.redirect_uris, policy);
     if (redirectUris.length === 0) throw new OAuthError('invalid_redirect_uri', 'redirect_uris must not be empty');
     const authMethod = meta.token_endpoint_auth_method === undefined
       ? String(record.registration?.metadata.token_endpoint_auth_method ?? 'client_secret_basic')
       : normalizeAuthMethod(meta.token_endpoint_auth_method);
     // Switching public<->confidential would need a new secret; not supported on update.
-    const wasKey = record.tokenEndpointAuthMethod === 'private_key_jwt';
-    if ((authMethod === 'private_key_jwt') !== wasKey) {
-      throw new OAuthError('invalid_client_metadata', 'token_endpoint_auth_method cannot switch to or from private_key_jwt on update');
+    const wasJwtMethod = record.tokenEndpointAuthMethod === 'private_key_jwt' || record.tokenEndpointAuthMethod === 'client_secret_jwt';
+    const isJwtMethod = authMethod === 'private_key_jwt' || authMethod === 'client_secret_jwt';
+    if (wasJwtMethod ? (record.tokenEndpointAuthMethod !== authMethod) : isJwtMethod) {
+      throw new OAuthError('invalid_client_metadata', 'token_endpoint_auth_method cannot switch to or from a JWT client authentication method on update');
     }
     // Key-authenticated clients are confidential even though they hold no secret hash.
-    const wasPublic = !wasKey && record.clientSecretHash === null;
+    const wasPublic = !wasJwtMethod && record.clientSecretHash === null;
     if ((authMethod === 'none') !== wasPublic) {
       throw new OAuthError('invalid_client_metadata', 'token_endpoint_auth_method cannot switch between public and confidential');
     }
@@ -337,6 +642,7 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       grant_types: grantTypes,
       response_types: normalizeResponseTypes(meta.response_types),
       scope,
+      ...logout.wire,
     };
     if (typeof meta.client_name === 'string') prev.metadata.client_name = meta.client_name;
     if (newJwks) {
@@ -344,9 +650,11 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       record.jwks = newJwks;
     }
     record.registration = prev;
+    record.tokenEndpointAuthMethod = authMethod;
     record.redirectUris = redirectUris;
     record.grantTypes = grantTypes;
     record.scopes = scope.split(' ').filter((s) => s !== '');
+    Object.assign(record, logout.record);
     await deps.store.saveClient(record);
     return clientConfigHandler(req, reply);
   });
@@ -404,7 +712,7 @@ function normalizeRedirectUris(value: unknown, policy: ResolvedRegistrationPolic
 
 function normalizeAuthMethod(value: unknown): string {
   if (value === undefined) return 'client_secret_basic';
-  if (value !== 'client_secret_basic' && value !== 'client_secret_post' && value !== 'none' && value !== 'private_key_jwt') {
+  if (value !== 'client_secret_basic' && value !== 'client_secret_post' && value !== 'none' && value !== 'client_secret_jwt' && value !== 'private_key_jwt') {
     throw new OAuthError('invalid_client_metadata', 'unsupported token_endpoint_auth_method');
   }
   return value;

@@ -7,11 +7,11 @@ import { test } from 'node:test';
 
 const SHA = 'a'.repeat(40);
 
-function gate(manifest: string, report: object) {
+function gate(manifest: string, report: object, extraArgs: string[] = []) {
   const dir = mkdtempSync(join(tmpdir(), 'gate-'));
   writeFileSync(join(dir, 'm.yaml'), manifest);
   writeFileSync(join(dir, 'r.json'), JSON.stringify(report));
-  return spawnSync(process.execPath, ['scripts/check-conformance-report.mjs', join(dir, 'm.yaml'), join(dir, 'r.json')], {
+  return spawnSync(process.execPath, ['scripts/check-conformance-report.mjs', ...extraArgs, join(dir, 'm.yaml'), join(dir, 'r.json')], {
     encoding: 'utf8',
   });
 }
@@ -48,6 +48,27 @@ test('a profile-scoped deviation does not excuse a failure in another profile', 
   const r = gate(manifest(coreDeviation), report);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /tl\.bad/);
+});
+
+test('--drafts-only accepts a report whose only passing results are drafts', () => {
+  const report = {
+    contract: SHA, implementation: 'impl', profile: 'core',
+    results: [
+      { id: 'operations.persistence.draft', status: 'draft', outcome: 'pass', requirements: ['OPS-5.4'] },
+      { id: 'operations.persistence.deferred', status: 'draft', outcome: 'deferred', requirements: ['OPS-5.5'] },
+    ],
+  };
+  const r = gate(manifest(''), report, ['--drafts-only']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /1 passed, 0 failed .*, 1 deferred/);
+});
+
+test('--drafts-only still fails on an undeclared stable failure', () => {
+  const report = passing('core');
+  report.results.push({ id: 'core.bad', status: 'stable', outcome: 'fail', requirements: ['RFC-BAD'] });
+  const r = gate(manifest(''), report, ['--drafts-only']);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /core\.bad/);
 });
 
 test('an unscoped deviation keeps applying to every profile', () => {

@@ -1,3 +1,6 @@
+import { realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { ConfigError, type Config } from '../config.js';
 
 export interface ConformanceMode {
@@ -49,10 +52,51 @@ function isLoopback(host: string): boolean {
 }
 
 /**
+ * Resolve symlinks in the existing part of a path so a link inside the temp
+ * directory cannot point at a durable store outside it. Missing trailing
+ * components (the SQLite file is created on open) are appended afterwards.
+ */
+function resolveExisting(target: string): string {
+  const absolute = isAbsolute(target) ? target : resolve(target);
+  let existing = absolute;
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync(existing), ...tail.reverse());
+    } catch {
+      const parent = dirname(existing);
+      if (parent === existing) return absolute;
+      tail.push(existing.slice(parent.length + 1));
+      existing = parent;
+    }
+  }
+}
+
+function insideOsTemp(path: string): boolean {
+  const tmp = realpathSync(tmpdir());
+  const resolved = resolveExisting(path);
+  const rel = relative(tmp, resolved);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+/**
+ * True when the operator explicitly opted into the disposable shared store:
+ * the store must be SQLite, the opt-in flag exactly `1`, and the database file
+ * must live inside the OS temp directory. The flag never legalizes a network
+ * store or a durable path outside temp; a non-loopback bind is refused
+ * separately by the guard.
+ */
+export function sharedConformanceStore(env: Record<string, string | undefined>, config: Config): boolean {
+  if (env.OAUTH2_CONFORMANCE_SHARED_STORE?.trim() !== '1') return false;
+  return config.storage === 'sqlite' && !inMemorySqlite(config.databasePath) && insideOsTemp(config.databasePath);
+}
+
+/**
  * Abort-worthy reasons conformance mode must not run with this configuration.
  * Throws ConfigError (never warns and continues) when a profile variable names
  * anything other than a known non-production environment, the database is not
- * process-local in-memory SQLite, or the bind address is not loopback. The
+ * process-local in-memory SQLite (unless the explicit disposable-shared-store
+ * opt-in applies), or the bind address is not loopback. The
  * profile allowlist is an allowlist so an unknown name fails closed.
  */
 export function assertSafeForConformance(env: Record<string, string | undefined>, config: Config): void {
@@ -67,9 +111,15 @@ export function assertSafeForConformance(env: Record<string, string | undefined>
       );
     }
   }
-  if (config.storage !== 'sqlite' || !inMemorySqlite(config.databasePath)) {
+  if (config.storage === 'sqlite' && !inMemorySqlite(config.databasePath) && env.OAUTH2_CONFORMANCE_SHARED_STORE?.trim() === '1') {
+    if (!insideOsTemp(config.databasePath)) {
+      throw new ConfigError(
+        'conformance mode refused: the disposable shared SQLite store must be inside the OS temp directory so seeded test credentials can never persist in a shared or production store',
+      );
+    }
+  } else if (config.storage !== 'sqlite' || !inMemorySqlite(config.databasePath)) {
     throw new ConfigError(
-      'conformance mode refused: it requires an in-memory database so seeded test credentials are never persisted to a shared or production store',
+      'conformance mode refused: it requires an in-memory database (or an explicitly opted-in disposable SQLite file inside the OS temp directory) so seeded test credentials are never persisted to a shared or production store',
     );
   }
   if (!isLoopback(config.host)) {

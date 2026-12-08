@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -173,6 +174,31 @@ test('root-store writes made during an open transaction are not swallowed by its
   });
 });
 
+test('two processes can initialise the same fresh shared SQLite file concurrently', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'store-init-race-'));
+  const path = join(dir, 'shared.sqlite');
+  const root = process.cwd();
+  // Start all children at once behind a barrier so they race the first
+  // PRAGMA/SCHEMA writes on the same fresh file, then require every one to
+  // succeed (a partial success hides SQLITE_BUSY in the other processes).
+  const barrier = join(dir, 'go');
+  const script = join(root, 'test/fixtures/sqlite-init-once.ts');
+  const output: string[] = [];
+  const children = Array.from({ length: 8 }, () => new Promise<number>((resolve) => {
+    const child = spawn(process.execPath,
+      ['node_modules/tsx/dist/cli.mjs', script, path, barrier],
+      { cwd: root });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+    child.on('exit', (code) => { output.push(stderr); resolve(code ?? 1); });
+  }));
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  writeFileSync(barrier, 'go');
+  const codes = await Promise.all(children);
+  assert.ok(codes.every((code) => code === 0),
+    `concurrent init failed in ${codes.filter((c) => c !== 0).length}/8 processes: ${output.join('\n')}`);
+});
+
 test('a transaction handle cannot be used after the transaction ends', async () => {
   await withStore(async (s) => {
     let leaked!: Store;
@@ -181,4 +207,51 @@ test('a transaction handle cannot be used after the transaction ends', async () 
     });
     await assert.rejects(() => leaked.saveClient(client), /transaction/);
   });
+});
+
+test('an in-memory store does not create an init lock file in cwd', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'store-mem-lock-'));
+  const cwd = process.cwd();
+  try {
+    process.chdir(dir);
+    const s = new SqliteStore(':memory:');
+    await s.init();
+    await s.close();
+    assert.equal(existsSync(join(dir, ':memory:.init.lock')), false, 'no lock file for :memory:');
+  } finally {
+    process.chdir(cwd);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a file-backed store without initLock does not create a lock file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'store-file-nolock-'));
+  const path = join(dir, 'db.sqlite');
+  try {
+    const s = new SqliteStore(path);
+    await s.init();
+    await s.close();
+    assert.equal(existsSync(`${path}.init.lock`), false, 'no lock file without initLock');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a stale init lock is reclaimed within the deadline', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'store-stale-lock-'));
+  const path = join(dir, 'db.sqlite');
+  const lockPath = `${path}.init.lock`;
+  try {
+    // Simulate a process killed mid-init: a lock file older than the stale
+    // threshold must not strand the next start.
+    writeFileSync(lockPath, '');
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, old, old);
+    const s = new SqliteStore(path, { initLock: true });
+    await s.init();
+    await s.close();
+    assert.equal(existsSync(lockPath), false, 'stale lock removed after init');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

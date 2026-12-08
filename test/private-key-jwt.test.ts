@@ -5,6 +5,7 @@ import { SignJWT, exportJWK, exportPKCS8, generateKeyPair, type CryptoKey, type 
 import { hashClientSecret } from '../src/client-auth.js';
 import type { Clock } from '../src/ports.js';
 import { cryptoRandom } from '../src/runtime.js';
+import { consentAll } from '../src/oauth.js';
 import { buildServer } from '../src/server.js';
 import { createJoseSigner } from '../src/signer.js';
 import { SqliteStore } from '../src/sqlite-store.js';
@@ -28,7 +29,7 @@ async function setup() {
   await store.saveClient({ ...base, clientId: 'sec', clientSecretHash: await hashClientSecret('s3cret-value-long-enough') });
   const state = { v: T0 };
   const clock: Clock = { now: () => state.v };
-  const server = buildServer({ store, signer, clock, random: cryptoRandom, issuer: ISSUER, authenticate: async () => 'u' });
+  const server = buildServer({ store, signer, clock, random: cryptoRandom, issuer: ISSUER, authenticate: async () => 'u', consent: consentAll('u') });
   const sign = (key: CryptoKey, alg: string, claims: Record<string, unknown> = {}, kid?: string) => {
     const body: Record<string, unknown> = { iss: 'pk', sub: 'pk', aud: TOKEN_URL, jti: randomUUID(), iat: T0, exp: T0 + 60, ...claims };
     for (const [k, v] of Object.entries(body)) if (v === undefined) delete body[k];
@@ -141,7 +142,7 @@ test('discovery advertises private_key_jwt with exactly the implemented algs', a
   const c = await setup();
   const meta = (await c.server.inject({ method: 'GET', url: '/.well-known/oauth-authorization-server' })).json();
   assert.ok(meta.token_endpoint_auth_methods_supported.includes('private_key_jwt'));
-  assert.deepEqual(meta.token_endpoint_auth_signing_alg_values_supported, ['RS256', 'ES256']);
+  assert.deepEqual(meta.token_endpoint_auth_signing_alg_values_supported, ['RS256', 'ES256', 'HS256', 'HS384', 'HS512']);
 });
 
 test('dynamic registration: private_key_jwt requires inline public jwks and issues no secret', async () => {

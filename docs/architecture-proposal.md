@@ -1,19 +1,19 @@
 # TypeScript OAuth2 server — architecture proposal
 
-Status: proposed, not implemented. Reference: `ianlintner/rust-oauth2-server` on `main`. The Rust server is the behavioral reference, not proof that every advertised extension is conformant. Verify each item against the current Rust tests, route behavior and RFC text before marking it supported.
+Status: approved (owner); implemented in staged slices — the route matrix and harness (stages 1–2) and the authorization-code/PKCE, token-lifecycle/OIDC and most advanced-wave work (stages 3–5) are in the code; see `README.md` for the routes, grants and extensions actually shipped and `conformance.yaml` for the claimed profiles. Reference: `ianlintner/rust-oauth2-server` on `main`. The Rust server is the behavioral reference, not proof that every advertised extension is conformant. Verify each item against the current Rust tests, route behavior and RFC text before marking it supported.
 
 ## Goal and boundaries
 
 Build a TypeScript/Node.js authorization server that implements the same protocol behavior and security invariants as the Rust server in staged, testable slices. Keep endpoint names and wire behavior compatible where intentional; record explicit deviations and deferred features in a conformance matrix. Do not copy Rust internal concurrency or infrastructure machinery literally. No release or claim of spec compliance until a published fixture/test matrix passes for the implemented slice.
 
-Out of initial scope: UI parity, Kubernetes, Kafka/RabbitMQ, MongoDB, distributed tracing backend, social-login providers, the Rust Phase 7 agent/A2A extensions, dynamic registration, DPoP and mTLS. These are candidates for later parity waves, not permanently excluded; architecture must leave explicit extension points without implementing them prematurely.
+Out of initial scope: UI parity, Kubernetes, Kafka/RabbitMQ, distributed tracing backend, social-login providers, the Rust Phase 7 agent/A2A extensions. (Dynamic registration, DPoP and a DPoP-nonce slice, token exchange, PAR, the device grant and back-channel/front-channel logout were later waves in this list and have since been implemented; mTLS is not.) These are candidates for later parity waves, not permanently excluded; architecture must leave explicit extension points without implementing them prematurely.
 
 ## Proposed stack (for architecture approval)
 
 - Node.js LTS + strict TypeScript, ESM, `pnpm` lockfile. Fastify for HTTP route boundaries and request/response validation; no hidden OAuth behavior from a framework plugin.
 - `jose` for JWS/JWK/JWT and `@noble`/Node crypto only where a standard library primitive is appropriate; never implement signature or KDF algorithms ourselves. `zod` or JSON Schema for typed boundary validation, with duplicate form/query parameters checked *before* coercion.
 - Domain/application layer independent of Fastify and SQL: typed commands for authorization, token issuance, introspection, revocation, clients, users, sessions and key sets. Inject clock, randomness, signer/verifier and storage ports for deterministic tests. Use discriminated OAuth error types mapped once to RFC status, headers and JSON.
-- SQLite adapter first for tests/local operation, PostgreSQL adapter after the storage contract is executable. Explicit transactions and unique constraints for one-time authorization-code consumption, refresh-token rotation/replay family revocation and DPoP/nonce stores in later waves. Avoid process-local state for security decisions in production mode.
+- SQLite adapter first for tests/local operation. PostgreSQL and MongoDB adapters now sit behind the same store ports (`src/postgres-store.ts`, `src/mongo-store.ts` on a shared document store); Mongo requires a replica set. Explicit transactions and unique constraints for one-time authorization-code consumption, refresh-token rotation/replay family revocation and DPoP/nonce stores. Avoid process-local state for security decisions in production mode (the device-verification single-use state is the known exception, see `README.md`).
 - Config validation at startup; fail closed for missing signing/session secrets, invalid issuer or insecure production redirect/cookie settings. Persist/manage signing keys rather than rotating on every restart. Secrets stay out of logs, responses and repository.
 
 ## Port map and stages

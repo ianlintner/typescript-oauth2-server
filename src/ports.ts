@@ -12,8 +12,14 @@ export interface Jwks {
   keys: Array<Record<string, unknown>>;
 }
 
+export interface SignOptions {
+  /** JOSE protected-header `typ`. Defaults to `JWT` so existing tokens are unchanged. */
+  typ?: string;
+}
+
 export interface Signer {
-  sign(claims: Record<string, unknown>): Promise<string>;
+  /** Sign `claims` as a JWS. `options.typ` sets the JOSE `typ` header and defaults to `JWT`. */
+  sign(claims: Record<string, unknown>, options?: SignOptions): Promise<string>;
   publicJwks(): Promise<Jwks>;
 }
 
@@ -26,12 +32,38 @@ export interface ClientRecord {
   enabled: boolean;
   /** Registered authentication method; absent means secret-based (or none when clientSecretHash is null). */
   tokenEndpointAuthMethod?: string | null | undefined;
+  /**
+   * AES-256-GCM sealed symmetric secret for `client_secret_jwt` (RFC 7523 §2.2).
+   * Bound to client_id as AAD and encrypted under a server-derived key; a database
+   * copy alone cannot be used to sign assertions. Never log the decrypted value.
+   */
+  clientSecretKey?: string | null | undefined;
   /** Inline public JWKS for `private_key_jwt` (RFC 7523 §2.2). */
   jwks?: Jwks | null | undefined;
   /** Registered jwks_uri; stored only. Remote JWKS fetching is not implemented, so it is never used to verify. */
   jwksUri?: string | null | undefined;
+  /** Resource indicators (RFC 8707) this client may request. Absent or empty means `resource` is refused. */
+  resources?: string[] | null | undefined;
+  /**
+   * RFC 8693 delegation allow-list: client_ids permitted to exchange tokens issued to this client
+   * or to act for its subjects. Operator-provisioned only; never settable via dynamic registration.
+   */
+  allowedActors?: string[] | undefined;
+  /** RFC 9101: when true, authorization requests must carry a signed request object. */
+  requireSignedRequestObject?: boolean | undefined;
+  /** RFC 9396: authorization_details types this client may request; absent means none. */
+  authorizationDetailsTypesSupported?: string[] | undefined;
   /** Present only for clients created through RFC 7591 dynamic registration. */
   registration?: ClientRegistration | null | undefined;
+  /**
+   * OIDC logout registration metadata (RP-Initiated Logout §2, Back-Channel §2.2,
+   * Front-Channel §2). Every field is optional; absent means none/false.
+   */
+  postLogoutRedirectUris?: string[] | undefined;
+  backchannelLogoutUri?: string | null | undefined;
+  backchannelLogoutSessionRequired?: boolean | undefined;
+  frontchannelLogoutUri?: string | null | undefined;
+  frontchannelLogoutSessionRequired?: boolean | undefined;
 }
 
 /** RFC 7591/7592 state. The registration access token is stored only as a SHA-256 hash. */
@@ -102,6 +134,10 @@ export interface AuthorizationCodeRecord {
   nonce: string | null;
   /** Epoch seconds the end-user authenticated, recorded when max_age was requested (OIDC auth_time). */
   authTime: number | null;
+  /** Opaque OP session identifier (T-LOGOUT D5); absent when the code was issued without a session. */
+  sid?: string | null | undefined;
+  /** RFC 9396 authorization_details granted at authorization time (JSON value). */
+  authorizationDetails?: unknown[] | null | undefined;
 }
 
 export interface AccessTokenRecord {
@@ -113,6 +149,8 @@ export interface AccessTokenRecord {
   revokedAt: number | null;
   /** JWT token hash for lookup. Null for opaque tokens. */
   tokenHash: string | null;
+  /** Identifier of the authorization grant this token descends from. Absent/null for tokens issued before grants were recorded. */
+  grant?: string | null;
 }
 
 export interface RefreshTokenRecord {
@@ -130,6 +168,18 @@ export interface RefreshTokenRecord {
   revokedAt: number | null;
   /** RFC 9449 JWK thumbprint the token is bound to; absent/null when unbound. */
   dpopJkt?: string | null;
+  /** RFC 8707 resource the access tokens issued from this token are addressed to; absent/null when none. */
+  resource?: string | null;
+  /** OP session identifier inherited from the authorization code (T-LOGOUT D5). */
+  sid?: string | null | undefined;
+  /** RFC 9396 authorization_details granted at authorization time (JSON value). */
+  authorizationDetails?: unknown[] | null | undefined;
+}
+
+/** State of a fixed-window counter: hits so far and the epoch second the window ends. */
+export interface WindowCount {
+  count: number;
+  resetAt: number;
 }
 
 export interface Store {
@@ -153,6 +203,8 @@ export interface Store {
 
   saveDeviceCode(record: DeviceCodeRecord): Promise<void>;
   getDeviceCode(deviceCodeHash: string): Promise<DeviceCodeRecord | null>;
+  /** Look up a pending record by its user-code hash, for the verification UI. Optional for existing embedders. */
+  getDeviceCodeByUserCode?(userCodeHash: string): Promise<DeviceCodeRecord | null>;
   /** Record a poll attempt and the (possibly increased) interval. */
   recordDevicePoll(deviceCodeHash: string, now: number, interval: number): Promise<void>;
   /** Atomically decide a pending, unexpired code. False if unknown, expired or already decided. */
@@ -196,10 +248,13 @@ export interface Store {
   /** Mark a refresh token revoked (no-op for unknown). */
   revokeRefreshToken(jti: string, now: number): Promise<boolean>;
   /**
-   * Revoke the entire family (all tokens in the same family that are not
-   * already revoked). Call on replay detection.
+   * Revoke every live access token and refresh token of one grant. A refresh
+   * token's `family` is its grant identifier. Tokens without a recorded grant
+   * are never affected. When `clientId` is given only that client's tokens are
+   * revoked. Returns the number of refresh tokens revoked. Run it inside the
+   * same transaction as the event that triggers it.
    */
-  revokeTokenFamily(family: string, now: number): Promise<number>;
+  revokeGrant(grant: string, now: number, clientId?: string): Promise<number>;
   /**
    * Cutover support (operator-initiated only, never called on startup): count
    * refresh-token rows whose identifier is not in the current digest format
@@ -218,17 +273,20 @@ export interface Store {
   consumeDpopJti(key: string, expiresAt: number, now: number): Promise<boolean>;
 
   /**
-   * Fixed-window failure counter (RFC 9700 §4.2 brute-force defence). Returns
-   * the failures recorded under `key` whose window has not elapsed, 0 if none.
-   * Read-only; must reflect writes from other processes sharing the store.
-   */
-  rateLimitCount(key: string, now: number): Promise<number>;
   /**
-   * Atomically add one failure under `key` and return the new count. A missing
-   * or elapsed window starts a fresh one ending at `now + windowSeconds`; a live
-   * window keeps its original end (so a steady attacker cannot extend it).
+   * Atomically add one hit to the fixed-window counter `key`. A missing or expired
+   * window starts a new one of `windowSeconds`. Shared by every process using the store.
    */
-  rateLimitHit(key: string, windowSeconds: number, now: number): Promise<number>;
+  recordWindowHit(key: string, windowSeconds: number, now: number): Promise<WindowCount>;
+  /** Current counter for `key`, or null when it has no live window. Does not modify state. */
+  peekWindow(key: string, now: number): Promise<WindowCount | null>;
+  /** Number of unexpired pushed requests / device codes, optionally restricted to one client. */
+  countLiveRecords(kind: 'par' | 'device', now: number, clientId?: string): Promise<number>;
+  /**
+   * Remove every record whose expiry is at or before `now` (codes, tokens, device codes,
+   * pushed requests, DPoP proofs, counter windows). Idempotent; returns the number removed.
+   */
+  sweepExpired(now: number): Promise<number>;
 
   /** Run `fn` atomically; commits on resolve, rolls back and rethrows on reject. Not reentrant. */
   transaction<T>(fn: (tx: Store) => Promise<T>): Promise<T>;

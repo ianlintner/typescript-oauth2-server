@@ -8,20 +8,24 @@ import { SqliteStore } from '../src/sqlite-store.js';
 import { createJoseSigner } from '../src/signer.js';
 import { systemClock, cryptoRandom } from '../src/runtime.js';
 
-async function app() {
+async function app(opts: { conformance?: { seedApplied: boolean; clients: number; users: number; signingKeyIds: string[] } } = {}) {
   const { privateKey } = await generateKeyPair('ES256', { extractable: true });
   const signer = await createJoseSigner(await exportPKCS8(privateKey), 'k1');
   const store = new SqliteStore(':memory:');
   await store.init();
-  const server = buildServer({ store, signer, clock: systemClock, random: cryptoRandom, issuer: 'http://localhost:8080' });
+  const server = buildServer({ store, signer, clock: systemClock, random: cryptoRandom, issuer: 'http://localhost:8080',
+    ...(opts.conformance ? { conformance: opts.conformance } : {}) });
   return { server, store };
 }
 
-test('GET /health is ok and not cacheable', async () => {
+test('GET /health is ok, identifies the service and timestamps the probe', async () => {
   const { server, store } = await app();
   const res = await server.inject({ method: 'GET', url: '/health' });
   assert.equal(res.statusCode, 200);
-  assert.deepEqual(res.json(), { status: 'ok' });
+  const body = res.json();
+  assert.equal(body.status, 'ok');
+  assert.match(body.service, /^\S+$/);
+  assert.match(body.timestamp, /^\d{4}-\d{2}-\d{2}T/);
   assert.equal(res.headers['cache-control'], 'no-store');
   await server.close();
   await store.close();
@@ -102,4 +106,48 @@ test('startServer boots with valid config on a free port and serves /health', as
   } finally {
     await running.close();
   }
+});
+
+test('GET /ready returns the exact readiness body without conformance detail outside conformance mode', async () => {
+  const { server, store } = await app();
+  const res = await server.inject('/ready');
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.json(), { status: 'ready', checks: { database: 'ok' } });
+  assert.equal(res.headers['cache-control'], 'no-store');
+  await server.close();
+  await store.close();
+});
+
+test('GET /ready exposes only seed counts and signing key ids in conformance mode', async () => {
+  const { server, store } = await app({ conformance: { seedApplied: true, clients: 3, users: 2, signingKeyIds: ['k1'] } });
+  const res = await server.inject('/ready');
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.json(), {
+    status: 'ready',
+    checks: { database: 'ok' },
+    conformance: { seed_applied: true, clients: 3, users: 2, signing_key_ids: ['k1'] },
+  });
+  assert.equal(res.headers['cache-control'], 'no-store');
+  await server.close();
+  await store.close();
+});
+
+test('GET /ready returns storage-unhealthy 503 when the store healthcheck fails', async () => {
+  const { server, store } = await app();
+  await store.close();
+  const res = await server.inject('/ready');
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.json().status, 'unavailable');
+  assert.equal(res.json().checks.database, 'unavailable');
+  await server.close();
+});
+
+test('GET /events/health reports that no event ingest is implemented', async () => {
+  const { server, store } = await app();
+  const res = await server.inject('/events/health');
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.json(), { enabled: false, plugins: [] });
+  assert.equal(res.headers['cache-control'], 'no-store');
+  await server.close();
+  await store.close();
 });
