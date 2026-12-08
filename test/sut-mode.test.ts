@@ -146,7 +146,11 @@ test('shared store flag does not legalize a non-loopback bind', () => {
 test('shared store flag refuses a symlink that escapes the OS temp directory', () => {
   const dir = tempDir();
   const link = join(dir, 'escape.sqlite');
-  symlinkSync(join(process.cwd(), 'conformance.yaml'), link);
+  // The target must exist and live outside the temp directory: a dangling link inside a
+  // checkout that is itself under TMPDIR (this agent sandbox) would be accepted regardless.
+  // Link to the existing node binary rather than creating a file in the OS temp area.
+  const target = realpathSync(process.execPath);
+  symlinkSync(target, link);
   refused({ ...base, OAUTH2_DATABASE_PATH: link, OAUTH2_CONFORMANCE_SHARED_STORE: '1' }, /temp/);
 });
 

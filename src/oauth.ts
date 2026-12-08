@@ -8,6 +8,7 @@ import { OAuthError } from './errors.js';
 import { buildFrontchannelLogoutPage } from './frontchannel-logout.js';
 import { ASSERTION_ALGS, candidateKeys as jwksCandidateKeys, fetchJwks } from './jwks.js';
 import { parseAuthorizationDetails, mergeJarParams, REQUEST_OBJECT_SIGNING_ALGS, verifyJar } from './jar-rar.js';
+import { MTLS_AUTH_METHODS, certThumbprint, certificateAuthenticates, isMtlsAuthMethod, presentedCertificate, type MtlsConfig } from './mtls.js';
 import { logoutUriError, redirectUriMatches } from './redirect-uri.js';
 import type { LogoutContext, SessionParticipation } from './session.js';
 import { TOKEN_EXCHANGE_GRANT_TYPE, tokenExchangeGrant } from './token-exchange.js';
@@ -91,6 +92,8 @@ export interface OAuthDeps {
   random: Random;
   issuer: string;
   refreshTokenTtl?: number | undefined;
+  /** RFC 8705 trusted-proxy mTLS ingress; absent disables mTLS client auth and bound tokens. */
+  mtls?: MtlsConfig | undefined;
   /** Invalid-client rate limit; defaults to DEFAULT_CLIENT_AUTH_LIMIT. */
   clientAuthLimit?: { maxFailures: number; windowSeconds: number } | undefined;
   /**
@@ -233,9 +236,10 @@ export const JWT_BEARER_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:jwt-beare
 /** jti replay namespace for JWT-bearer assertions, prefixed per the parity card (`jwtb:`) and scoped by issuer. */
 const JWT_BEARER_JTI_PREFIX = 'jwtb:';
 
-/** A client with neither a secret nor a registered key cannot authenticate: it is public. */
+/** A client with neither a secret nor a registered key/certificate cannot authenticate: it is public. */
 export const isPublicClient = (c: ClientRecord): boolean =>
-  c.clientSecretHash === null && c.tokenEndpointAuthMethod !== 'private_key_jwt' && c.tokenEndpointAuthMethod !== 'client_secret_jwt';
+  c.clientSecretHash === null && c.tokenEndpointAuthMethod !== 'private_key_jwt'
+  && c.tokenEndpointAuthMethod !== 'client_secret_jwt' && !isMtlsAuthMethod(c.tokenEndpointAuthMethod);
 
 function candidateKeys(client: ClientRecord, alg: string, kid: string | undefined): JWK[] {
   const kty = alg === 'ES256' ? 'EC' : 'RSA';
@@ -431,6 +435,18 @@ async function authenticateClientUnthrottled(deps: OAuthDeps, req: FastifyReques
   if (!id) throw invalid;
   const client = await deps.store.getClient(id);
   lookup.registered = client !== null;
+  // RFC 8705 §2: for `tls_client_auth` the certificate is the credential, so no secret may
+  // accompany it; the registered method (RFC 7591 §2) decides before the secret-method table.
+  if (client !== null && isMtlsAuthMethod(client.tokenEndpointAuthMethod)) {
+    // A certificate method never consults a secret, so the verification below is the single
+    // derivation this path performs, exactly like every secret shape.
+    const cert = secret !== undefined || header !== undefined ? null : presentedCertificate(deps.mtls, req.headers, req.raw.rawHeaders);
+    if (!client.enabled || !deps.mtls || !cert || !certificateAuthenticates(deps.mtls, client, cert, deps.clock.now())) {
+      await verifyClientSecret('dummy-secret', await DUMMY_SECRET_HASH);
+      throw invalid;
+    }
+    return client;
+  }
   // RFC 7591 §2: honour the registered method. Clients written directly to the store have
   // no method, so they keep accepting either secret transport for compatibility.
   const registered = client?.tokenEndpointAuthMethod ?? undefined;
@@ -502,6 +518,8 @@ function requestedResource(client: ClientRecord, form: URLSearchParams): string 
  */
 async function signAccessToken(deps: OAuthDeps, client: ClientRecord, t: {
   subject: string; iat: number; jti: string; scope: string; jkt?: string | null | undefined; resource?: string | null | undefined;
+  /** RFC 8705 §3 `x5t#S256` certificate binding; merged with the DPoP `jkt` into `cnf`. */
+  x5t?: string | null | undefined;
   authorizationDetails?: unknown[] | null | undefined;
 }): Promise<string> {
   const claims: Record<string, unknown> = {
@@ -509,9 +527,35 @@ async function signAccessToken(deps: OAuthDeps, client: ClientRecord, t: {
     iat: t.iat, exp: t.iat + ACCESS_TOKEN_TTL_SECONDS, jti: t.jti,
   };
   if (t.scope !== '') claims.scope = t.scope;
-  if (t.jkt) claims.cnf = { jkt: t.jkt };
+  { const cnf = cnfClaim(t.jkt ?? null, t.x5t ?? null); if (cnf) claims.cnf = cnf; }
   if (t.authorizationDetails) claims.authorization_details = t.authorizationDetails;
   return deps.signer.sign(claims, { typ: ACCESS_TOKEN_TYP });
+}
+
+/**
+ * RFC 8705 §3 certificate binding. Returns the `x5t#S256` thumbprint to bind issued
+ * tokens to, or null when this client does not use bound tokens. Fails closed: a client
+ * that authenticates by mTLS or registered boundTokens must present a certificate the
+ * trusted proxy vouches for, otherwise no token is issued.
+ */
+function certBinding(deps: OAuthDeps, req: FastifyRequest, client: ClientRecord): string | null {
+  if (!isMtlsAuthMethod(client.tokenEndpointAuthMethod) && client.mtls?.boundTokens !== true) return null;
+  const cert = presentedCertificate(deps.mtls, req.headers, req.raw.rawHeaders);
+  if (!cert) throw new OAuthError('invalid_client', 'client certificate required');
+  return certThumbprint(cert);
+}
+
+/** RFC 7800 confirmation claim combining the DPoP key (`jkt`) and certificate (`x5t#S256`) bindings. */
+function cnfClaim(jkt: string | null, x5t: string | null): Record<string, string> | null {
+  if (!jkt && !x5t) return null;
+  return { ...(jkt ? { jkt } : {}), ...(x5t ? { 'x5t#S256': x5t } : {}) };
+}
+
+function boundX5t(payload: Record<string, unknown>): string | null {
+  const cnf = payload.cnf;
+  if (typeof cnf !== 'object' || cnf === null) return null;
+  const v = (cnf as Record<string, unknown>)['x5t#S256'];
+  return typeof v === 'string' && v !== '' ? v : null;
 }
 
 /**
@@ -520,7 +564,7 @@ async function signAccessToken(deps: OAuthDeps, client: ClientRecord, t: {
  * Cache-Control: no-store (RFC 8628 §3.5). A poll faster than the device's
  * interval gets slow_down (+5s).
  */
-async function deviceCodeGrant(deps: OAuthDeps, client: ClientRecord, hash: string, resource: string | undefined): Promise<Record<string, unknown>> {
+async function deviceCodeGrant(deps: OAuthDeps, client: ClientRecord, hash: string, resource: string | undefined, x5t: string | null): Promise<Record<string, unknown>> {
   const now = deps.clock.now();
   const record = await deps.store.getDeviceCode(hash);
   if (!record || record.clientId !== client.clientId) throw new OAuthError('invalid_grant', 'device_code is invalid');
@@ -550,7 +594,7 @@ async function deviceCodeGrant(deps: OAuthDeps, client: ClientRecord, hash: stri
 
   const iat = now;
   const atJti = deps.random.token(16);
-  const accessToken = await signAccessToken(deps, client, { subject, iat, jti: atJti, scope: scopes, resource });
+  const accessToken = await signAccessToken(deps, client, { subject, iat, jti: atJti, scope: scopes, resource, x5t });
 
   const grant = deps.random.token(24);
   await deps.store.saveAccessToken({
@@ -627,7 +671,7 @@ export function registerOAuthRoutes(
    * subject is derived from the assertion's mapped claim value (`sub` or `email`)
    * namespaced by the trusted issuer (see `assertionSubject`).
    */
-  const jwtBearerGrant = async (client: ClientRecord, form: URLSearchParams, req: FastifyRequest): Promise<Record<string, unknown>> => {
+  const jwtBearerGrant = async (client: ClientRecord, form: URLSearchParams, req: FastifyRequest, x5t: string | null): Promise<Record<string, unknown>> => {
     const invalid = new OAuthError('invalid_grant', 'assertion is invalid');
     const assertion = single(form, 'assertion');
     if (!assertion) throw new OAuthError('invalid_request', 'assertion is required');
@@ -744,7 +788,7 @@ export function registerOAuthRoutes(
 
     const iat = deps.clock.now();
     const atJti = deps.random.token(16);
-    const accessToken = await signAccessToken(deps, client, { subject, iat, jti: atJti, scope, jkt, resource });
+    const accessToken = await signAccessToken(deps, client, { subject, iat, jti: atJti, scope, jkt, resource, x5t });
 
     await deps.store.saveAccessToken({
       jti: atJti, clientId: client.clientId, subject, scope,
@@ -960,6 +1004,7 @@ export function registerOAuthRoutes(
     // -- authorization_code --
     if (grantType === 'authorization_code') {
       const client = await authenticateClient(deps, req, form);
+      const x5t = certBinding(deps, req, client);
       if (!client.grantTypes.includes('authorization_code')) throw new OAuthError('unauthorized_client');
       // Validate the proof before consuming the code so a bad proof cannot burn it.
       const jkt = await tokenEndpointProof(req);
@@ -994,13 +1039,13 @@ export function registerOAuthRoutes(
         }
 
         const iat = deps.clock.now();
+        const atJti = deps.random.token(16);
         const scopes = record.scope;
         const scopesList = scopes ? scopes.split(' ') : [];
         const includesOpenid = scopesList.includes('openid');
 
-        const atJti = deps.random.token(16);
         const accessToken = await signAccessToken(deps, client, {
-          subject: record.subject, iat, jti: atJti, scope: scopes, jkt, resource,
+          subject: record.subject, iat, jti: atJti, scope: scopes, jkt, resource, x5t,
           authorizationDetails: record.authorizationDetails,
         });
 
@@ -1060,6 +1105,7 @@ export function registerOAuthRoutes(
     // -- client_credentials --
     if (grantType === 'client_credentials') {
       const client = await authenticateClient(deps, req, form);
+      const x5t = certBinding(deps, req, client);
       // public clients may not use client_credentials
       if (isPublicClient(client)) throw new OAuthError('invalid_client', 'public clients cannot use client_credentials');
       if (!client.grantTypes.includes('client_credentials')) throw new OAuthError('unauthorized_client');
@@ -1072,7 +1118,7 @@ export function registerOAuthRoutes(
 
       const iat = deps.clock.now();
       const atJti = deps.random.token(16);
-      const accessToken = await signAccessToken(deps, client, { subject: client.clientId, iat, jti: atJti, scope, jkt, resource });
+      const accessToken = await signAccessToken(deps, client, { subject: client.clientId, iat, jti: atJti, scope, jkt, resource, x5t });
 
       await deps.store.saveAccessToken({
         jti: atJti, clientId: client.clientId, subject: client.clientId,
@@ -1090,6 +1136,7 @@ export function registerOAuthRoutes(
     // -- refresh_token --
     if (grantType === 'refresh_token') {
       const client = await authenticateClient(deps, req, form);
+      const x5t = certBinding(deps, req, client);
       if (!client.grantTypes.includes('refresh_token')) throw new OAuthError('unauthorized_client');
       const proofJkt = await tokenEndpointProof(req);
 
@@ -1169,7 +1216,7 @@ export function registerOAuthRoutes(
 
         const atJti = deps.random.token(16);
         const accessToken = await signAccessToken(deps, client, {
-          subject: consumed.subject, iat, jti: atJti, scope: allowedScope, jkt, resource,
+          subject: consumed.subject, iat, jti: atJti, scope: allowedScope, jkt, resource, x5t,
           authorizationDetails: consumed.authorizationDetails,
         });
 
@@ -1208,6 +1255,7 @@ export function registerOAuthRoutes(
     // -- device_code (RFC 8628 §3.4) --
     if (grantType === 'urn:ietf:params:oauth:grant-type:device_code' || grantType === 'device_code') {
       const client = await authenticateClient(deps, req, form);
+      const x5t = certBinding(deps, req, client);
       if (isPublicClient(client)) throw new OAuthError('invalid_client', 'public clients cannot use device_code');
       if (!client.grantTypes.includes('urn:ietf:params:oauth:grant-type:device_code') &&
           !client.grantTypes.includes('device_code')) {
@@ -1217,25 +1265,29 @@ export function registerOAuthRoutes(
       const deviceCode = single(form, 'device_code');
       if (!deviceCode) throw new OAuthError('invalid_request', 'device_code is required');
       const hash = sha256Hex(deviceCode);
-      return deviceCodeGrant(deps, client, hash, resource);
+      return deviceCodeGrant(deps, client, hash, resource, x5t);
     }
 
     // -- jwt-bearer (RFC 7523 §2.1) --
     if (grantType === JWT_BEARER_GRANT_TYPE) {
       const client = await authenticateClient(deps, req, form);
+      const x5t = certBinding(deps, req, client);
       if (isPublicClient(client)) throw new OAuthError('invalid_client', 'public clients cannot use jwt-bearer');
       if (!client.grantTypes.includes(JWT_BEARER_GRANT_TYPE)) throw new OAuthError('unauthorized_client');
-      const body = await jwtBearerGrant(client, form, req);
+      const body = await jwtBearerGrant(client, form, req, x5t);
       return reply.header('pragma', 'no-cache').send(body);
     }
 
     // -- token-exchange (RFC 8693) --
     if (grantType === TOKEN_EXCHANGE_GRANT_TYPE) {
       const client = await authenticateClient(deps, req, form);
+      // RFC 8705: mTLS-authenticated and boundTokens clients get certificate-bound
+      // access tokens on every grant, including token exchange.
+      const x5t = certBinding(deps, req, client);
       if (isPublicClient(client)) throw new OAuthError('invalid_client', 'public clients cannot use token-exchange');
       if (!client.grantTypes.includes(TOKEN_EXCHANGE_GRANT_TYPE)) throw new OAuthError('unauthorized_client');
       const jkt = await tokenEndpointProof(req);
-      const body = await tokenExchangeGrant(deps, client, form, jkt, ACCESS_TOKEN_TTL_SECONDS);
+      const body = await tokenExchangeGrant(deps, client, form, jkt, ACCESS_TOKEN_TTL_SECONDS, x5t);
       return reply.header('pragma', 'no-cache').send(body);
     }
 
@@ -1331,7 +1383,7 @@ export function registerOAuthRoutes(
             scope: stored.scope || undefined,
             client_id: stored.clientId,
             token_type: boundJkt(decoded) ? 'DPoP' : 'Bearer',
-            ...(boundJkt(decoded) ? { cnf: { jkt: boundJkt(decoded) } } : {}),
+            ...(cnfClaim(boundJkt(decoded), boundX5t(decoded)) ? { cnf: cnfClaim(boundJkt(decoded), boundX5t(decoded)) } : {}),
             exp: stored.expiresAt,
             iat: typeof decoded.iat === 'number' ? decoded.iat : undefined,
             jti: stored.jti,
@@ -1378,7 +1430,8 @@ export function registerOAuthRoutes(
     scopes_supported: ['openid', 'profile', 'email'],
     response_types_supported: ['code'],
     grant_types_supported: ['authorization_code', 'refresh_token', 'client_credentials', 'urn:ietf:params:oauth:grant-type:device_code', 'urn:ietf:params:oauth:grant-type:jwt-bearer', TOKEN_EXCHANGE_GRANT_TYPE],
-    token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post', 'client_secret_jwt', 'private_key_jwt', 'none'],
+    token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post', 'client_secret_jwt', 'private_key_jwt', ...(deps.mtls ? MTLS_AUTH_METHODS : []), 'none'],
+    ...(deps.mtls ? { tls_client_certificate_bound_access_tokens: true } : {}),
     token_endpoint_auth_signing_alg_values_supported: [...CLIENT_ASSERTION_ALGS, ...CLIENT_SECRET_JWT_ALGS],
     request_parameter_supported: true,
     request_object_signing_alg_values_supported: [...REQUEST_OBJECT_SIGNING_ALGS],
@@ -1433,6 +1486,15 @@ export function registerOAuthRoutes(
         if (err.dpopNonce !== undefined) reply.header('dpop-nonce', err.dpopNonce);
         return reply.status(401).header('www-authenticate', `DPoP error="${err.code}", algs="${DPOP_SIGNING_ALGS.join(' ')}"`)
           .send({ error: err.code, ...(err.description ? { error_description: err.description } : {}) });
+      }
+    }
+
+    // RFC 8705 §3: a certificate-bound token is only usable over a connection presenting that certificate.
+    const boundCert = boundX5t(payload);
+    if (boundCert !== null) {
+      const cert = presentedCertificate(deps.mtls, req.headers, req.raw.rawHeaders);
+      if (!cert || !safeEqual(certThumbprint(cert), boundCert)) {
+        return reply.status(401).header('www-authenticate', `${scheme} error="invalid_token"`).send({ error: 'invalid_token' });
       }
     }
 

@@ -5,6 +5,7 @@ import { registerOAuthRoutes, type OAuthDeps } from './oauth.js';
 import type { SessionParticipation } from './session.js';
 import { registerExtensionRoutes, type RegistrationPolicy } from './device-grant.js';
 import { registerAdminTrustedIssuerRoutes } from './admin-trusted-issuers.js';
+import type { MtlsConfig } from './mtls.js';
 import type { Clock, Random, Signer, Store } from './ports.js';
 import { Metrics, ROUTES } from './metrics.js';
 import type { ConformanceControls } from './sut/capabilities.js';
@@ -93,6 +94,8 @@ export interface Deps {
    * Unset = forwarding headers are ignored and the peer address keys the rate limiter.
    */
   trustProxy?: boolean | string | undefined;
+  /** RFC 8705 trusted-proxy mTLS; absent means mTLS auth and bound tokens are disabled. */
+  mtls?: MtlsConfig | undefined;
   /** Span boundary with fixed, secret-free names; caller controls exporter and sampling. */
   trace?: ((name: string) => () => void) | undefined;
   /** Known social providers and the secret used to sign their one-time state cookie. */

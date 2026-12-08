@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS clients (
   backchannel_logout_uri TEXT,
   backchannel_logout_session_required INTEGER,
   frontchannel_logout_uri TEXT,
-  frontchannel_logout_session_required INTEGER
+  frontchannel_logout_session_required INTEGER,
+  mtls TEXT
 );
 CREATE TABLE IF NOT EXISTS authorization_codes (
   code_hash TEXT PRIMARY KEY,
@@ -140,6 +141,7 @@ interface ClientRow {
   backchannel_logout_session_required: number | null;
   frontchannel_logout_uri: string | null;
   frontchannel_logout_session_required: number | null;
+  mtls: string | null;
 }
 
 interface DeviceRow {
@@ -287,8 +289,8 @@ const ops = {
 
   saveClient(db: DatabaseSync, c: ClientRecord): void {
     db.prepare(
-      `INSERT INTO clients (client_id, client_secret_hash, redirect_uris, grant_types, scopes, enabled, registration, token_endpoint_auth_method, client_secret_key, jwks, jwks_uri, resources, allowed_actors, require_signed_request_object, authorization_details_types, post_logout_redirect_uris, backchannel_logout_uri, backchannel_logout_session_required, frontchannel_logout_uri, frontchannel_logout_session_required)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO clients (client_id, client_secret_hash, redirect_uris, grant_types, scopes, enabled, registration, token_endpoint_auth_method, client_secret_key, jwks, jwks_uri, resources, allowed_actors, require_signed_request_object, authorization_details_types, post_logout_redirect_uris, backchannel_logout_uri, backchannel_logout_session_required, frontchannel_logout_uri, frontchannel_logout_session_required, mtls)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(client_id) DO UPDATE SET client_secret_hash=excluded.client_secret_hash,
          redirect_uris=excluded.redirect_uris, grant_types=excluded.grant_types,
          scopes=excluded.scopes, enabled=excluded.enabled, registration=excluded.registration,
@@ -297,7 +299,7 @@ const ops = {
          authorization_details_types=excluded.authorization_details_types,
          post_logout_redirect_uris=excluded.post_logout_redirect_uris, backchannel_logout_uri=excluded.backchannel_logout_uri,
          backchannel_logout_session_required=excluded.backchannel_logout_session_required,
-         frontchannel_logout_uri=excluded.frontchannel_logout_uri, frontchannel_logout_session_required=excluded.frontchannel_logout_session_required`,
+         frontchannel_logout_uri=excluded.frontchannel_logout_uri, frontchannel_logout_session_required=excluded.frontchannel_logout_session_required, mtls=excluded.mtls`,
     ).run(
       c.clientId, c.clientSecretHash, JSON.stringify(c.redirectUris), JSON.stringify(c.grantTypes), JSON.stringify(c.scopes),
       c.enabled ? 1 : 0, c.registration ? JSON.stringify(c.registration) : null,
@@ -311,6 +313,7 @@ const ops = {
       c.backchannelLogoutSessionRequired === undefined ? null : (c.backchannelLogoutSessionRequired ? 1 : 0),
       c.frontchannelLogoutUri ?? null,
       c.frontchannelLogoutSessionRequired === undefined ? null : (c.frontchannelLogoutSessionRequired ? 1 : 0),
+      c.mtls ? JSON.stringify(c.mtls) : null,
     );
   },
 
@@ -402,6 +405,7 @@ const ops = {
       ...(r.allowed_actors ? { allowedActors: JSON.parse(r.allowed_actors) as string[] } : {}),
       ...(r.require_signed_request_object === 1 ? { requireSignedRequestObject: true } : {}),
       ...(r.authorization_details_types ? { authorizationDetailsTypesSupported: JSON.parse(r.authorization_details_types) as string[] } : {}),
+      ...(r.mtls ? { mtls: JSON.parse(r.mtls) as ClientRecord['mtls'] } : {}),
       ...(r.registration ? { registration: JSON.parse(r.registration) as ClientRecord['registration'] } : {}),
       ...(r.post_logout_redirect_uris ? { postLogoutRedirectUris: JSON.parse(r.post_logout_redirect_uris) as string[] } : {}),
       ...(r.backchannel_logout_uri ? { backchannelLogoutUri: r.backchannel_logout_uri } : {}),
@@ -850,7 +854,7 @@ export class SqliteStore implements Store {
     const cols = db.prepare('PRAGMA table_info(clients)').all() as unknown as Array<{ name: string }>;
     if (!cols.some((c) => c.name === 'registration')) db.exec('ALTER TABLE clients ADD COLUMN registration TEXT');
     // Databases created before private_key_jwt (RFC 7523 §2.2) lack the client key columns.
-    for (const col of ['token_endpoint_auth_method', 'jwks', 'jwks_uri', 'resources']) {
+    for (const col of ['token_endpoint_auth_method', 'jwks', 'jwks_uri', 'resources', 'mtls']) {
       if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE clients ADD COLUMN ${col} TEXT`);
     }
     // Databases created before client_secret_jwt lack the sealed client key column.
