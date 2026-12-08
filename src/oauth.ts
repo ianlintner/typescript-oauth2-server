@@ -94,6 +94,8 @@ export interface OAuthDeps {
   refreshTokenTtl?: number | undefined;
   /** RFC 8705 trusted-proxy mTLS ingress; absent disables mTLS client auth and bound tokens. */
   mtls?: MtlsConfig | undefined;
+  /** Invalid-client rate limit; defaults to DEFAULT_CLIENT_AUTH_LIMIT. */
+  clientAuthLimit?: { maxFailures: number; windowSeconds: number } | undefined;
   /**
    * Per-source bound (requests per 60s) declared on the bounded routes for static analysis.
    * The hook enforces the operator's configured value; this only needs to be the effective max.
@@ -187,7 +189,8 @@ export function rejectDuplicates(params: URLSearchParams): void {
 function redirectTo(reply: FastifyReply, redirectUri: string, params: Record<string, string | undefined>) {
   const url = new URL(redirectUri);
   for (const [key, value] of Object.entries(params)) if (value !== undefined) url.searchParams.set(key, value);
-  return reply.status(302).header('location', url.toString()).send();
+  // RFC 9700 §4.2.4/§4.12: keep the code/error out of Referer headers and caches.
+  return reply.status(302).header('location', url.toString()).header('referrer-policy', 'no-referrer').header('cache-control', 'no-store').send();
 }
 
 /**
@@ -279,6 +282,9 @@ async function authenticateByAssertion(deps: OAuthDeps, assertion: string, claim
   return client;
 }
 
+/** Invalid-client rate limit defaults (RFC 9700 §4.2): 10 failures per client per 5-minute fixed window. */
+export const DEFAULT_CLIENT_AUTH_LIMIT = { maxFailures: 10, windowSeconds: 300 } as const;
+
 /**
  * client_secret_jwt (RFC 7523 §2.2): HS{256,384,512} assertion keyed by the
  * client's symmetric secret. Only clients registered with that method and with
@@ -328,27 +334,60 @@ function presentedClientId(req: FastifyRequest, form: URLSearchParams): string |
 }
 
 /**
- * Client authentication with bounded failures: once a client id or a source address has used up its
- * failures for the current window the request is refused with 429 before any credential work runs.
+ * RFC 9700 §4.2 invalid-client lockout key: the client id the request *claims*
+ * (form `client_id`, Basic user, or JWT assertion `iss`). It is never trusted
+ * for authentication; it only chooses a failure counter. Hashed so arbitrary
+ * attacker-supplied ids cannot grow the store with readable keys.
+ */
+function clientAuthFailureKey(req: FastifyRequest, form: URLSearchParams): string | undefined {
+  let id = presentedClientId(req, form);
+  if (id === undefined || id === '') {
+    const assertion = single(form, 'client_assertion');
+    if (assertion !== undefined) {
+      try {
+        const iss = (JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString('utf8')) as Record<string, unknown>).iss;
+        if (typeof iss === 'string' && iss !== '') id = iss;
+      } catch { /* malformed assertions are refused by the verifier below */ }
+    }
+  }
+  return id === undefined || id === '' ? undefined : `cauth:${createHash('sha256').update(id).digest('base64url')}`;
+}
+
+/**
+ * Client authentication with bounded failures. Two independent store-backed
+ * defenses apply before any credential work runs: the general source/client
+ * throttle (`throttle.ts`) and the RFC 9700 per-claimed-client invalid-client
+ * lockout (`clientAuthLimit`). An invalid_client failure increments both.
+ * Assertion replay protection remains in the underlying credential checks.
  */
 export async function authenticateClient(deps: OAuthDeps, req: FastifyRequest, form: URLSearchParams): Promise<ClientRecord> {
   const limits = resolveThrottle(deps);
-  if (!limits) return authenticateClientUnthrottled(deps, req, form);
+  // `throttle: false` disables every failure bound, including RFC 9700's
+  // invalid-client lockout (conformance mode relies on unbounded retries).
+  const authLimit = limits === null ? null : deps.clientAuthLimit ?? DEFAULT_CLIENT_AUTH_LIMIT;
   const now = deps.clock.now();
   const id = presentedClientId(req, form);
-  const sourceKey = failureKey.source(req);
-  const source = await deps.store.peekWindow(sourceKey, now);
-  if (source && source.count >= limits.maxFailuresPerSource) throw tooManyRequests(source.resetAt, now);
-  const client = id ? await deps.store.peekWindow(failureKey.client(id), now) : null;
-  if (client && client.count >= limits.maxFailuresPerClient) throw tooManyRequests(client.resetAt, now);
+  const authKey = limits === null ? undefined : clientAuthFailureKey(req, form);
+  const authWindow = authKey === undefined || authLimit === null ? null : await deps.store.peekWindow(authKey, now);
+  if (authWindow && authLimit && authWindow.count >= authLimit.maxFailures) {
+    throw new OAuthError('temporarily_unavailable', 'too many failed client authentication attempts',
+      { retryAfter: Math.max(1, authWindow.resetAt - now) });
+  }
+  const sourceKey = limits ? failureKey.source(req) : undefined;
+  const sourceWindow = sourceKey === undefined ? null : await deps.store.peekWindow(sourceKey, now);
+  if (sourceWindow && limits && sourceWindow.count >= limits.maxFailuresPerSource) throw tooManyRequests(sourceWindow.resetAt, now);
+  const clientKey = limits && id ? failureKey.client(id) : undefined;
+  const clientWindow = clientKey === undefined ? null : await deps.store.peekWindow(clientKey, now);
+  if (clientWindow && limits && clientWindow.count >= limits.maxFailuresPerClient) throw tooManyRequests(clientWindow.resetAt, now);
   const lookup: ClientLookup = { registered: false };
   try {
     return await authenticateClientUnthrottled(deps, req, form, lookup);
   } catch (err) {
     if (err instanceof OAuthError && err.code === 'invalid_client') {
-      await deps.store.recordWindowHit(sourceKey, limits.windowSeconds, now);
+      if (authKey !== undefined && authLimit) await deps.store.recordWindowHit(authKey, authLimit.windowSeconds, now);
+      if (sourceKey !== undefined && limits) await deps.store.recordWindowHit(sourceKey, limits.windowSeconds, now);
       // Only registered ids get their own counter, so rotating random ids cannot grow storage.
-      if (id !== undefined && lookup.registered) await deps.store.recordWindowHit(failureKey.client(id), limits.windowSeconds, now);
+      if (clientKey !== undefined && lookup.registered && limits) await deps.store.recordWindowHit(clientKey, limits.windowSeconds, now);
     }
     throw err;
   }
