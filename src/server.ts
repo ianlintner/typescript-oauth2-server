@@ -47,6 +47,8 @@ export interface Deps {
   /** Single internal hook for back-/front-channel notification (tickets 4/5 consume it). */
   onLogout?: OAuthDeps['onLogout'];
   refreshTokenTtl?: number | undefined;
+  /** Invalid-client rate limit (RFC 9700 §4.2); defaults to 10 failures / 300s per client. */
+  clientAuthLimit?: OAuthDeps['clientAuthLimit'];
   /**
    * Per-source request bound on /oauth/userinfo and /oauth/logout, in requests per 60s.
    * `false` disables it; a positive integer overrides the default (300). Enforced by

@@ -92,6 +92,7 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     conformance,
     conformanceControls,
     adminToken: config.adminToken,
+    clientAuthLimit: config.clientAuthLimit,
     socialProviders: config.socialProviders,
     socialStateSecret: config.sessionSecret,
     // In conformance mode every provider endpoint is pinned to the runner's

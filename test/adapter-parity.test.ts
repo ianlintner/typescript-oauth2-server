@@ -138,6 +138,13 @@ for (const [name, make] of factories) {
       assert.equal(await a.getRefreshToken(`child-${id}`, 1001), null);
       assert.deepEqual(await Promise.all([a.consumeDpopJti(proof, 2000, 1000), b.consumeDpopJti(proof, 2000, 1000)]).then(x => x.sort()), [false, true]);
       assert.equal(await b.consumeDpopJti(proof, 3000, 2000), true);
+      const rl = `rl-${id}`;
+      assert.equal(await a.peekWindow(rl, 1000), null);
+      await Promise.all([a.recordWindowHit(rl, 60, 1000), b.recordWindowHit(rl, 60, 1000)]);
+      assert.equal((await b.peekWindow(rl, 1059))?.count, 2);
+      assert.equal(await a.peekWindow(rl, 1060), null);
+      await a.recordWindowHit(rl, 60, 1060);
+      assert.equal((await a.peekWindow(rl, 1060))?.count, 1);
     } finally { await a.close(); await b.close(); }
   });
   test(`${name}: grant cascade revokes access tokens in the same transaction`, async () => {
