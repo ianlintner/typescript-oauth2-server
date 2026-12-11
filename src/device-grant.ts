@@ -497,11 +497,14 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     const client = await authenticateClient(deps, req, form);
     if (!client.grantTypes.includes('authorization_code')) throw new OAuthError('unauthorized_client');
 
-    const params: Record<string, string> = {};
+    // Use a Map (not bracket assignment) so a pushed form parameter can never
+    // write an arbitrary property on the params object, including __proto__.
+    const entries = new Map<string, string>();
     for (const key of form.keys()) {
       if (key === 'client_id' || key === 'client_secret') continue;
-      params[key] = single(form, key) ?? '';
+      entries.set(key, single(form, key) ?? '');
     }
+    const params: Record<string, string> = Object.fromEntries(entries);
     // Never allow a request_uri to piggy-back into a pushed request.
     delete params.request_uri;
     // RFC 9126 §2.3: validate the request at push time as the authorization endpoint would.
@@ -691,7 +694,13 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     record.redirectUris = redirectUris;
     record.grantTypes = grantTypes;
     record.scopes = scope.split(' ').filter((s) => s !== '');
-    Object.assign(record, logout.record);
+    // Copy only the five validated logout-registration properties (explicitly absent
+    // ones are copied as `undefined` to clear a previously registered value).
+    if (Object.hasOwn(logout.record, 'postLogoutRedirectUris')) record.postLogoutRedirectUris = logout.record.postLogoutRedirectUris;
+    if (Object.hasOwn(logout.record, 'backchannelLogoutUri')) record.backchannelLogoutUri = logout.record.backchannelLogoutUri;
+    if (Object.hasOwn(logout.record, 'backchannelLogoutSessionRequired')) record.backchannelLogoutSessionRequired = logout.record.backchannelLogoutSessionRequired;
+    if (Object.hasOwn(logout.record, 'frontchannelLogoutUri')) record.frontchannelLogoutUri = logout.record.frontchannelLogoutUri;
+    if (Object.hasOwn(logout.record, 'frontchannelLogoutSessionRequired')) record.frontchannelLogoutSessionRequired = logout.record.frontchannelLogoutSessionRequired;
     if (idTokenAlg !== undefined) {
       if (idTokenAlg === null) delete record.idTokenSignedResponseAlg;
       else record.idTokenSignedResponseAlg = idTokenAlg;
