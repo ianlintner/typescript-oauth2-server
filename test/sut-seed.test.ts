@@ -67,8 +67,12 @@ test('schema violations are rejected', () => {
   rejects((s) => ((s.clients as Array<Record<string, unknown>>)[0]!.token_endpoint_auth_method = 'private_key_jwt'), /private_key_jwt/);
   rejects((s) => ((s.users as Array<Record<string, unknown>>)[0]!.password = ''), /password/);
   rejects((s) => ((s.users as Array<Record<string, unknown>>)[0]!.email = 'x'), /email/);
-  rejects((s) => ((s.clients as Array<Record<string, unknown>>)[0]!.id_token_signed_response_alg = 'ES384'), /cannot be honored yet/);
-  rejects((s) => ((s.clients as Array<Record<string, unknown>>)[0]!.introspection_signed_response_alg = 'PS256'), /cannot be honored yet/);
+  rejects((s) => ((s.clients as Array<Record<string, unknown>>)[0]!.id_token_signed_response_alg = 123), /recognized JWS algorithm/);
+  rejects((s) => ((s.clients as Array<Record<string, unknown>>)[0]!.introspection_signed_response_alg = 'none'), /recognized JWS algorithm/);
+  assert.doesNotThrow(() => parseSeed(JSON.stringify({
+    ...structuredClone(minimal),
+    clients: [{ ...(minimal.clients[0] as object), id_token_signed_response_alg: 'ES384', introspection_signed_response_alg: 'PS256' }],
+  })));
 });
 
 test('inconsistent client definitions are rejected', () => {

@@ -79,6 +79,17 @@ export interface ClientRecord {
   backchannelLogoutSessionRequired?: boolean | undefined;
   frontchannelLogoutUri?: string | null | undefined;
   frontchannelLogoutSessionRequired?: boolean | undefined;
+  /**
+   * OIDC Registration 1.0 §2 `id_token_signed_response_alg`. Absent means the
+   * signer's default algorithm (D-TALG-5); values are validated against the
+   * configured keyring at registration and seed load, never substituted.
+   */
+  idTokenSignedResponseAlg?: string | null | undefined;
+  /**
+   * RFC 9701 §6 `introspection_signed_response_alg`. Stored and validated here;
+   * the JWT introspection response itself is a later slice.
+   */
+  introspectionSignedResponseAlg?: string | null | undefined;
 }
 
 export interface ClientMtls {

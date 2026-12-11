@@ -25,6 +25,10 @@ export interface SeedClient {
   backchannelLogoutSessionRequired?: boolean;
   frontchannelLogoutUri?: string | null;
   frontchannelLogoutSessionRequired?: boolean;
+  /** OIDC Registration §2; validated against the configured keyring before startup. */
+  idTokenSignedResponseAlg?: string;
+  /** RFC 9701 §6; stored only in this slice. */
+  introspectionSignedResponseAlg?: string;
 }
 export interface SeedUser {
   username: string;
@@ -255,9 +259,12 @@ function parseClient(raw: unknown, index: number): SeedClient {
   }
   const allowedActors = c.allowed_actors === undefined ? undefined : strArray(c, 'allowed_actors', where);
   if (allowedActors?.some((a) => a === '')) fail(`${where}: allowed_actors entries must be nonempty`);
-  for (const field of ['id_token_signed_response_alg', 'introspection_signed_response_alg']) {
+  const signingAlgs: Record<string, string | undefined> = {};
+  for (const field of ['id_token_signed_response_alg', 'introspection_signed_response_alg'] as const) {
     if (c[field] !== undefined) {
-      fail(`${where}: ${field} cannot be honored yet (per-client signing algorithms are a later slice; refusing instead of silently dropping it)`);
+      const alg = c[field];
+      if (typeof alg !== 'string' || !ALG_RE.test(alg)) fail(`${where}: ${field} must be a recognized JWS algorithm`);
+      signingAlgs[field] = alg;
     }
   }
   const postLogoutRedirectUris = c.post_logout_redirect_uris === undefined ? undefined : parseLogoutRedirectUris(c.post_logout_redirect_uris, where);
@@ -265,7 +272,11 @@ function parseClient(raw: unknown, index: number): SeedClient {
   const frontchannelLogoutUri = c.frontchannel_logout_uri === undefined ? undefined : parseLogoutUri(c.frontchannel_logout_uri, 'frontchannel_logout_uri', where);
   const backchannelLogoutSessionRequired = c.backchannel_logout_session_required === undefined ? undefined : parseSessionRequired(c.backchannel_logout_session_required, 'backchannel_logout_session_required', where);
   const frontchannelLogoutSessionRequired = c.frontchannel_logout_session_required === undefined ? undefined : parseSessionRequired(c.frontchannel_logout_session_required, 'frontchannel_logout_session_required', where);
-  return { clientId, clientSecret: secret, ...(method ? { tokenEndpointAuthMethod: method } : {}), redirectUris, grantTypes, scopes, ...(jwks ? { jwks } : {}), ...(allowedActors ? { allowedActors } : {}), ...(postLogoutRedirectUris ? { postLogoutRedirectUris } : {}), ...(backchannelLogoutUri !== undefined ? { backchannelLogoutUri } : {}), ...(backchannelLogoutSessionRequired !== undefined ? { backchannelLogoutSessionRequired } : {}), ...(frontchannelLogoutUri !== undefined ? { frontchannelLogoutUri } : {}), ...(frontchannelLogoutSessionRequired !== undefined ? { frontchannelLogoutSessionRequired } : {}) };
+  return {
+    clientId, clientSecret: secret, ...(method ? { tokenEndpointAuthMethod: method } : {}), redirectUris, grantTypes, scopes, ...(jwks ? { jwks } : {}), ...(allowedActors ? { allowedActors } : {}),
+    ...(signingAlgs.id_token_signed_response_alg ? { idTokenSignedResponseAlg: signingAlgs.id_token_signed_response_alg } : {}),
+    ...(signingAlgs.introspection_signed_response_alg ? { introspectionSignedResponseAlg: signingAlgs.introspection_signed_response_alg } : {}),
+    ...(postLogoutRedirectUris ? { postLogoutRedirectUris } : {}), ...(backchannelLogoutUri !== undefined ? { backchannelLogoutUri } : {}), ...(backchannelLogoutSessionRequired !== undefined ? { backchannelLogoutSessionRequired } : {}), ...(frontchannelLogoutUri !== undefined ? { frontchannelLogoutUri } : {}), ...(frontchannelLogoutSessionRequired !== undefined ? { frontchannelLogoutSessionRequired } : {}) };
 }
 
 /** Parse and validate a YAML or JSON seed document. Any defect throws SeedError: no partial seed, no defaults for invalid input. */
@@ -382,6 +393,24 @@ export function assertProvisionable(
   return seed.signingKeys;
 }
 
+/**
+ * Fail-closed startup validation (D-TALG-5): every per-client signing alg in
+ * the seed must have a current key in the configured keyring. `none`, `HS*`,
+ * unknown algs and algs that are merely provisionable but not configured are
+ * all refused — never substituted with the default.
+ */
+export function assertSeedClientAlgs(seed: Seed, signer: { algs(): readonly string[] }): void {
+  const configured = new Set(signer.algs());
+  for (const client of seed.clients) {
+    for (const field of ['idTokenSignedResponseAlg', 'introspectionSignedResponseAlg'] as const) {
+      const alg = client[field];
+      if (alg !== undefined && !configured.has(alg)) {
+        fail(`client ${JSON.stringify(client.clientId)}: ${field} ${JSON.stringify(alg)} is not configured in the signing keyring`);
+      }
+    }
+  }
+}
+
 /** Options for seed application. `idempotent` is only for disposable shared-store conformance runs. */
 export interface ApplySeedOptions {
   /** Accept an already-present seed client when it matches the seed exactly. */
@@ -414,7 +443,8 @@ async function sameClient(
   }
   const fields = ['redirectUris', 'grantTypes', 'scopes', 'enabled', 'tokenEndpointAuthMethod', 'jwks', 'allowedActors',
     'postLogoutRedirectUris', 'backchannelLogoutUri', 'backchannelLogoutSessionRequired',
-    'frontchannelLogoutUri', 'frontchannelLogoutSessionRequired'] as const;
+    'frontchannelLogoutUri', 'frontchannelLogoutSessionRequired',
+    'idTokenSignedResponseAlg', 'introspectionSignedResponseAlg'] as const;
   for (const key of fields) {
     if (JSON.stringify(stored[key] ?? null) !== JSON.stringify(expected[key] ?? null)) return false;
   }
@@ -443,6 +473,8 @@ export async function applySeed(seed: Seed, store: Store, hmacKey?: Buffer, opti
       ...(c.backchannelLogoutSessionRequired !== undefined ? { backchannelLogoutSessionRequired: c.backchannelLogoutSessionRequired } : {}),
       ...(c.frontchannelLogoutUri !== undefined ? { frontchannelLogoutUri: c.frontchannelLogoutUri } : {}),
       ...(c.frontchannelLogoutSessionRequired !== undefined ? { frontchannelLogoutSessionRequired: c.frontchannelLogoutSessionRequired } : {}),
+      ...(c.idTokenSignedResponseAlg !== undefined ? { idTokenSignedResponseAlg: c.idTokenSignedResponseAlg } : {}),
+      ...(c.introspectionSignedResponseAlg !== undefined ? { introspectionSignedResponseAlg: c.introspectionSignedResponseAlg } : {}),
     });
   }
   const plaintextByClient = new Map(seed.clients.map((c) => [c.clientId, c.clientSecret]));
