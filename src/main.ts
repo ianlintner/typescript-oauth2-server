@@ -15,6 +15,7 @@ import type { ConsentHook } from './oauth.js';
 import { assertSafeForConformance, conformanceModeFromEnv, sharedConformanceStore } from './sut/mode.js';
 import { buildConformanceControls } from './sut/capabilities.js';
 import { applySeed, assertProvisionable, loadSeed } from './sut/seed.js';
+import { buildConformanceSigningPlan } from './conformance/signing.js';
 import { createTestRegistry, LOGIN_PATH, makeConsent, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, makeTestSessionId, registerTestLoginRoutes, rememberLoginRequest } from './sut/routes.js';
 import { createBackchannelLogoutHandler } from './backchannel-logout.js';
 import { setNetGuard } from './net-guard.js';
@@ -34,10 +35,20 @@ export interface RunningServer {
  */
 export async function startServer(env: Record<string, string | undefined>): Promise<RunningServer> {
   const config = loadConfig(env);
-  const signer = config.signingKeys
-    ? await createKeyringSigner(config.signingKeys, config.defaultSigningAlg)
-    : await createJoseSigner(config.signingKeyPem, config.signingKeyId);
   const mode = conformanceModeFromEnv(env);
+  // Conformance keys are generated from the seed, so guard the mode and load
+  // (and fully validate) the seed BEFORE any key material is generated.
+  if (mode.enabled) assertSafeForConformance(env, config);
+  const seed = mode.enabled ? await loadSeed(mode.seedPath!) : undefined;
+  if (seed) assertProvisionable(seed, config);
+  const signer = seed
+    ? await createKeyringSigner(
+      (await buildConformanceSigningPlan(seed, config, env)).entries,
+      config.defaultSigningAlg,
+    )
+    : config.signingKeys
+      ? await createKeyringSigner(config.signingKeys, config.defaultSigningAlg)
+      : await createJoseSigner(config.signingKeyPem, config.signingKeyId);
   const sharedStore = mode.enabled && sharedConformanceStore(env, config);
   const store: Store = config.storage === 'postgres'
     ? new PostgresStore(config.databaseUrl!)
@@ -54,25 +65,23 @@ export async function startServer(env: Record<string, string | undefined>): Prom
   const conformanceControls = mode.enabled
     ? buildConformanceControls(sharedStore ? { instances: instances ?? [] } : undefined)
     : undefined;
-  if (mode.enabled) {
-    assertSafeForConformance(env, config);
+  if (mode.enabled && seed) {
     // Conformance is loopback-only and fail-closed; allow the contract's
     // 127.0.0.1 JWKS/back-channel receivers without opening private ranges.
     setNetGuard({ allowLoopback: true });
-    const seed = await loadSeed(mode.seedPath!);
-    assertProvisionable(seed, { issuer: config.issuer, signingKeyId: config.signingKeyId });
     await applySeed(seed, store, deriveClientHmacKey(config.sessionSecret), { idempotent: sharedStore });
     registry = createTestRegistry(seed.users, systemClock);
     consent = makeConsent(seed.users, seed.clients);
     // Only the guarded conformance bootstrap publishes this detail. It carries
     // counts and key ids, never secrets, and disappears entirely outside mode.
+    // The ids come from the signer's published JWKS: what the keyring can
+    // actually issue, not a paper plan derived from env + seed.
+    const published = await signer.publicJwks();
     conformance = {
       seedApplied: true,
       clients: seed.clients.length,
       users: seed.users.length,
-      // The published JWKS always contains the active config key; the seed may
-      // declare additional key ids. Deduplicate, never emit key material.
-      signingKeyIds: [...new Set([config.signingKeyId, ...seed.signingKeys.map((key) => key.kid)])],
+      signingKeyIds: published.keys.map((key) => String(key.kid)),
     };
   }
   const sessionParticipation = registry ? new InMemorySessionParticipation() : undefined;

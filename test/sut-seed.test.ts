@@ -67,6 +67,8 @@ test('schema violations are rejected', () => {
   rejects((s) => ((s.clients as Array<Record<string, unknown>>)[0]!.token_endpoint_auth_method = 'private_key_jwt'), /private_key_jwt/);
   rejects((s) => ((s.users as Array<Record<string, unknown>>)[0]!.password = ''), /password/);
   rejects((s) => ((s.users as Array<Record<string, unknown>>)[0]!.email = 'x'), /email/);
+  rejects((s) => ((s.clients as Array<Record<string, unknown>>)[0]!.id_token_signed_response_alg = 'ES384'), /cannot be honored yet/);
+  rejects((s) => ((s.clients as Array<Record<string, unknown>>)[0]!.introspection_signed_response_alg = 'PS256'), /cannot be honored yet/);
 });
 
 test('inconsistent client definitions are rejected', () => {
@@ -92,16 +94,19 @@ test('duplicates and dangling references are rejected', () => {
 test('signing keys follow the schema; unprovisionable keys are refused before readiness', () => {
   const ok = parseSeed(JSON.stringify({ ...minimal, signingKeys: [{ kid: 'k1', alg: 'ES256', use: 'sig' }] }));
   assert.deepEqual(ok.signingKeys, [{ kid: 'k1', alg: 'ES256' }]);
-  assert.doesNotThrow(() => assertProvisionable(ok, { issuer: minimal.issuer, signingKeyId: 'k1' }));
+  assert.deepEqual(assertProvisionable(ok, { issuer: minimal.issuer }), [{ kid: 'k1', alg: 'ES256' }]);
+  // Contract §2d: D-TALG-1 algs (incl. EdDSA) and legacy HS* parse, but only
+  // D-TALG-1 can be provisioned — HS* and unknown algs fail closed.
+  const ed = parseSeed(JSON.stringify({ ...minimal, signingKeys: [{ kid: 'k-ed', alg: 'EdDSA' }] }));
+  assert.deepEqual(assertProvisionable(ed, { issuer: minimal.issuer }), [{ kid: 'k-ed', alg: 'EdDSA' }]);
+  const hs = parseSeed(JSON.stringify({ ...minimal, signingKeys: [{ kid: 'k-hs', alg: 'HS256' }] }));
+  assert.throws(() => assertProvisionable(hs, { issuer: minimal.issuer }), /cannot be provisioned/);
   rejects((s) => (s.signingKeys = [{ kid: '', alg: 'ES256' }]), /kid/);
   rejects((s) => (s.signingKeys = [{ kid: 'a', alg: 'nonsense' }]), /alg/);
   rejects((s) => (s.signingKeys = [{ kid: 'a', alg: 'ES256', use: 'enc' }]), /use/);
   rejects((s) => (s.signingKeys = [{ kid: 'a', alg: 'ES256', d: 'secret' }]), /unknown property "d"/);
   rejects((s) => (s.signingKeys = [{ kid: 'a', alg: 'ES256' }, { kid: 'a', alg: 'ES256' }]), /duplicate signing key/);
-  const rs = parseSeed(JSON.stringify({ ...minimal, signingKeys: [{ kid: 'k1', alg: 'RS256' }] }));
-  assert.throws(() => assertProvisionable(rs, { issuer: minimal.issuer, signingKeyId: 'k1' }), /cannot be provisioned/);
-  assert.throws(() => assertProvisionable(ok, { issuer: minimal.issuer, signingKeyId: 'other' }), /does not match OAUTH2_SIGNING_KEY_ID/);
-  assert.throws(() => assertProvisionable(ok, { issuer: 'http://other.example', signingKeyId: 'k1' }), /does not match OAUTH2_ISSUER/);
+  assert.throws(() => assertProvisionable(ok, { issuer: 'http://other.example' }), /does not match OAUTH2_ISSUER/);
 });
 
 test('loadSeed aborts for a missing or unreadable file', async () => {
