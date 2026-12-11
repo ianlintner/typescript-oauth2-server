@@ -223,6 +223,31 @@ const LOGOUT_FLAG_KEYS = {
 } as const;
 
 /**
+ * OIDC Registration 1.0 §2 / RFC 9701 §6. A value must be a currently
+ * configured issuer signing alg; `none`, `HS*` and unknown values are refused
+ * with `invalid_client_metadata` and never replaced by a default. `null`
+ * clears a previously registered pin.
+ */
+function normalizeSigningAlg(meta: Record<string, unknown>, wireKey: string, availableAlgs: readonly string[]): string | null | undefined {
+  if (meta[wireKey] === undefined) return undefined;
+  const value = meta[wireKey];
+  if (value === null) return null;
+  if (typeof value !== 'string' || !availableAlgs.includes(value)) {
+    throw new OAuthError('invalid_client_metadata', `${wireKey} must be a configured signing algorithm`);
+  }
+  return value;
+}
+
+function signingAlgWire(
+  wire: Record<string, unknown>, getters: Record<string, string | null | undefined>,
+): Record<string, unknown> {
+  for (const [key, value] of Object.entries(getters)) {
+    if (value !== undefined) wire[key] = value ?? undefined;
+  }
+  return wire;
+}
+
+/**
  * OIDC RP-Initiated Logout §2, Back-Channel Logout §2.2 and Front-Channel Logout §2
  * client registration metadata. `null` clears a value; omitted keys are left untouched
  * on update (consistent with the rest of the RFC 7592 PUT handler).
@@ -539,6 +564,8 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     const meta = body as Record<string, unknown>;
 
     const logout = normalizeLogoutRegistration(meta);
+    const idTokenAlg = normalizeSigningAlg(meta, 'id_token_signed_response_alg', deps.signer.algs());
+    const introspectionAlg = normalizeSigningAlg(meta, 'introspection_signed_response_alg', deps.signer.algs());
     const redirectUris = normalizeRedirectUris(meta.redirect_uris, policy);
     if (redirectUris.length === 0) throw new OAuthError('invalid_redirect_uri', 'redirect_uris must not be empty');
     const authMethod = normalizeAuthMethod(meta.token_endpoint_auth_method);
@@ -562,7 +589,10 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       grant_types: grantTypes,
       response_types: responseTypes,
       scope,
-      ...logout.wire,
+      ...signingAlgWire(logout.wire, {
+        ...(idTokenAlg !== undefined ? { id_token_signed_response_alg: idTokenAlg } : {}),
+        ...(introspectionAlg !== undefined ? { introspection_signed_response_alg: introspectionAlg } : {}),
+      }),
     };
     if (jwks) metadata.jwks = jwks;
     for (const k of ['client_uri', 'logo_uri', 'tos_uri', 'policy_uri', 'jwks_uri', 'contacts']) {
@@ -578,6 +608,8 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       enabled: true,
       tokenEndpointAuthMethod: authMethod,
       ...logout.record,
+      ...(idTokenAlg ? { idTokenSignedResponseAlg: idTokenAlg } : {}),
+      ...(introspectionAlg ? { introspectionSignedResponseAlg: introspectionAlg } : {}),
       ...(jwks ? { tokenEndpointAuthMethod: 'private_key_jwt', jwks } : {}),
       ...(authMethod === 'client_secret_jwt' ? { tokenEndpointAuthMethod: authMethod, clientSecretKey: clientSecretKey ?? undefined } : {}),
       registration: { tokenHash: sha256(regToken), issuedAt: now, metadata },
@@ -613,6 +645,8 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     }
     const meta = body as Record<string, unknown>;
     const logout = normalizeLogoutRegistration(meta);
+    const idTokenAlg = normalizeSigningAlg(meta, 'id_token_signed_response_alg', deps.signer.algs());
+    const introspectionAlg = normalizeSigningAlg(meta, 'introspection_signed_response_alg', deps.signer.algs());
     const redirectUris = normalizeRedirectUris(meta.redirect_uris, policy);
     if (redirectUris.length === 0) throw new OAuthError('invalid_redirect_uri', 'redirect_uris must not be empty');
     const authMethod = meta.token_endpoint_auth_method === undefined
@@ -642,7 +676,10 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       grant_types: grantTypes,
       response_types: normalizeResponseTypes(meta.response_types),
       scope,
-      ...logout.wire,
+      ...signingAlgWire(logout.wire, {
+        ...(idTokenAlg !== undefined ? { id_token_signed_response_alg: idTokenAlg } : {}),
+        ...(introspectionAlg !== undefined ? { introspection_signed_response_alg: introspectionAlg } : {}),
+      }),
     };
     if (typeof meta.client_name === 'string') prev.metadata.client_name = meta.client_name;
     if (newJwks) {
@@ -655,6 +692,14 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     record.grantTypes = grantTypes;
     record.scopes = scope.split(' ').filter((s) => s !== '');
     Object.assign(record, logout.record);
+    if (idTokenAlg !== undefined) {
+      if (idTokenAlg === null) delete record.idTokenSignedResponseAlg;
+      else record.idTokenSignedResponseAlg = idTokenAlg;
+    }
+    if (introspectionAlg !== undefined) {
+      if (introspectionAlg === null) delete record.introspectionSignedResponseAlg;
+      else record.introspectionSignedResponseAlg = introspectionAlg;
+    }
     await deps.store.saveClient(record);
     return clientConfigHandler(req, reply);
   });

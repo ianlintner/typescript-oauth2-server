@@ -613,7 +613,7 @@ async function deviceCodeGrant(deps: OAuthDeps, client: ClientRecord, hash: stri
       iss: deps.issuer, sub: subject, aud: client.clientId,
       iat, exp: iat + ACCESS_TOKEN_TTL_SECONDS, jti: deps.random.token(16),
     };
-    body.id_token = await deps.signer.sign(idClaims);
+    body.id_token = await deps.signer.sign(idClaims, { alg: client.idTokenSignedResponseAlg ?? deps.signer.defaultAlg });
   }
 
   if (client.grantTypes.includes('refresh_token') && scopesList.length > 0) {
@@ -1080,7 +1080,7 @@ export function registerOAuthRoutes(
             idClaims.sid = record.sid;
             await deps.sessionParticipation?.record(record.sid, client.clientId);
           }
-          body.id_token = await deps.signer.sign(idClaims);
+          body.id_token = await deps.signer.sign(idClaims, { alg: client.idTokenSignedResponseAlg ?? deps.signer.defaultAlg });
         }
 
         // Refresh token
@@ -1245,7 +1245,7 @@ export function registerOAuthRoutes(
             idClaims.sid = consumed.sid;
             await deps.sessionParticipation?.record(consumed.sid, client.clientId);
           }
-          body.id_token = await deps.signer.sign(idClaims);
+          body.id_token = await deps.signer.sign(idClaims, { alg: client.idTokenSignedResponseAlg ?? deps.signer.defaultAlg });
         }
         return { body };
       });

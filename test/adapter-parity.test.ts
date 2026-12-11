@@ -175,6 +175,25 @@ for (const [name, make] of factories) {
 }
 
 for (const [name, make] of factories) {
+  test(`${name}: per-client signing algs round-trip on the client record`, async () => {
+    const a = make();
+    await a.init();
+    const id = `alg-${crypto.randomUUID()}`;
+    try {
+      await a.saveClient({
+        clientId: id, clientSecretHash: null, redirectUris: ['https://client.example/cb'], grantTypes: [], scopes: ['openid'], enabled: true,
+        idTokenSignedResponseAlg: 'ES384', introspectionSignedResponseAlg: 'PS256',
+      });
+      const stored = await a.getClient(id);
+      assert.equal(stored?.idTokenSignedResponseAlg, 'ES384');
+      assert.equal(stored?.introspectionSignedResponseAlg, 'PS256');
+      // A partial update clears an absent field instead of leaving a stale pin.
+      await a.saveClient({ clientId: id, clientSecretHash: null, redirectUris: [], grantTypes: [], scopes: [], enabled: true });
+      const updated = await a.getClient(id);
+      assert.equal(updated?.idTokenSignedResponseAlg, undefined);
+      assert.equal(updated?.introspectionSignedResponseAlg, undefined);
+    } finally { await a.close(); }
+  });
   test(`${name}: OIDC logout client registration metadata survives save/load and update`, async () => {
     const a = make();
     await a.init();

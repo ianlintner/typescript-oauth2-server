@@ -14,7 +14,7 @@ import type { Store } from './ports.js';
 import type { ConsentHook } from './oauth.js';
 import { assertSafeForConformance, conformanceModeFromEnv, sharedConformanceStore } from './sut/mode.js';
 import { buildConformanceControls } from './sut/capabilities.js';
-import { applySeed, loadSeed } from './sut/seed.js';
+import { applySeed, assertSeedClientAlgs, loadSeed } from './sut/seed.js';
 import { buildConformanceSigningPlan } from './conformance/signing.js';
 import { createTestRegistry, LOGIN_PATH, makeConsent, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, makeTestSessionId, registerTestLoginRoutes, rememberLoginRequest } from './sut/routes.js';
 import { createBackchannelLogoutHandler } from './backchannel-logout.js';
@@ -46,6 +46,9 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     : config.signingKeys
       ? await createKeyringSigner(config.signingKeys, config.defaultSigningAlg)
       : await createJoseSigner(config.signingKeyPem, config.signingKeyId);
+  // D-TALG-5: a seed that pins an algorithm absent from the live keyring is a
+  // startup error, not a silent fallback to the server default.
+  if (seed) assertSeedClientAlgs(seed, signer);
   const sharedStore = mode.enabled && sharedConformanceStore(env, config);
   const store: Store = config.storage === 'postgres'
     ? new PostgresStore(config.databaseUrl!)
