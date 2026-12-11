@@ -1,4 +1,4 @@
-import { importJWK, jwtVerify, type JWK } from 'jose';
+import { verifyOwnJwt } from './own-jwt.js';
 import { OAuthError } from './errors.js';
 import { ACCESS_TOKEN_TYP } from './oauth.js';
 import type { ClientRecord } from './ports.js';
@@ -91,14 +91,11 @@ function actClaim(levels: Actor[]): Record<string, unknown> | undefined {
 async function resolveToken(deps: OAuthDeps, raw: string, which: 'subject' | 'actor', maxDepth: number): Promise<ResolvedToken> {
   let payload: Record<string, unknown>;
   try {
-    const jwks = await deps.signer.publicJwks();
-    const key = await importJWK(jwks.keys[0] as unknown as JWK, 'ES256');
-    payload = (await jwtVerify(raw, key, {
+    payload = await verifyOwnJwt(deps.signer, raw, {
       issuer: deps.issuer,
-      algorithms: ['ES256'],
       typ: ACCESS_TOKEN_TYP, // only JWT access tokens are acceptable subject/actor tokens
       currentDate: new Date(deps.clock.now() * 1000),
-    })).payload as Record<string, unknown>;
+    }) as Record<string, unknown>;
   } catch {
     return reject(`${which}_token is not a valid, unexpired access token issued by this server`);
   }

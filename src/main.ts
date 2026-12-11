@@ -4,7 +4,7 @@ import { deriveDpopNonceKey } from './dpop.js';
 import { deriveClientHmacKey } from './client-auth.js';
 import { cryptoRandom, systemClock } from './runtime.js';
 import { buildServer, type ConformanceReadiness } from './server.js';
-import { createJoseSigner } from './signer.js';
+import { createJoseSigner, createKeyringSigner } from './signer.js';
 import { SqliteStore } from './sqlite-store.js';
 import { PostgresStore } from './postgres-store.js';
 import { MongoStore } from './mongo-store.js';
@@ -34,7 +34,9 @@ export interface RunningServer {
  */
 export async function startServer(env: Record<string, string | undefined>): Promise<RunningServer> {
   const config = loadConfig(env);
-  const signer = await createJoseSigner(config.signingKeyPem, config.signingKeyId);
+  const signer = config.signingKeys
+    ? await createKeyringSigner(config.signingKeys, config.defaultSigningAlg)
+    : await createJoseSigner(config.signingKeyPem, config.signingKeyId);
   const mode = conformanceModeFromEnv(env);
   const sharedStore = mode.enabled && sharedConformanceStore(env, config);
   const store: Store = config.storage === 'postgres'

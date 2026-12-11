@@ -1,7 +1,9 @@
 import { isIP } from 'node:net';
+import { readFileSync } from 'node:fs';
 import { DEFAULT_SWEEP_INTERVAL_SECONDS } from './sweep.js';
 import { X509Certificate } from 'node:crypto';
 import { DEFAULT_CERT_HEADER, type MtlsConfig } from './mtls.js';
+import { SUPPORTING_ALGS, validateSigningKeyMaterial, type KeyringEntry } from './signer.js';
 
 export class ConfigError extends Error {
   constructor(message: string) {
@@ -158,6 +160,10 @@ export interface Config {
   sessionSecret: string;
   signingKeyPem: string;
   signingKeyId: string;
+  /** D-TALG-3 keyring, present only when OAUTH2_SIGNING_KEYS_FILE is configured. */
+  signingKeys: readonly KeyringEntry[] | undefined;
+  /** Algorithm used when a sign call has no explicit alg (ES256 for legacy config). */
+  defaultSigningAlg: string;
   adminToken: string | undefined;
   /** Invalid-client rate limit (RFC 9700 §4.2): failures allowed per client per fixed window. */
   clientAuthLimit: { maxFailures: number; windowSeconds: number };
@@ -222,6 +228,68 @@ function parsePort(raw: string | undefined): number {
   return port;
 }
 
+interface SigningFileEntry {
+  kid?: unknown;
+  alg?: unknown;
+  pem_path?: unknown;
+}
+
+/** Load and validate the D-TALG-3 keyring file. Errors name kid/alg, never PEM material. */
+function loadSigningKeys(path: string): { signingKeys: KeyringEntry[]; defaultSigningAlg: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    throw new ConfigError('OAUTH2_SIGNING_KEYS_FILE must name a readable JSON file');
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new ConfigError('OAUTH2_SIGNING_KEYS_FILE must contain a JSON object');
+  }
+  const doc = parsed as Record<string, unknown>;
+  const defaultAlg = doc.default_alg;
+  if (typeof defaultAlg !== 'string' || !SUPPORTING_ALGS.includes(defaultAlg)) {
+    throw new ConfigError(`OAUTH2_SIGNING_KEYS_FILE default_alg "${String(defaultAlg)}" is not a supported algorithm`);
+  }
+  if (!Array.isArray(doc.keys) || doc.keys.length === 0) {
+    throw new ConfigError('OAUTH2_SIGNING_KEYS_FILE keys must be a nonempty array');
+  }
+  const seenKids = new Set<string>();
+  const seenAlgs = new Set<string>();
+  const signingKeys: KeyringEntry[] = [];
+  for (const raw of doc.keys as unknown[]) {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new ConfigError('OAUTH2_SIGNING_KEYS_FILE keys entries must be objects');
+    }
+    const entry = raw as SigningFileEntry;
+    if (typeof entry.kid !== 'string' || typeof entry.alg !== 'string' || typeof entry.pem_path !== 'string') {
+      throw new ConfigError('OAUTH2_SIGNING_KEYS_FILE entries require string kid, alg and pem_path');
+    }
+    const kid = entry.kid;
+    const alg = entry.alg;
+    if (seenKids.has(kid)) throw new ConfigError(`OAUTH2_SIGNING_KEYS_FILE duplicate signing key kid "${kid}"`);
+    if (seenAlgs.has(alg)) throw new ConfigError(`OAUTH2_SIGNING_KEYS_FILE duplicate signing alg "${alg}"`);
+    seenKids.add(kid);
+    seenAlgs.add(alg);
+    if (kid.trim() === '') throw new ConfigError('OAUTH2_SIGNING_KEYS_FILE signing key kid must be nonempty');
+    let pem: string;
+    try {
+      pem = readFileSync(entry.pem_path, 'utf8');
+    } catch {
+      throw new ConfigError(`OAUTH2_SIGNING_KEYS_FILE cannot read PEM for signing key "${kid}" (alg "${alg}")`);
+    }
+    try {
+      validateSigningKeyMaterial(kid, alg, pem);
+    } catch (err) {
+      throw new ConfigError(`OAUTH2_SIGNING_KEYS_FILE: ${err instanceof Error ? err.message : 'invalid signing key'}`);
+    }
+    signingKeys.push({ kid, alg, privateKeyPem: pem });
+  }
+  if (!seenAlgs.has(defaultAlg)) {
+    throw new ConfigError(`OAUTH2_SIGNING_KEYS_FILE default_alg "${defaultAlg}" has no configured key`);
+  }
+  return { signingKeys, defaultSigningAlg: defaultAlg };
+}
+
 /** Validate environment at startup. Fails closed; messages never include secret values. */
 export function loadConfig(env: Env): Config {
   const mode = required(env, 'OAUTH2_ENV');
@@ -239,8 +307,25 @@ export function loadConfig(env: Env): Config {
     throw new ConfigError('OAUTH2_SESSION_SECRET looks like a placeholder; refusing to start in production');
   }
 
-  const signingKeyPem = required(env, 'OAUTH2_SIGNING_KEY_PEM');
-  const signingKeyId = required(env, 'OAUTH2_SIGNING_KEY_ID');
+  const signingFile = env.OAUTH2_SIGNING_KEYS_FILE?.trim();
+  const legacyPem = env.OAUTH2_SIGNING_KEY_PEM?.trim();
+  const legacyKid = env.OAUTH2_SIGNING_KEY_ID?.trim();
+  const hasLegacy = legacyPem !== undefined || legacyKid !== undefined;
+  if (signingFile !== undefined && hasLegacy) {
+    throw new ConfigError('OAUTH2_SIGNING_KEYS_FILE is mutually exclusive with OAUTH2_SIGNING_KEY_PEM / OAUTH2_SIGNING_KEY_ID');
+  }
+  let signingKeyPem = '';
+  let signingKeyId = '';
+  let signingKeys: readonly KeyringEntry[] | undefined;
+  let defaultSigningAlg = 'ES256';
+  if (signingFile !== undefined) {
+    const keyring = loadSigningKeys(signingFile);
+    signingKeys = keyring.signingKeys;
+    defaultSigningAlg = keyring.defaultSigningAlg;
+  } else {
+    signingKeyPem = required(env, 'OAUTH2_SIGNING_KEY_PEM');
+    signingKeyId = required(env, 'OAUTH2_SIGNING_KEY_ID');
+  }
 
   const storage = env.OAUTH2_STORAGE ?? 'sqlite';
   if (storage !== 'sqlite' && storage !== 'postgres' && storage !== 'mongo') throw new ConfigError('OAUTH2_STORAGE must be sqlite, postgres or mongo');
@@ -360,6 +445,8 @@ export function loadConfig(env: Env): Config {
     sessionSecret,
     signingKeyPem,
     signingKeyId,
+    signingKeys,
+    defaultSigningAlg,
     adminToken,
     clientAuthLimit: {
       maxFailures: parseBoundedInt(env, 'OAUTH2_CLIENT_AUTH_MAX_FAILURES', 10, 100_000),
