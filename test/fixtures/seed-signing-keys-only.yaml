@@ -1,0 +1,26 @@
+# Local fixture: only the signingKeys block from the C-ALG seed (no per-client
+# signing-alg fields, which are ticket 4's scope). Synthetic test-only values.
+issuer: http://localhost:8080
+signingKeys:
+  - kid: test-rs256
+    alg: RS256
+    use: sig
+  - kid: test-ps256
+    alg: PS256
+    use: sig
+  - kid: test-es256
+    alg: ES256
+    use: sig
+  - kid: test-es384
+    alg: ES384
+    use: sig
+  - kid: test-eddsa
+    alg: EdDSA
+    use: sig
+clients:
+  - client_id: c
+    public: true
+    redirect_uris: ["https://client.example/callback"]
+users:
+  - username: u
+    password: p

@@ -62,9 +62,16 @@ const GRANT_TYPES = new Set([
   'urn:ietf:params:oauth:grant-type:token-exchange',
 ]);
 const AUTH_METHODS = new Set(['none', 'client_secret_basic', 'client_secret_post', 'client_secret_jwt', 'private_key_jwt']);
-const ALG_RE = /^(RS|ES|PS|HS)[0-9]{3}$/;
-/** The only signing algorithm this server can provision (see signer.ts). */
-const PROVISIONABLE_ALG = 'ES256';
+const ALG_RE = /^(RS|ES|PS|HS)[0-9]{3}$|^EdDSA$/;
+/**
+ * D-TALG-1: issuer signing algorithms this server can provision in conformance
+ * mode. `HS*` appears only in the seed *shape* (contract §2d legacy set) and is
+ * rejected here, never silently dropped or substituted.
+ */
+const PROVISIONABLE_ALGS: ReadonlySet<string> = new Set([
+  'RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512',
+  'ES256', 'ES384', 'ES512', 'EdDSA',
+]);
 
 type Obj = Record<string, unknown>;
 
@@ -248,6 +255,11 @@ function parseClient(raw: unknown, index: number): SeedClient {
   }
   const allowedActors = c.allowed_actors === undefined ? undefined : strArray(c, 'allowed_actors', where);
   if (allowedActors?.some((a) => a === '')) fail(`${where}: allowed_actors entries must be nonempty`);
+  for (const field of ['id_token_signed_response_alg', 'introspection_signed_response_alg']) {
+    if (c[field] !== undefined) {
+      fail(`${where}: ${field} cannot be honored yet (per-client signing algorithms are a later slice; refusing instead of silently dropping it)`);
+    }
+  }
   const postLogoutRedirectUris = c.post_logout_redirect_uris === undefined ? undefined : parseLogoutRedirectUris(c.post_logout_redirect_uris, where);
   const backchannelLogoutUri = c.backchannel_logout_uri === undefined ? undefined : parseLogoutUri(c.backchannel_logout_uri, 'backchannel_logout_uri', where);
   const frontchannelLogoutUri = c.frontchannel_logout_uri === undefined ? undefined : parseLogoutUri(c.frontchannel_logout_uri, 'frontchannel_logout_uri', where);
@@ -342,22 +354,32 @@ export async function loadSeed(path: string): Promise<Seed> {
 }
 
 /**
- * The seed must be satisfiable by this server as configured: the contract says a
- * SUT that cannot apply the seed completely must not become ready. This server
- * provisions one ES256 key (OAUTH2_SIGNING_KEY_PEM / _ID) and advertises one issuer.
+ * A validated provisioning plan: one current key per seeded `signingKeys[].alg`
+ * (contract §2d). No key material is included — only the kid/alg pairs the
+ * conformance bootstrap must realize.
  */
-export function assertProvisionable(seed: Seed, config: { issuer: string; signingKeyId: string }): void {
+export type ProvisioningPlan = readonly SeedSigningKey[];
+
+/**
+ * Validate that the seed issuer matches the configured one and that every
+ * seeded signing alg can be provisioned. `HS*` and unknown algs fail closed:
+ * a partial seed must never become ready (§2d "no silent drop"). The configured
+ * signing key id is deliberately NOT compared: seeded kids name generated
+ * ephemeral keys and are independent of the legacy env key (D-TALG-4).
+ */
+export function assertProvisionable(
+  seed: Seed,
+  config: { issuer: string },
+): ProvisioningPlan {
   if (seed.issuer !== config.issuer) {
     fail(`seed issuer ${JSON.stringify(seed.issuer)} does not match OAUTH2_ISSUER ${JSON.stringify(config.issuer)}`);
   }
   for (const key of seed.signingKeys) {
-    if (key.alg !== PROVISIONABLE_ALG) {
-      fail(`seed signing key ${JSON.stringify(key.kid)}: alg ${key.alg} cannot be provisioned (only ${PROVISIONABLE_ALG} is supported)`);
-    }
-    if (key.kid !== config.signingKeyId) {
-      fail(`seed signing key kid ${JSON.stringify(key.kid)} does not match OAUTH2_SIGNING_KEY_ID ${JSON.stringify(config.signingKeyId)}`);
+    if (!PROVISIONABLE_ALGS.has(key.alg)) {
+      fail(`seed signing key ${JSON.stringify(key.kid)}: alg ${key.alg} cannot be provisioned`);
     }
   }
+  return seed.signingKeys;
 }
 
 /** Options for seed application. `idempotent` is only for disposable shared-store conformance runs. */

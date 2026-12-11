@@ -317,10 +317,10 @@ test('startup aborts before listening for a missing, unreadable or invalid seed'
     mismatch,
     'issuer: http://localhost:9999\nclients:\n  - client_id: c\n    public: true\n    redirect_uris: [https://a.example/cb]\nusers:\n  - username: u\n    password: p\n',
   );
-  const unprovisionable = join(dir, 'rs.yaml');
+  const unprovisionable = join(dir, 'hs.yaml');
   await writeFile(
     unprovisionable,
-    'issuer: http://localhost:8080\nsigningKeys:\n  - kid: k1\n    alg: RS256\nclients:\n  - client_id: c\n    public: true\n    redirect_uris: [https://a.example/cb]\nusers:\n  - username: u\n    password: p\n',
+    'issuer: http://localhost:8080\nsigningKeys:\n  - kid: k1\n    alg: HS256\nclients:\n  - client_id: c\n    public: true\n    redirect_uris: [https://a.example/cb]\nusers:\n  - username: u\n    password: p\n',
   );
   for (const [path, pattern] of [
     [join(dir, 'missing.yaml'), /cannot read seed file/],
