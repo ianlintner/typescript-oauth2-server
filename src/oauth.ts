@@ -1370,7 +1370,7 @@ export function registerOAuthRoutes(
     return reply.header('content-type', 'application/token-introspection+jwt').send(jws);
   };
 
-  app.post('/oauth/introspect', async (req, reply) => {
+  app.post('/oauth/introspect', { config: { rateLimit: { max: bounded.rateLimit.max, timeWindow: bounded.rateLimit.timeWindow } } }, async (req, reply) => {
     const form = req.body;
     if (!(form instanceof URLSearchParams)) {
       throw new OAuthError('invalid_request', 'content-type must be application/x-www-form-urlencoded');
