@@ -3,6 +3,7 @@ import { refreshTokenId } from './token-digest.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { decodeProtectedHeader, importJWK, jwtVerify, type JWK } from 'jose';
 import { hashClientSecret, unsealClientHmacSecret, verifyClientSecret } from './client-auth.js';
+import { verifyOwnJwt as verifyOwnJwtWithKeyring } from './own-jwt.js';
 import { DPOP_SIGNING_ALGS, issueDpopNonce, validateDpopProof, type DpopNonceConfig } from './dpop.js';
 import { OAuthError } from './errors.js';
 import { buildFrontchannelLogoutPage } from './frontchannel-logout.js';
@@ -1440,8 +1441,8 @@ export function registerOAuthRoutes(
     authorization_details_types_supported: [...(deps.authorizationDetailsTypesSupported ?? [])],
     code_challenge_methods_supported: ['S256'],
     subject_types_supported: ['public'],
-    id_token_signing_alg_values_supported: ['ES256'],
-    access_token_signing_alg_values_supported: ['ES256'],
+    id_token_signing_alg_values_supported: [...deps.signer.algs()],
+    access_token_signing_alg_values_supported: [...deps.signer.algs()],
     dpop_signing_alg_values_supported: [...DPOP_SIGNING_ALGS],
   } as const;
 
@@ -1649,30 +1650,20 @@ async function clientEnabled(deps: OAuthDeps, clientId: string): Promise<boolean
  */
 async function verifyAccessJwt(deps: OAuthDeps, token: string): Promise<Record<string, unknown> | null> {
   try {
-    const jwks = await deps.signer.publicJwks();
-    const { jwtVerify, importJWK } = await import('jose');
-    const key = await importJWK(jwks.keys[0] as unknown as import('jose').JWK, 'ES256');
-    const result = await jwtVerify(token, key, {
+    return await verifyOwnJwtWithKeyring(deps.signer, token, {
       issuer: deps.issuer,
-      algorithms: ['ES256'],
       typ: ACCESS_TOKEN_TYP, // an ID token (typ JWT) is never an access token
       currentDate: new Date(deps.clock.now() * 1000),
-    });
-    return result.payload as Record<string, unknown>;
+    }) as Record<string, unknown>;
   } catch {
     return null;
   }
 }
 /** Verify an ID token this server signed (signature, issuer, `typ` JWT). `ignoreExpiry` is for id_token_hint only. */
 async function verifyOwnJwt(deps: OAuthDeps, token: string, ignoreExpiry: boolean): Promise<Record<string, unknown>> {
-  const jwks = await deps.signer.publicJwks();
-  const { jwtVerify, importJWK } = await import('jose');
-  const key = await importJWK(jwks.keys[0] as unknown as import('jose').JWK, 'ES256');
-  const result = await jwtVerify(token, key, {
+  return await verifyOwnJwtWithKeyring(deps.signer, token, {
     issuer: deps.issuer,
-    algorithms: ['ES256'],
     typ: 'JWT', // an access token (typ at+jwt) is never an ID token
     currentDate: ignoreExpiry ? new Date(0) : new Date(deps.clock.now() * 1000),
-  });
-  return result.payload as Record<string, unknown>;
+  }) as Record<string, unknown>;
 }
