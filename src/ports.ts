@@ -15,12 +15,25 @@ export interface Jwks {
 export interface SignOptions {
   /** JOSE protected-header `typ`. Defaults to `JWT` so existing tokens are unchanged. */
   typ?: string;
+  /**
+   * JOSE signature algorithm (D-TALG-1). Defaults to the signer's `defaultAlg`.
+   * An algorithm with no configured current key throws; no substitution is made.
+   */
+  alg?: string;
 }
 
 export interface Signer {
-  /** Sign `claims` as a JWS. `options.typ` sets the JOSE `typ` header and defaults to `JWT`. */
+  /**
+   * Sign `claims` as a JWS. `options.typ` sets the JOSE `typ` header (default `JWT`);
+   * `options.alg` selects the signing key and header `alg` (default `defaultAlg`).
+   */
   sign(claims: Record<string, unknown>, options?: SignOptions): Promise<string>;
+  /** One public JWK per configured key, each carrying `kid`, `alg`, `use: 'sig'`. */
   publicJwks(): Promise<Jwks>;
+  /** Algorithms with a current key in the keyring. */
+  algs(): readonly string[];
+  /** Algorithm used when `sign` receives no explicit `alg`. */
+  readonly defaultAlg: string;
 }
 
 export interface ClientRecord {

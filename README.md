@@ -48,6 +48,25 @@ Behavior is verified by in-process tests (`test/oauth-flow.test.ts`, `test/clien
 
 Run with `pnpm start` after exporting the variables above. Signing keys are supplied by the operator and are not generated or rotated by the server.
 
+## Algorithm-agile signing keyring
+
+`OAUTH2_SIGNING_KEYS_FILE` is an alternative to the legacy single-key variables. Exactly one of the two forms must be configured; setting both is a startup error. The file is JSON:
+
+```json
+{
+  "default_alg": "ES256",
+  "keys": [
+    { "kid": "es256-1", "alg": "ES256", "pem_path": "/etc/oauth2/es256.pkcs8.pem" },
+    { "kid": "rs256-1", "alg": "RS256", "pem_path": "/etc/oauth2/rs256.pkcs8.pem" }
+  ]
+}
+```
+
+- Supported `alg` values: `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, `EdDSA` (Ed25519). `default_alg` must name one of the configured keys.
+- Each `pem_path` points to a PKCS#8 private-key PEM readable at startup. The publicly served JWKS contains only public members (`kid`, `alg`, `use: sig`); private material is never returned in an error message or endpoint.
+- Startup rejects an unknown alg, empty or duplicate `kid`, duplicate alg, a `default_alg` with no key, an unreadable PEM, a key whose type/curve does not match its alg, and RSA signing keys under 3072 bits (RS*/PS*).
+- With the legacy `OAUTH2_SIGNING_KEY_PEM` + `OAUTH2_SIGNING_KEY_ID` form the server keeps its single ES256 key, default algorithm and existing JWKS byte-for-byte. New tokens accept the `alg` sign option only when that algorithm is configured; no unconfigured algorithm is ever substituted.
+
 ## Token typing and resource indicators
 
 - Access tokens are JWTs with JOSE header `typ: at+jwt` (RFC 9068 §2.1); ID tokens keep `typ: JWT`. Resource servers that validate access tokens statelessly should require `typ` to be `at+jwt` (compare case-insensitively, per RFC 8725 §3.11). The discovery document lists `access_token_signing_alg_values_supported`. This server's own userinfo, introspection and revocation endpoints accept only `at+jwt` tokens, and `id_token_hint` at `/oauth/logout` accepts only ID tokens. Access tokens issued before this change carry `typ: JWT` and are no longer accepted by those endpoints.

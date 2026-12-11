@@ -21,7 +21,7 @@ test('opt-in metrics endpoint and trace callback expose only static operation na
   const metrics = new Metrics();
   const spans: string[] = [];
   const server = buildServer({ store, metrics, trace: (name) => { spans.push(name); return () => undefined; },
-    signer: { sign: async () => 'signed', publicJwks: async () => ({ keys: [] }) },
+    signer: { sign: async () => 'signed', publicJwks: async () => ({ keys: [] }), algs: () => ['ES256'], defaultAlg: 'ES256' },
     clock: { now: () => 1000 }, random: { token: () => 'random' }, issuer: 'https://example.test' });
   try {
     await server.inject('/health?secret=hide-me');
@@ -113,7 +113,7 @@ test('invalid client and invalid grant responses on token, revoke and introspect
   const metrics = new Metrics();
   const server = buildServer({
     store, metrics,
-    signer: { sign: async () => 'signed', publicJwks: async () => ({ keys: [] }) },
+    signer: { sign: async () => 'signed', publicJwks: async () => ({ keys: [] }), algs: () => ['ES256'], defaultAlg: 'ES256' },
     clock: { now: () => 1000 }, random: { token: () => 'random' }, issuer: 'https://example.test',
   });
   const form = (url: string, fields: Record<string, string>, headers: Record<string, string> = {}) =>

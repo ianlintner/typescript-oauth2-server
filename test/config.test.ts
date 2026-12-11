@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { generateKeyPairSync } from 'node:crypto';
 import { ConfigError, loadConfig } from '../src/config.js';
 
 const SECRET = 'x'.repeat(32);
@@ -196,4 +200,97 @@ test('OAUTH2_TRUSTED_PROXIES is an explicit IP/CIDR list; unset trusts none and 
   rejects({ ...dev, OAUTH2_TRUSTED_PROXIES: '0.0.0.0/0' }, /OAUTH2_TRUSTED_PROXIES/);
   rejects({ ...dev, OAUTH2_TRUSTED_PROXIES: '10.0.0.1/33' }, /OAUTH2_TRUSTED_PROXIES/);
   rejects({ ...dev, OAUTH2_TRUSTED_PROXIES: 'proxy.internal' }, /OAUTH2_TRUSTED_PROXIES/);
+});
+
+// --- OAUTH2_SIGNING_KEYS_FILE keyring config ----------------------------------
+
+function keyFile(dir: string, name: string, alg: string): string {
+  let pem: string;
+  if (alg.startsWith('RS') || alg.startsWith('PS')) {
+    pem = generateKeyPairSync('rsa', { modulusLength: 3072 }).privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+  } else if (alg === 'EdDSA') {
+    pem = generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+  } else {
+    const namedCurve = alg === 'ES256' ? 'prime256v1' : alg === 'ES384' ? 'secp384r1' : 'secp521r1';
+    pem = generateKeyPairSync('ec', { namedCurve }).privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+  }
+  const path = join(dir, `${name}.pem`);
+  writeFileSync(path, pem, 'utf8');
+  return path;
+}
+
+function keyringEnv(dir: string, body: (paths: Record<string, string>) => string, extra: Record<string, string | undefined> = {}) {
+  const paths = {
+    es256: keyFile(dir, 'es256', 'ES256'),
+    rs256: keyFile(dir, 'rs256', 'RS256'),
+    eddsa: keyFile(dir, 'eddsa', 'EdDSA'),
+  };
+  const file = join(dir, 'keys.json');
+  writeFileSync(file, body(paths), 'utf8');
+  const base = {
+    OAUTH2_ENV: dev.OAUTH2_ENV,
+    OAUTH2_ISSUER: dev.OAUTH2_ISSUER,
+    OAUTH2_SESSION_SECRET: dev.OAUTH2_SESSION_SECRET,
+  };
+  return { ...base, OAUTH2_SIGNING_KEYS_FILE: file, ...extra };
+}
+
+test('OAUTH2_SIGNING_KEYS_FILE loads a keyring; legacy form stays exclusive', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oauth2-keyring-'));
+  try {
+    const env = keyringEnv(dir, (p) => JSON.stringify({
+      default_alg: 'ES256',
+      keys: [
+        { kid: 'k-es', alg: 'ES256', pem_path: p.es256 },
+        { kid: 'k-rs', alg: 'RS256', pem_path: p.rs256 },
+        { kid: 'k-ed', alg: 'EdDSA', pem_path: p.eddsa },
+      ],
+    }));
+    const c = loadConfig(env);
+    assert.equal(c.defaultSigningAlg, 'ES256');
+    assert.deepEqual(c.signingKeys?.map((k) => `${k.kid}:${k.alg}`), ['k-es:ES256', 'k-rs:RS256', 'k-ed:EdDSA']);
+    assert.equal(c.signingKeyPem, '');
+    assert.equal(c.signingKeyId, '');
+    rejects({ ...env, OAUTH2_SIGNING_KEY_PEM: KEY }, /OAUTH2_SIGNING_KEY_PEM.*OAUTH2_SIGNING_KEYS_FILE|mutually exclusive/);
+    rejects({ ...env, OAUTH2_SIGNING_KEY_ID: 'legacy' }, /OAUTH2_SIGNING_KEYS_FILE|mutually exclusive/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('legacy config keeps its ES256 default with no keyring entries', () => {
+  const c = loadConfig(dev);
+  assert.equal(c.defaultSigningAlg, 'ES256');
+  assert.equal(c.signingKeys, undefined);
+  assert.equal(c.signingKeyPem, KEY);
+  assert.equal(c.signingKeyId, 'k1');
+});
+
+test('keyring config errors name the offending kid/alg and never echo PEM material', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oauth2-keyring-'));
+  try {
+    const cases: Array<[string, (p: Record<string, string>) => string, RegExp]> = [
+      ['unknown alg', (p) => JSON.stringify({ default_alg: 'ES256', keys: [{ kid: 'bad-unknown', alg: 'HS256', pem_path: p.es256 }] }), /HS256/],
+      ['empty kid', (p) => JSON.stringify({ default_alg: 'ES256', keys: [{ kid: '', alg: 'ES256', pem_path: p.es256 }] }), /kid/i],
+      ['duplicate kid', (p) => JSON.stringify({ default_alg: 'ES256', keys: [{ kid: 'dupe', alg: 'ES256', pem_path: p.es256 }, { kid: 'dupe', alg: 'RS256', pem_path: p.rs256 }] }), /dupe/],
+      ['duplicate alg', (p) => JSON.stringify({ default_alg: 'ES256', keys: [{ kid: 'a', alg: 'ES256', pem_path: p.es256 }, { kid: 'b', alg: 'ES256', pem_path: p.es256 }] }), /ES256/],
+      ['default not configured', (p) => JSON.stringify({ default_alg: 'RS512', keys: [{ kid: 'a', alg: 'ES256', pem_path: p.es256 }] }), /RS512/],
+      ['EC key under ES384', (p) => JSON.stringify({ default_alg: 'ES384', keys: [{ kid: 'wrong-curve', alg: 'ES384', pem_path: p.es256 }] }), /wrong-curve.*ES384|ES384.*wrong-curve/i],
+    ];
+    for (const [name, body, pattern] of cases) {
+      const env = keyringEnv(dir, body);
+      try {
+        loadConfig(env);
+        assert.fail(`${name}: expected throw`);
+      } catch (e) {
+        assert.ok(e instanceof ConfigError, `${name}: expected ConfigError, got ${e}`);
+        assert.match((e as Error).message, pattern, name);
+        assert.equal((e as Error).message.includes('PRIVATE KEY'), false, `${name}: PEM leaked in error`);
+      }
+    }
+    const missingFile = keyringEnv(dir, (p) => JSON.stringify({ default_alg: 'ES256', keys: [{ kid: 'missing-file', alg: 'ES256', pem_path: `${p.es256}.nope` }] }));
+    rejects(missingFile, /OAUTH2_SIGNING_KEYS_FILE/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
