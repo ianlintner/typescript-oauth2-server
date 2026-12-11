@@ -1353,13 +1353,18 @@ export function registerOAuthRoutes(
    * Accept the response stays the byte-identical RFC 7662 JSON.
    * Client authentication is enforced by the caller before this helper runs.
    */
+  const wantsIntrospectionJwt = (req: FastifyRequest): boolean => {
+    const accept = req.headers.accept;
+    return typeof accept === 'string'
+      && accept.split(',').some((v) => v.trim().split(';')[0]?.toLowerCase() === 'application/token-introspection+jwt');
+  };
   const sendIntrospection = async (
     req: FastifyRequest, reply: FastifyReply, caller: ClientRecord, result: Record<string, unknown>,
   ) => {
-    const accept = req.headers.accept;
-    const wantsJwt = typeof accept === 'string'
-      && accept.split(',').some((v) => v.trim().split(';')[0]?.toLowerCase() === 'application/token-introspection+jwt');
-    if (!wantsJwt) return result;
+    if (!wantsIntrospectionJwt(req)) return result;
+    // D-TALG-5 (owner-approved): an omitted client metadata pin means the server
+    // default alg. RFC 9701 §6's RS256 omitted-metadata default is deliberately
+    // not used; ticket 6 (D-TALG-6) tracks the interoperability deviation.
     const alg = caller.introspectionSignedResponseAlg ?? deps.signer.defaultAlg;
     const jws = await deps.signer.sign({
       iss: deps.issuer,
@@ -1375,7 +1380,9 @@ export function registerOAuthRoutes(
     if (!(form instanceof URLSearchParams)) {
       throw new OAuthError('invalid_request', 'content-type must be application/x-www-form-urlencoded');
     }
-    // Require caller authentication (RFC 7662 §2.1)
+    // Require caller authentication (RFC 7662 §2.1). RFC 9701 §5 overrides the
+    // legacy status for JWT introspection: unauthorized requests answer 400.
+    const jwtResponse = wantsIntrospectionJwt(req);
     let client: ClientRecord;
     try {
       client = await authenticateClient(deps, req, form);
@@ -1383,6 +1390,11 @@ export function registerOAuthRoutes(
       // no credential must not be able to use it. Revocation (RFC 7009) is unaffected.
       if (isPublicClient(client)) throw new OAuthError('invalid_client', 'introspection requires client authentication');
     } catch {
+      if (jwtResponse) {
+        return reply.status(400).header('cache-control', 'no-store').send({
+          error: 'invalid_client', error_description: 'introspection requires client authentication',
+        });
+      }
       throw new OAuthError('invalid_client', 'introspection requires client authentication');
     }
 
@@ -1403,6 +1415,16 @@ export function registerOAuthRoutes(
         if (stored) {
           // Cross-client protection: only return details to the owning client.
           if (stored.clientId !== client.clientId) return sendIntrospection(req, reply, client, inactive);
+
+          // RFC 9701 §5: an active response may name only a token intended for
+          // the caller. The JWT's verified `aud` is the resource the token was
+          // issued for (RFC 8707); ownership alone does not make it intended for
+          // this caller. Fail closed on the JWT path when the caller cannot be
+          // matched to that audience. Legacy JSON behavior is unchanged.
+          const audiences = Array.isArray(decoded.aud) ? decoded.aud : [decoded.aud];
+          if (jwtResponse && !(audiences.length === 1 && audiences[0] === client.clientId)) {
+            return sendIntrospection(req, reply, client, inactive);
+          }
 
           return sendIntrospection(req, reply, client, {
             active: true,

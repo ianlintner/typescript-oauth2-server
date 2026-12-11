@@ -36,7 +36,7 @@ interface Harness {
   store: SqliteStore;
   signer: Signer;
   post(url: string, form: Record<string, string>, headers?: Record<string, string>): Promise<InjectResponse>;
-  mintUserToken(clientId: string, jti: string): Promise<string>;
+  mintUserToken(clientId: string, jti: string, aud?: string): Promise<string>;
   close(): Promise<void>;
 }
 
@@ -74,9 +74,9 @@ async function setup(opts: {
       headers: { 'content-type': 'application/x-www-form-urlencoded', ...headers },
       payload: new URLSearchParams(form).toString(),
     });
-  const mintUserToken = async (clientId: string, jti: string): Promise<string> => {
+  const mintUserToken = async (clientId: string, jti: string, aud: string = clientId): Promise<string> => {
     const token = await signer.sign({
-      iss: ISSUER, sub: 'u', aud: clientId, client_id: clientId, scope: 'read',
+      iss: ISSUER, sub: 'u', aud, client_id: clientId, scope: 'read',
       iat: T0, exp: T0 + 3600, jti,
     }, { typ: ACCESS_TOKEN_TYP });
     await store.saveAccessToken({
@@ -231,8 +231,47 @@ test('JWT introspection still requires an authenticated caller', async () => {
   try {
     const at = await h.mintUserToken('client-es', 'jti-anon');
     const res = await h.post('/oauth/introspect', { token: at }, ACCEPT_JWT);
-    assert.equal(res.statusCode, 401);
+    assert.equal(res.statusCode, 400);
     assert.equal(res.json().error, 'invalid_client');
+  } finally {
+    await h.close();
+  }
+});
+
+// RFC 9701 §5: unauthenticated JWT introspection requests answer 400, not 401.
+// The legacy JSON response must keep its existing 401 behavior.
+test('RFC 9701 JWT introspection without client authentication answers 400', async () => {
+  const h = await setup({
+    entries: [{ kid: 'ec', alg: 'ES256', privateKeyPem: pemFor('ES256') }],
+    defaultAlg: 'ES256',
+  });
+  try {
+    const at = await h.mintUserToken('client-es', 'jti-anon-400');
+    const jwtRes = await h.post('/oauth/introspect', { token: at }, ACCEPT_JWT);
+    assert.equal(jwtRes.statusCode, 400, jwtRes.body);
+    assert.equal(jwtRes.json().error, 'invalid_client');
+    const jsonRes = await h.post('/oauth/introspect', { token: at }, {});
+    assert.equal(jsonRes.statusCode, 401, jsonRes.body);
+  } finally {
+    await h.close();
+  }
+});
+
+// RFC 9701 §5: a token whose verified aud is another resource is not intended
+// for the caller, even when client_id matches. Only {active:false} may leak.
+test('JWT introspection returns active:false for a same-owner token aimed at another audience', async () => {
+  const h = await setup({
+    entries: [{ kid: 'ec', alg: 'ES256', privateKeyPem: pemFor('ES256') }],
+    defaultAlg: 'ES256',
+  });
+  try {
+    const at = await h.mintUserToken('client-es', 'jti-wrong-aud', 'https://resource.example/api');
+    assert.equal((decodeJwt(at).aud), 'https://resource.example/api');
+    const res = await h.post('/oauth/introspect', { token: at }, { ...ACCEPT_JWT, authorization: basic('client-es') });
+    assert.equal(res.statusCode, 200, res.body);
+    assert.match(res.headers['content-type'] ?? '', /^application\/token-introspection\+jwt/);
+    const { payload } = await verifyAgainstJwks(h, res.body, ['ES256']);
+    assert.deepEqual(payload.token_introspection, { active: false });
   } finally {
     await h.close();
   }
