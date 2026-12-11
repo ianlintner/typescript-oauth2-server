@@ -55,7 +55,8 @@ When a conformance seed carries `signingKeys`, each entry's `alg` gets one gener
 - `RS*` / `PS*` use `OAUTH2_RSA_KEY_BITS` (default `3072`; `4096` permitted; any other value is a startup error). `ES*` uses the matching curve; `EdDSA` uses Ed25519.
 - The seed wins per alg: when it seeds ES256, the configured ES256 key is not published. A configured key whose alg is not seeded stays in the keyring under its configured kid. The server default alg stays the configured key's alg.
 - The JWKS, discovery (`id_token_signing_alg_values_supported`, `access_token_signing_alg_values_supported`) and `/ready` `conformance.signing_key_ids` all derive from the resulting keyring.
-- `HS*` and unknown seed algs fail startup (no silent drop). Per-client `id_token_signed_response_alg` / `introspection_signed_response_alg` are not yet honored; a seed carrying them is refused by ticket 4's gate, not silently ignored here.
+- `HS*` and unknown seed algs fail startup (no silent drop). Per-client `id_token_signed_response_alg` / `introspection_signed_response_alg` are not yet honored: `parseClient` in `src/sut/seed.ts` refuses a seed carrying them rather than silently ignoring them.
+- Seeded signing keys and the shared-store conformance mode (`OAUTH2_CONFORMANCE_SHARED_STORE=1`, used by the restart/multi-instance drafts) are mutually exclusive: each process would generate a different private key under the same seeded kid, breaking cross-instance and post-restart token verification. Startup fails closed before keys are generated; shared-store runs must use configured stable signing keys instead.
 
 
 ## Algorithm-agile signing keyring

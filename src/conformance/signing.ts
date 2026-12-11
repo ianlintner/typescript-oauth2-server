@@ -66,6 +66,7 @@ export interface ConformanceSigningPlan {
 export async function buildConformanceSigningPlan(
   seed: Seed,
   config: {
+    issuer: string;
     signingKeyId: string;
     signingKeyPem: string;
     signingKeys?: readonly KeyringEntry[] | undefined;
@@ -73,9 +74,18 @@ export async function buildConformanceSigningPlan(
   },
   env: Record<string, string | undefined>,
 ): Promise<ConformanceSigningPlan> {
-  const plan = assertProvisionable(seed, { issuer: seed.issuer });
+  const seedAlgs = assertProvisionable(seed, { issuer: config.issuer });
+  // Shared-store mode (restart / multi-instance) keeps one store across
+  // processes. Generated seed keys are process-local: each process would
+  // publish a different public key under the same seeded kid, so tokens
+  // verified via kid lookup in another instance (or after a restart) would
+  // fail and JWKS caches would see two keys for one kid. Fail closed before
+  // generating anything; stable key material must come from configuration.
+  if (seedAlgs.length > 0 && env.OAUTH2_CONFORMANCE_SHARED_STORE?.trim() === '1') {
+    throw new Error('seeded signing keys are not supported with the shared-store conformance mode; configure stable signing keys instead');
+  }
   const rsaBits = rsaKeyBitsFromEnv(env);
-  const entries: KeyringEntry[] = plan.map((key) => ({
+  const entries: KeyringEntry[] = seedAlgs.map((key) => ({
     kid: key.kid,
     alg: key.alg,
     privateKeyPem: generatePem(key.alg, rsaBits),

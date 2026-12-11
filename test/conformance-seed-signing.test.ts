@@ -199,6 +199,39 @@ test('conformance startup publishes the seeded JWKS, discovery algs and /ready k
   });
 });
 
+test('buildConformanceSigningPlan refuses a seed whose issuer differs from config', async () => {
+  const seed = parseSeed(readFileSync(SEED_PATH, 'utf8'));
+  await assert.rejects(
+    buildConformanceSigningPlan(seed, { ...config, issuer: 'http://localhost:9999', signingKeyPem: CONFIGURED_PEM }, {}),
+    /does not match OAUTH2_ISSUER/,
+  );
+});
+
+test('shared-store conformance refuses seeded signing keys before generating keys', async () => {
+  const seed = parseSeed(readFileSync(SEED_PATH, 'utf8'));
+  const shared = { OAUTH2_CONFORMANCE_SHARED_STORE: '1' };
+  await assert.rejects(
+    buildConformanceSigningPlan(seed, { ...config, signingKeyPem: CONFIGURED_PEM }, shared),
+    /seeded signing keys are not supported with the shared-store conformance mode/,
+  );
+  // A seed without signing keys still works in shared-store mode: keys come
+  // from configuration and are stable across processes and restarts.
+  const core = parseSeed(readFileSync(new URL('./data/conformance-seed.yaml', import.meta.url).pathname, 'utf8'));
+  const plan = await buildConformanceSigningPlan(core, { ...config, signingKeyPem: CONFIGURED_PEM }, shared);
+  assert.deepEqual(plan.keyIds, ['k1']);
+});
+
+test('conformance startup rejects a shared-store seed with signing keys before listening', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'alg3-shared-'));
+  const db = join(dir, 'shared.sqlite');
+  const env = await conformanceEnv(SEED_PATH, {
+    OAUTH2_CONFORMANCE_SHARED_STORE: '1',
+    OAUTH2_DATABASE_PATH: db,
+  });
+  await assert.rejects(startServer(env), /seeded signing keys are not supported with the shared-store conformance mode/);
+  await assert.rejects(fetch(`http://127.0.0.1:${env.OAUTH2_PORT}/health`));
+});
+
 test('conformance startup rejects HS256 seeds and invalid OAUTH2_RSA_KEY_BITS before listening', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'alg3-startup-'));
   const hs = join(dir, 'hs.yaml');

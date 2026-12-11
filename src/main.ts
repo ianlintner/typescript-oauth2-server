@@ -14,7 +14,7 @@ import type { Store } from './ports.js';
 import type { ConsentHook } from './oauth.js';
 import { assertSafeForConformance, conformanceModeFromEnv, sharedConformanceStore } from './sut/mode.js';
 import { buildConformanceControls } from './sut/capabilities.js';
-import { applySeed, assertProvisionable, loadSeed } from './sut/seed.js';
+import { applySeed, loadSeed } from './sut/seed.js';
 import { buildConformanceSigningPlan } from './conformance/signing.js';
 import { createTestRegistry, LOGIN_PATH, makeConsent, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, makeTestSessionId, registerTestLoginRoutes, rememberLoginRequest } from './sut/routes.js';
 import { createBackchannelLogoutHandler } from './backchannel-logout.js';
@@ -40,12 +40,9 @@ export async function startServer(env: Record<string, string | undefined>): Prom
   // (and fully validate) the seed BEFORE any key material is generated.
   if (mode.enabled) assertSafeForConformance(env, config);
   const seed = mode.enabled ? await loadSeed(mode.seedPath!) : undefined;
-  if (seed) assertProvisionable(seed, config);
-  const signer = seed
-    ? await createKeyringSigner(
-      (await buildConformanceSigningPlan(seed, config, env)).entries,
-      config.defaultSigningAlg,
-    )
+  const plan = seed ? await buildConformanceSigningPlan(seed, config, env) : undefined;
+  const signer = plan
+    ? await createKeyringSigner(plan.entries, plan.defaultAlg)
     : config.signingKeys
       ? await createKeyringSigner(config.signingKeys, config.defaultSigningAlg)
       : await createJoseSigner(config.signingKeyPem, config.signingKeyId);
