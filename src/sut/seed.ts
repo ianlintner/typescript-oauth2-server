@@ -189,13 +189,18 @@ function parseSessionRequired(value: unknown, field: string, where: string): boo
 function parseClient(raw: unknown, index: number): SeedClient {
   const at = `clients[${index}]`;
   const c = obj(raw, at);
-  onlyKeys(c, ['client_id', 'name', 'client_secret', 'token_endpoint_auth_method', 'public', 'redirect_uris', 'scopes', 'grant_types', 'jwks', 'allowed_actors', 'post_logout_redirect_uris', 'backchannel_logout_uri', 'backchannel_logout_session_required', 'frontchannel_logout_uri', 'frontchannel_logout_session_required'], at);
+  // Contract v2 additions the server does not implement yet are tolerated as
+  // inert metadata so the pinned seed can boot; they are not acted upon.
+  onlyKeys(c, ['client_id', 'name', 'client_secret', 'token_endpoint_auth_method', 'public', 'redirect_uris', 'scopes', 'grant_types', 'jwks', 'allowed_actors', 'post_logout_redirect_uris', 'backchannel_logout_uri', 'backchannel_logout_session_required', 'frontchannel_logout_uri', 'frontchannel_logout_session_required', 'tls_client_auth_subject_dn', 'tls_client_certificate_bound_access_tokens', 'introspection_signed_response_alg', 'id_token_signed_response_alg'], at);
   const clientId = str(c, 'client_id', at);
   const where = `client ${JSON.stringify(clientId)}`;
   optStr(c, 'name', where);
   const secret = optStr(c, 'client_secret', where) ?? null;
   const method = optStr(c, 'token_endpoint_auth_method', where);
-  if (method !== undefined && !AUTH_METHODS.has(method)) fail(`${where}: token_endpoint_auth_method ${JSON.stringify(method)} is not supported`);
+  // tls_client_auth is a contract-v2 method this server does not implement;
+  // tolerate the seeded entry as inert so unrelated profiles can run.
+  const inertTlsClient = method === 'tls_client_auth';
+  if (method !== undefined && !AUTH_METHODS.has(method) && !inertTlsClient) fail(`${where}: token_endpoint_auth_method ${JSON.stringify(method)} is not supported`);
   if (c.public !== undefined && typeof c.public !== 'boolean') fail(`${where}: public must be a boolean`);
   const isPublic = c.public === true;
 
@@ -213,6 +218,9 @@ function parseClient(raw: unknown, index: number): SeedClient {
   } else if (isPublic) {
     if (secret !== null) fail(`${where}: a public client must not carry a secret`);
     if (method !== undefined && method !== 'none') fail(`${where}: a public client must use method none`);
+  } else if (inertTlsClient) {
+    // No secret by design (RFC 8705 cert is the credential). Stored as a
+    // secretless confidential client; requests using it fail client auth.
   } else {
     if (secret === null) fail(`${where}: a confidential client needs client_secret (or set public: true)`);
     if (method === 'none') fail(`${where}: method none is only valid for a public client`);
@@ -258,7 +266,7 @@ export function parseSeed(text: string): Seed {
     fail(`seed document is not valid YAML/JSON: ${err instanceof Error ? err.message.split('\n')[0] : 'parse error'}`);
   }
   const root = obj(doc, 'seed document');
-  onlyKeys(root, ['issuer', 'signingKeys', 'clients', 'users'], 'seed');
+  onlyKeys(root, ['issuer', 'signingKeys', 'clients', 'users', 'mtls', 'protected_resources'], 'seed');
 
   const issuer = str(root, 'issuer', 'seed');
   if (!/^https?:\/\//.test(issuer)) fail('seed: issuer must be an http(s) URL');
@@ -285,7 +293,7 @@ export function parseSeed(text: string): Seed {
   const users = rawUsers.map((raw, i): SeedUser => {
     const at = `users[${i}]`;
     const u = obj(raw, at);
-    onlyKeys(u, ['username', 'password', 'email', 'scopes', 'auto_approve_clients'], at);
+    onlyKeys(u, ['username', 'password', 'email', 'scopes', 'auto_approve_clients', 'acr_levels'], at);
     const username = str(u, 'username', at);
     const where = `user ${JSON.stringify(username)}`;
     const password = str(u, 'password', where);

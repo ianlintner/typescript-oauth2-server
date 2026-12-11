@@ -10,7 +10,7 @@
 # ratchet: an undeclared failure is a regression, and a deviation that stops
 # failing must be removed.
 implementation: ts-oauth2-server
-contract: c10e6d15c9d3f5fd666d847365a3d97c7cb0c463
+contract: 4b1a34f275d768922e83772377b510d567cb264b
 profiles: [core, token-lifecycle, oidc-basic, extended-grants, sender-constrained, operations]
 endpoint: http://localhost:8080
 # Deferred draft scenarios (persistence, contract-side — NOT deviations):
@@ -39,4 +39,36 @@ endpoint: http://localhost:8080
 #     the drafts are `draft` and the SUT's issuer-based htu check is the
 #     established, CI-passing behaviour for the stable sender-constrained
 #     profile (whose scenarios pin htu to the issuer).
-deviations: []
+# Owner-approved temporary deviations (Ian, 2026-12-10): the contract bump to
+# 4b1a34f promoted four RFC 8705 scenarios from draft to stable. TS has no
+# mTLS listener / proxy-cert ingress configured in the conformance harness and
+# no cnf.x5t#S256 cert-bound token issuance, so these four remain unmet.
+# Tracked as a future mTLS parity follow-up; remove each entry in the PR that
+# implements it (the ratchet requires a deviation that stops failing to go).
+deviations:
+  - requirement: RFC8705-3.1-cnf-x5t-binding
+    profile: sender-constrained
+    reason: >-
+      Owner-approved temporary deviation (Ian 2026-12-10): TS conformance
+      harness has no mTLS listener and does not issue cnf.x5t#S256
+      certificate-bound tokens; RFC 8705 mTLS parity is a future follow-up.
+  - requirement: RFC8705-3.3-discovery-cert-bound-tokens
+    profile: sender-constrained
+    reason: >-
+      Owner-approved temporary deviation (Ian 2026-12-10): TS metadata does
+      not advertise tls_client_certificate_bound_access_tokens because the
+      mTLS listener and RFC 8705 certificate-bound tokens are not implemented
+      in the conformance harness; tracked as a future mTLS parity follow-up.
+  - requirement: RFC8705-3-resource-cert-must-match
+    profile: sender-constrained
+    reason: >-
+      Owner-approved temporary deviation (Ian 2026-12-10): TS conformance
+      harness has no mTLS listener and cannot enforce presented-client-cert
+      matching on the resource; RFC 8705 mTLS parity is a future follow-up.
+  - requirement: RFC8705-2.1-tls-client-auth-subject-dn
+    profile: sender-constrained
+    reason: >-
+      Owner-approved temporary deviation (Ian 2026-12-10): TS conformance
+      harness has no mTLS listener and cannot authenticate clients by their
+      RFC 8705 tls_client_auth subject DN; tracked as a future mTLS parity
+      follow-up.
