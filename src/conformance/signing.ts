@@ -29,7 +29,8 @@ export function rsaKeyBitsFromEnv(env: Record<string, string | undefined>): numb
   return Number(raw);
 }
 
-function generatePem(alg: string, rsaBits: number): string {
+/** Generate a fresh ephemeral PKCS8 PEM for `alg` (D-TALG-4); conformance bootstrap only. */
+export function generateConformancePem(alg: string, rsaBits: number): string {
   let pair;
   if (alg.startsWith('RS') || alg.startsWith('PS')) {
     pair = generateKeyPairSync('rsa', { modulusLength: rsaBits });
@@ -88,7 +89,7 @@ export async function buildConformanceSigningPlan(
   const entries: KeyringEntry[] = seedAlgs.map((key) => ({
     kid: key.kid,
     alg: key.alg,
-    privateKeyPem: generatePem(key.alg, rsaBits),
+    privateKeyPem: generateConformancePem(key.alg, rsaBits),
   }));
   const defaultAlg = config.defaultSigningAlg ?? 'ES256';
   if (!SUPPORTING_ALGS.includes(defaultAlg)) throw new Error(`default signing alg ${defaultAlg} is not supported`);

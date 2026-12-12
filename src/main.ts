@@ -15,7 +15,7 @@ import type { ConsentHook } from './oauth.js';
 import { assertSafeForConformance, conformanceModeFromEnv, sharedConformanceStore } from './sut/mode.js';
 import { buildConformanceControls } from './sut/capabilities.js';
 import { applySeed, assertSeedClientAlgs, loadSeed } from './sut/seed.js';
-import { buildConformanceSigningPlan } from './conformance/signing.js';
+import { buildConformanceSigningPlan, generateConformancePem, rsaKeyBitsFromEnv } from './conformance/signing.js';
 import { createTestRegistry, LOGIN_PATH, makeConsent, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, makeTestSessionId, registerTestLoginRoutes, rememberLoginRequest } from './sut/routes.js';
 import { createBackchannelLogoutHandler } from './backchannel-logout.js';
 import { setNetGuard } from './net-guard.js';
@@ -41,15 +41,21 @@ export async function startServer(env: Record<string, string | undefined>): Prom
   if (mode.enabled) assertSafeForConformance(env, config);
   const seed = mode.enabled ? await loadSeed(mode.seedPath!) : undefined;
   const plan = seed ? await buildConformanceSigningPlan(seed, config, env) : undefined;
+  const sharedStore = mode.enabled && sharedConformanceStore(env, config);
+  // §7.14: rotation is in-process conformance state (D-TALG-4: keys are only
+  // generated in conformance mode). Shared-store runs span processes that
+  // cannot agree on a rotated key, so they never get it.
+  const rotation = plan && !sharedStore
+    ? { clock: systemClock, generateKeyPem: (alg: string) => generateConformancePem(alg, rsaKeyBitsFromEnv(env)) }
+    : undefined;
   const signer = plan
-    ? await createKeyringSigner(plan.entries, plan.defaultAlg)
+    ? await createKeyringSigner(plan.entries, plan.defaultAlg, rotation)
     : config.signingKeys
       ? await createKeyringSigner(config.signingKeys, config.defaultSigningAlg)
       : await createJoseSigner(config.signingKeyPem, config.signingKeyId);
   // D-TALG-5: a seed that pins an algorithm absent from the live keyring is a
   // startup error, not a silent fallback to the server default.
   if (seed) assertSeedClientAlgs(seed, signer);
-  const sharedStore = mode.enabled && sharedConformanceStore(env, config);
   const store: Store = config.storage === 'postgres'
     ? new PostgresStore(config.databaseUrl!)
     : config.storage === 'mongo' ? new MongoStore(config.databaseUrl!)
@@ -63,7 +69,12 @@ export async function startServer(env: Record<string, string | undefined>): Prom
   // Process-local and built only inside the guarded conformance branch; a
   // production bootstrap has no handle to the storage-fault toggle.
   const conformanceControls = mode.enabled
-    ? buildConformanceControls(sharedStore ? { instances: instances ?? [] } : undefined)
+    ? buildConformanceControls(sharedStore ? { instances: instances ?? [] } : undefined, {
+      ...(signer.rotate ? { rotateSigningKey: signer.rotate.bind(signer) } : {}),
+      // §7.15: startup already refused any seed it could not fully provision
+      // (signing keys, per-client algs), so a seed with signing keys is complete.
+      algAgility: (seed?.signingKeys.length ?? 0) > 0,
+    })
     : undefined;
   if (mode.enabled && seed) {
     // Conformance is loopback-only and fail-closed; allow the contract's

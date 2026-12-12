@@ -63,6 +63,31 @@ test('--drafts-only accepts a report whose only passing results are drafts', () 
   assert.match(r.stdout, /1 passed, 0 failed .*, 1 deferred/);
 });
 
+test('--drafts-only accepts drafts evidence from an unclaimed optional profile', () => {
+  const report = {
+    contract: SHA, implementation: 'impl', profile: 'alg-agility',
+    results: [{ id: 'alg-agility.jwks.alg-matches-kty', status: 'draft', outcome: 'pass', requirements: ['ALG-JWKS'] }],
+  };
+  const r = gate(manifest(''), report, ['--drafts-only']);
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('--drafts-only on an unclaimed profile still needs a passing draft', () => {
+  const report = {
+    contract: SHA, implementation: 'impl', profile: 'alg-agility',
+    results: [{ id: 'alg-agility.x', status: 'draft', outcome: 'deferred', requirements: ['ALG-X'] }],
+  };
+  const r = gate(manifest(''), report, ['--drafts-only']);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /no passing draft/);
+});
+
+test('a stable-mode report for an unclaimed profile is still rejected', () => {
+  const r = gate(manifest(''), passing('alg-agility'));
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /not a claimed profile/);
+});
+
 test('--drafts-only still fails on an undeclared stable failure', () => {
   const report = passing('core');
   report.results.push({ id: 'core.bad', status: 'stable', outcome: 'fail', requirements: ['RFC-BAD'] });

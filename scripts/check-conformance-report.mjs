@@ -71,7 +71,9 @@ function evaluate(manifest, report, draftsOnly = false) {
   if (report.implementation !== manifest.implementation) {
     problems.push(`report implementation ${JSON.stringify(report.implementation)} != manifest ${JSON.stringify(manifest.implementation)}`);
   }
-  if (!(manifest.profiles ?? []).includes(report.profile)) {
+  // Drafts-only runs are evidence for profiles that are deliberately not
+  // claimed yet (e.g. alg-agility, D-TALG-7), so the profile need not be listed.
+  if (!draftsOnly && !(manifest.profiles ?? []).includes(report.profile)) {
     problems.push(`report profile ${JSON.stringify(report.profile)} is not a claimed profile`);
   }
 
