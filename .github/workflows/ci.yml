@@ -106,6 +106,14 @@ jobs:
           CONFORMANCE_PROFILE=operations CONFORMANCE_SUT_CONFIG=conformance/sut-config.operations.yaml scripts/conformance-run.sh build/conformance-report-operations.json .contract
           node scripts/check-conformance-report.mjs conformance.yaml build/conformance-report-operations.json
 
+      # Drafts-only evidence (D-TALG-7): alg-agility has no stable scenarios
+      # contract-side, so it is deliberately not in conformance.yaml `profiles:`.
+      # The check fails an empty run, so at least one draft must actually pass.
+      - name: Run the alg-agility drafts (per-alg rotation, evidence only)
+        run: |
+          CONFORMANCE_PROFILE=alg-agility CONFORMANCE_SUT_CONFIG=conformance/sut-config.alg-agility.yaml scripts/conformance-run.sh build/conformance-report-alg-agility.json .contract .contract/examples/seed-alg-agility.yaml
+          node scripts/check-conformance-report.mjs --drafts-only conformance.yaml build/conformance-report-alg-agility.json
+
       - name: Run the operations/persistence drafts (shared store, restart + multi-instance)
         run: |
           scripts/conformance-persistence-run.sh build/conformance-report-persistence.json .contract

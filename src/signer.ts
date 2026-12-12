@@ -1,6 +1,6 @@
 import { SignJWT, exportJWK, importPKCS8 } from 'jose';
-import type { Jwks, Signer } from './ports.js';
-import { createPrivateKey, createPublicKey } from 'node:crypto';
+import type { Clock, Jwks, Signer } from './ports.js';
+import { createPrivateKey, createPublicKey, randomBytes } from 'node:crypto';
 
 /** D-TALG-1: algorithms this issuer can be configured to sign with. */
 export const SUPPORTING_ALGS: readonly string[] = Object.freeze([
@@ -74,19 +74,33 @@ async function validateEntry(entry: KeyringEntry): Promise<CurrentKey> {
   return { kid, key, jwk: { ...publicJwk, kid, alg, use: 'sig' } };
 }
 
+export interface KeyringRotationOptions {
+  /** Time source for the grace deadline (whole epoch seconds). */
+  clock: Clock;
+  /**
+   * Generates a fresh PKCS8 PEM for `alg` (D-TALG-4 sizes). Supplied only by
+   * the guarded conformance bootstrap; production keys always come from config,
+   * so a signer built without it has no `rotate`.
+   */
+  generateKeyPem(alg: string): string | Promise<string>;
+}
+
 /**
  * Algorithm-aware keyring. `current` maps each configured alg to one active
- * signing key; `published` is the JWK list served at the JWKS endpoint and is
- * deliberately separate so a future per-alg rotation can keep the previous
- * public key published while replacing the current signing key.
+ * signing key; the JWKS is the current keys plus any rotated-out public keys
+ * still inside their grace window. `rotation` (conformance only) enables
+ * per-algorithm `rotate`.
  */
-export async function createKeyringSigner(entries: readonly KeyringEntry[], defaultAlg: string): Promise<Signer> {
+export async function createKeyringSigner(
+  entries: readonly KeyringEntry[],
+  defaultAlg: string,
+  rotation?: KeyringRotationOptions,
+): Promise<Signer> {
   if (entries.length === 0) throw new Error('signing keyring must contain at least one key');
   if (!SUPPORTING_ALGS.includes(defaultAlg)) throw new Error(`default signing alg "${defaultAlg}" is not supported`);
   const seenKids = new Set<string>();
   const seenAlgs = new Set<string>();
   const current = new Map<string, CurrentKey>();
-  const published: Array<Record<string, unknown>> = [];
   for (const entry of entries) {
     if (seenKids.has(entry.kid)) throw new Error(`duplicate signing key kid "${entry.kid}"`);
     if (seenAlgs.has(entry.alg)) throw new Error(`duplicate signing alg "${entry.alg}"`);
@@ -94,11 +108,37 @@ export async function createKeyringSigner(entries: readonly KeyringEntry[], defa
     seenAlgs.add(entry.alg);
     const validated = await validateEntry(entry);
     current.set(entry.alg, validated);
-    published.push(validated.jwk);
   }
   if (!current.has(defaultAlg)) throw new Error(`default signing alg "${defaultAlg}" has no configured key`);
-  const jwks: Jwks = { keys: published };
+  // Previous public keys kept published until their grace deadline. Empty
+  // unless a rotation ran, so the legacy JWKS is unchanged byte-for-byte.
+  let retired: Array<{ jwk: Record<string, unknown>; expiresAt: number }> = [];
+  const publishedJwks = (): Jwks => {
+    if (rotation) retired = retired.filter((r) => r.expiresAt > rotation.clock.now());
+    return { keys: [...[...current.values()].map((c) => c.jwk), ...retired.map((r) => r.jwk)] };
+  };
+  let rotating: Promise<unknown> = Promise.resolve();
+  const rotate = rotation
+    ? (alg: string, graceSeconds: number): Promise<{ newKid: string; previousKid: string }> => {
+      const run = rotating.then(async () => {
+        const previous = current.get(alg);
+        if (!previous) throw new Error(`no current signing key for alg "${alg}" to rotate`);
+        let kid: string;
+        do {
+          kid = `${alg.toLowerCase()}-${randomBytes(6).toString('hex')}`;
+        } while (seenKids.has(kid));
+        const next = await validateEntry({ kid, alg, privateKeyPem: await rotation.generateKeyPem(alg) });
+        seenKids.add(kid);
+        current.set(alg, next);
+        if (graceSeconds > 0) retired.push({ jwk: previous.jwk, expiresAt: rotation.clock.now() + graceSeconds });
+        return { newKid: next.kid, previousKid: previous.kid };
+      });
+      rotating = run.catch(() => undefined);
+      return run;
+    }
+    : undefined;
   return {
+    ...(rotate ? { rotate } : {}),
     sign: async (claims, options) => {
       const alg = options?.alg ?? defaultAlg;
       const entry = current.get(alg);
@@ -107,7 +147,7 @@ export async function createKeyringSigner(entries: readonly KeyringEntry[], defa
         .setProtectedHeader({ alg, kid: entry.kid, typ: options?.typ ?? 'JWT' })
         .sign(entry.key);
     },
-    publicJwks: async () => jwks,
+    publicJwks: async () => publishedJwks(),
     algs: () => Object.freeze([...current.keys()]),
     defaultAlg,
   };

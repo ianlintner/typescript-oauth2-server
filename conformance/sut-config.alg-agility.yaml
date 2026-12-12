@@ -1,0 +1,7 @@
+# Runner-side harness config for the optional alg-agility profile (contract
+# sections 7.14 and 7.15). Presence of these keys enables the runner's
+# rotate-signing-key and check-alg-jwks helpers; the SUT advertises the
+# matching `key-rotation` and `alg-agility` capabilities itself when it is
+# started with the alg-agility seed.
+rotateSigningKey: { path: /conformance/rotate-signing-key }
+algAgility: {}
