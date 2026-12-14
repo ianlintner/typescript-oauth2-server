@@ -1449,12 +1449,15 @@ export function registerOAuthRoutes(
   // -- JWKS --
   app.get('/.well-known/jwks.json', async (_req, reply) => {
     const jwks = await deps.signer.publicJwks();
-    // Public keys rotate on the signing-key rotation grace period (see
-    // docs/signing-algorithms.md); cache for one hour, well short of that grace
-    // window, so the JWKS key set is never held stale past a rotation.
+    // Keys switch immediately on rotation (no pre-publication window; see
+    // docs/signing-algorithms.md), so a cache can otherwise serve a key set
+    // that is missing the new kid for as long as its age allows. Keep the TTL
+    // short, force revalidation once stale, and stay private (no `public`) so
+    // a shared CDN/proxy never holds the stale set: any hiccup closes inside
+    // 60 seconds once a client observes an unknown kid and refetches.
     return reply
       .header('content-type', 'application/json')
-      .header('cache-control', 'public, max-age=3600')
+      .header('cache-control', 'max-age=60, must-revalidate')
       .send(jwks);
   });
 

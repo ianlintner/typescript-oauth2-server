@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { createServer as createNetServer } from 'node:net';
 import { test } from 'node:test';
 import { exportPKCS8, generateKeyPair } from 'jose';
@@ -71,26 +70,27 @@ test('HTML auth pages carry Referrer-Policy: no-referrer; JSON endpoints do not'
   });
 });
 
-test('JWKS advertises public, max-age caching; other routes stay no-store', async () => {
+test('JWKS advertises short private max-age caching; other routes stay no-store', async () => {
   await withServer(async (base) => {
     const jwks = await fetch(`${base}/.well-known/jwks.json`);
     assert.equal(jwks.status, 200);
-    assert.equal(jwks.headers.get('cache-control'), 'public, max-age=3600');
+    assert.equal(jwks.headers.get('cache-control'), 'max-age=60, must-revalidate');
 
     // Discovery, token and other non-JWKS routes keep the no-store default.
     const discovery = await fetch(`${base}/.well-known/openid-configuration`);
     assert.equal(discovery.headers.get('cache-control'), 'no-store');
 
-    // Reuse the seed's SHA256 challenge path just to hit the token endpoint shape.
-    const challenge = createHash('sha256').update('v'.repeat(43)).digest('base64url');
+    // Reuse the seed's client to hit the token endpoint; the request is rejected
+    // (bad code) but must still carry the no-store default on that response.
     const token = await fetch(`${base}/oauth/token`, {
       method: 'POST',
       headers: {
         'content-type': 'application/x-www-form-urlencoded',
         authorization: 'Basic ' + Buffer.from('client-conf:conformance-client-secret').toString('base64'),
       },
-      body: new URLSearchParams({ grant_type: 'authorization_code', code: 'nope', redirect_uri: 'https://client.example/callback', code_verifier: 'v'.repeat(43), code_challenge: challenge, code_challenge_method: 'S256' }).toString(),
+      body: new URLSearchParams({ grant_type: 'authorization_code', code: 'nope', redirect_uri: 'https://client.example/callback', code_verifier: 'v'.repeat(43) }).toString(),
     });
+    assert.equal(token.status, 401);
     assert.equal(token.headers.get('cache-control'), 'no-store');
 
     const health = await fetch(`${base}/health`);
