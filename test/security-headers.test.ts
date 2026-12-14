@@ -62,6 +62,30 @@ test('HTML auth pages carry Referrer-Policy: no-referrer; JSON endpoints do not'
     assert.match(device.headers.get('content-type') ?? '', /^text\/html/);
     assert.equal(device.headers.get('referrer-policy'), 'no-referrer');
 
+    // Consent (client/scope approve/deny) form: obtain a live pending device
+    // code, then fetch the verification page bound to that user_code with the
+    // authenticated session. This exercises the decision form path
+    // (src/device-grant.ts decisionForm), not just the code-entry form.
+    const deviceAuth = await fetch(`${base}/oauth/device_authorization`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        authorization: 'Basic ' + Buffer.from('client-dev:test-only-dev-secret').toString('base64'),
+      },
+      body: new URLSearchParams({ client_id: 'client-dev' }).toString(),
+    });
+    assert.equal(deviceAuth.status, 200);
+    const deviceAuthBody = (await deviceAuth.json()) as { user_code?: string };
+    assert.match(deviceAuthBody.user_code ?? '', /.+/);
+    const consent = await fetch(`${base}/oauth/device/verify?user_code=${encodeURIComponent(deviceAuthBody.user_code!)}`, { headers: { cookie } });
+    assert.equal(consent.status, 200);
+    assert.match(consent.headers.get('content-type') ?? '', /^text\/html/);
+    assert.equal(consent.headers.get('referrer-policy'), 'no-referrer');
+    const consentText = await consent.text();
+    assert.match(consentText, /Client client-dev/);
+    assert.match(consentText, /Approve/);
+    assert.match(consentText, /Deny/);
+
     // JSON endpoints are untouched: no Referrer-Policy header is added.
     const discovery = await fetch(`${base}/.well-known/openid-configuration`);
     assert.equal(discovery.status, 200);
