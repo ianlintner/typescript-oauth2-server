@@ -74,23 +74,25 @@ test('JWKS advertises short private max-age caching; other routes stay no-store'
   await withServer(async (base) => {
     const jwks = await fetch(`${base}/.well-known/jwks.json`);
     assert.equal(jwks.status, 200);
-    assert.equal(jwks.headers.get('cache-control'), 'max-age=60, must-revalidate');
+    assert.equal(jwks.headers.get('cache-control'), 'private, max-age=60, must-revalidate');
 
     // Discovery, token and other non-JWKS routes keep the no-store default.
     const discovery = await fetch(`${base}/.well-known/openid-configuration`);
     assert.equal(discovery.headers.get('cache-control'), 'no-store');
 
-    // Reuse the seed's client to hit the token endpoint; the request is rejected
-    // (bad code) but must still carry the no-store default on that response.
+    // Hit the token endpoint with the seed's client and a bad code: client auth
+    // succeeds but the code can't be redeemed, so the response is 400
+    // invalid_grant and must still carry the no-store default.
     const token = await fetch(`${base}/oauth/token`, {
       method: 'POST',
       headers: {
         'content-type': 'application/x-www-form-urlencoded',
-        authorization: 'Basic ' + Buffer.from('client-conf:conformance-client-secret').toString('base64'),
+        authorization: 'Basic ' + Buffer.from('client-a:test-only-secret').toString('base64'),
       },
       body: new URLSearchParams({ grant_type: 'authorization_code', code: 'nope', redirect_uri: 'https://client.example/callback', code_verifier: 'v'.repeat(43) }).toString(),
     });
-    assert.equal(token.status, 401);
+    assert.equal(token.status, 400);
+    assert.match(await token.text(), /invalid_grant/);
     assert.equal(token.headers.get('cache-control'), 'no-store');
 
     const health = await fetch(`${base}/health`);

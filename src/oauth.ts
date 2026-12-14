@@ -1452,12 +1452,13 @@ export function registerOAuthRoutes(
     // Keys switch immediately on rotation (no pre-publication window; see
     // docs/signing-algorithms.md), so a cache can otherwise serve a key set
     // that is missing the new kid for as long as its age allows. Keep the TTL
-    // short, force revalidation once stale, and stay private (no `public`) so
-    // a shared CDN/proxy never holds the stale set: any hiccup closes inside
-    // 60 seconds once a client observes an unknown kid and refetches.
+    // short, force revalidation once stale, and mark `private` so a shared
+    // cache (CDN/proxy) never stores it even while HTTP-fresh; a stale copy can
+    // only live in a single relying party's own cache for at most 60 seconds,
+    // after which an unknown-kid refetch closes the gap.
     return reply
       .header('content-type', 'application/json')
-      .header('cache-control', 'max-age=60, must-revalidate')
+      .header('cache-control', 'private, max-age=60, must-revalidate')
       .send(jwks);
   });
 
