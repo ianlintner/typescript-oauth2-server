@@ -1449,7 +1449,13 @@ export function registerOAuthRoutes(
   // -- JWKS --
   app.get('/.well-known/jwks.json', async (_req, reply) => {
     const jwks = await deps.signer.publicJwks();
-    return reply.header('content-type', 'application/json').send(jwks);
+    // Public keys rotate on the signing-key rotation grace period (see
+    // docs/signing-algorithms.md); cache for one hour, well short of that grace
+    // window, so the JWKS key set is never held stale past a rotation.
+    return reply
+      .header('content-type', 'application/json')
+      .header('cache-control', 'public, max-age=3600')
+      .send(jwks);
   });
 
   // -- Discovery --

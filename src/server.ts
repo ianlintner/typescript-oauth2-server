@@ -164,6 +164,9 @@ export function buildServer(deps: Deps): FastifyInstance {
     const contentType = reply.getHeader('content-type');
     if (typeof contentType === 'string' && contentType.toLowerCase().startsWith('text/html')) {
       if (reply.getHeader('x-frame-options') === undefined) reply.header('x-frame-options', 'DENY');
+      // Authorization codes, tokens and their error responses must never leak via
+      // the Referer header (RFC 9700 §4.2.4/§4.12); every auth page inherits this.
+      if (reply.getHeader('referrer-policy') === undefined) reply.header('referrer-policy', 'no-referrer');
       const existing = reply.getHeader('content-security-policy');
       if (typeof existing !== 'string' || !existing.includes('frame-ancestors')) {
         const policy = "frame-ancestors 'none'";
