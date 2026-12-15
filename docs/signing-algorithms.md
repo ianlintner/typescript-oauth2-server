@@ -24,6 +24,15 @@ changes it only by configuring a keyring (`OAUTH2_SIGNING_KEYS_FILE`).
 - State is in process only. Shared-store conformance runs (restart,
   multi-instance) do not advertise `key-rotation` because separate processes
   could not agree on a rotated key.
+- The JWKS keyset (`/.well-known/jwks.json`) is served
+  `cache-control: private, max-age=60, must-revalidate`. Because rotation switches
+  the current key immediately rather than publishing the new key ahead of time,
+  a `private` directive excludes shared CDN/proxy caches from ever storing the
+  response (even while HTTP-fresh, per RFC 9111 §3), while the short `max-age`
+  and `must-revalidate` bound staleness in any single relying party's own cache
+  to at most 60 seconds. `public` is deliberately omitted so a relying party
+  refetching after an unknown kid cannot be served the old keyset from a shared
+  cache.
 - `alg-agility` (section 7.15) is advertised only when the seed provisioned
   signing keys; startup already fails closed when it cannot provision every
   seeded key or per-client algorithm.
