@@ -38,9 +38,12 @@ scenarios) and `hardening.jwt-bcp.cross-jwt-confusion`:
   `client-a` for a `client_credentials` grant, but the pinned seed grants
   `client-a` only `authorization_code` + `refresh_token`, so the request is
   rejected (400) and no `access_token` is captured for the substitution step.
-  The SUT does validate a substituted token by key/type mismatch (the scenario's
-  `note`); a seed/grant that lets the draft actually exercise token
-  substitution is contract-lane work.
+  Even with the grant enabled, `authenticateByAssertion` rejects a substituted
+  token whose `iss` differs from the requesting client before any client lookup
+  or key verification (`src/oauth.ts`), so the draft's substitution never
+  reaches the key/type check the scenario's `note` describes; the issuer
+  mismatch is caught first. Enabling the seed/grant so the draft actually
+  exercises token substitution is contract-lane work.
 
 The only declared deviations are the four owner-approved RFC 8705 mTLS gaps
 scoped to `sender-constrained`.

@@ -67,20 +67,31 @@ test('required conformance job gates the hardening profile', () => {
   // boundary command. A step that is commented out, `if: false`, or
   // continue-on-error: true would not meet this and must fail the assertion.
   assert.equal(step.if, undefined, 'hardening step must not be conditionally skipped');
-  assert.notEqual(step['continue-on-error'], true, 'hardening step must be blocking');
+  // `continue-on-error` must be absent or the literal `false`; any other value
+  // (including an expression that evaluates truthy, like `${{ true }}`) would
+  // make the step non-blocking and must fail.
+  assert.ok(
+    step['continue-on-error'] === undefined || step['continue-on-error'] === false,
+    'hardening step must be blocking (continue-on-error absent or false)',
+  );
   assert.ok(step.run, 'hardening step must be a run step');
 
-  const lines = step.run.split('\n').map((l) => l.trim()).filter(Boolean);
+  // Compare executable (non-comment, non-`|| true`) command lines exactly, so a
+  // step whose running command is commented out, suffixed with `|| true`, or
+  // otherwise weakened no longer satisfies the assertion.
+  const commands = step.run
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l !== '')
+    .filter((l) => !l.startsWith('#'));
+  // Refuse a trailing `|| true` (or `|| { true; }`) that neuters the exit code.
+  const runLines = commands.filter((l) => !/\|\|\s*(true|{\s*true\s*;\s*})\s*;?\s*$/.test(l));
   assert.ok(
-    lines.some((l) =>
-      /CONFORMANCE_PROFILE=hardening scripts\/conformance-run\.sh build\/conformance-report-hardening\.json \.contract/.test(l),
-    ),
+    runLines.includes('CONFORMANCE_PROFILE=hardening scripts/conformance-run.sh build/conformance-report-hardening.json .contract'),
     'hardening step must run the hardening profile against the SUT',
   );
   assert.ok(
-    lines.some((l) =>
-      /node scripts\/check-conformance-report\.mjs conformance\.yaml build\/conformance-report-hardening\.json/.test(l),
-    ),
+    runLines.includes('node scripts/check-conformance-report.mjs conformance.yaml build/conformance-report-hardening.json'),
     'hardening step must gate the hardening report through the deviation ratchet',
   );
 });
