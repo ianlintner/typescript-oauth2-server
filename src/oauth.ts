@@ -11,6 +11,7 @@ import { ASSERTION_ALGS, candidateKeys as jwksCandidateKeys, fetchJwks } from '.
 import { parseAuthorizationDetails, mergeJarParams, REQUEST_OBJECT_SIGNING_ALGS, verifyJar } from './jar-rar.js';
 import { MTLS_AUTH_METHODS, certThumbprint, certificateAuthenticates, isMtlsAuthMethod, presentedCertificate, type MtlsConfig } from './mtls.js';
 import { logoutUriError, redirectUriMatches } from './redirect-uri.js';
+import { deliverAuthorizationResponse, resolveResponseMode, RESPONSE_MODES, type ResponseMode } from './response-mode.js';
 import type { LogoutContext, SessionParticipation } from './session.js';
 import { TOKEN_EXCHANGE_GRANT_TYPE, tokenExchangeGrant } from './token-exchange.js';
 import type { ClientRecord, Clock, Jwks, Random, Signer, Store, TrustedIssuerRecord } from './ports.js';
@@ -187,11 +188,9 @@ export function rejectDuplicates(params: URLSearchParams): void {
   }
 }
 
-function redirectTo(reply: FastifyReply, redirectUri: string, params: Record<string, string | undefined>) {
-  const url = new URL(redirectUri);
-  for (const [key, value] of Object.entries(params)) if (value !== undefined) url.searchParams.set(key, value);
-  // RFC 9700 §4.2.4/§4.12: keep the code/error out of Referer headers and caches.
-  return reply.status(302).header('location', url.toString()).header('referrer-policy', 'no-referrer').header('cache-control', 'no-store').send();
+/** Deliver an authorization response in the resolved mode; RFC 9207 §2 adds iss everywhere. */
+function deliverAuth(reply: FastifyReply, redirectUri: string, params: Record<string, string | undefined>, mode: ResponseMode, issuer: string) {
+  return deliverAuthorizationResponse(reply, redirectUri, params, mode, issuer);
 }
 
 /**
@@ -882,8 +881,13 @@ export function registerOAuthRoutes(
       throw new OAuthError('invalid_request', 'request object is required for this client');
     }
 
+    // Resolve response_mode from the effective parameters: JAR/PAR values have
+    // already replaced the query at this point, so their claim wins. An invalid
+    // mode throws a direct invalid_request (no redirect: we cannot know how to
+    // redirect until the mode is resolved).
+    const responseMode = resolveResponseMode(params);
     const state = single(params, 'state');
-    const fail = (error: string) => redirectTo(reply, effectiveRedirectUri, { error, state, iss: deps.issuer });
+    const fail = (error: string) => deliverAuth(reply, effectiveRedirectUri, { error, state }, responseMode, deps.issuer);
 
     // RFC 9396 §5: the client's redirect_uri is already validated above, so
     // report invalid authorization_details through the redirect rather than a
@@ -978,7 +982,7 @@ export function registerOAuthRoutes(
       authorizationDetails,
       sid: deps.sessionId?.(req) ?? null,
     });
-    return redirectTo(reply, effectiveRedirectUri, { code, state, iss: deps.issuer });
+    return deliverAuth(reply, effectiveRedirectUri, { code, state }, responseMode, deps.issuer);
   });
 
   // RFC 9449 §8.2: hand the client the current nonce on every successful DPoP response so it can stay ahead of rotation.
@@ -1487,6 +1491,9 @@ export function registerOAuthRoutes(
     registration_endpoint: `${deps.issuer}/connect/register`,
     scopes_supported: ['openid', 'profile', 'email'],
     response_types_supported: ['code'],
+    response_modes_supported: [...RESPONSE_MODES],
+    // RFC 9207 §2.3/§3: advertise that every authorization response carries `iss`.
+    authorization_response_iss_parameter_supported: true,
     grant_types_supported: ['authorization_code', 'refresh_token', 'client_credentials', 'urn:ietf:params:oauth:grant-type:device_code', 'urn:ietf:params:oauth:grant-type:jwt-bearer', TOKEN_EXCHANGE_GRANT_TYPE],
     token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post', 'client_secret_jwt', 'private_key_jwt', ...(deps.mtls ? MTLS_AUTH_METHODS : []), 'none'],
     ...(deps.mtls ? { tls_client_certificate_bound_access_tokens: true } : {}),

@@ -34,7 +34,7 @@ function decodeJar(request: string): { header: Record<string, unknown>; claims: 
   }
 }
 
-const JAR_CLAIM_KEYS = ['response_type', 'client_id', 'redirect_uri', 'scope', 'state', 'nonce',
+const JAR_CLAIM_KEYS = ['response_type', 'response_mode', 'client_id', 'redirect_uri', 'scope', 'state', 'nonce',
   'code_challenge', 'code_challenge_method', 'authorization_details', 'claims', 'acr_values', 'resource',
   'prompt', 'max_age', 'login_hint'] as const;
 
