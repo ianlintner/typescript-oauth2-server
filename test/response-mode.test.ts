@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import type { FastifyInstance } from 'fastify';
-import { exportPKCS8, generateKeyPair } from 'jose';
+import { createLocalJWKSet, exportPKCS8, generateKeyPair, jwtVerify } from 'jose';
 import { consentAll } from '../src/oauth.js';
 import type { ClientRecord, Clock } from '../src/ports.js';
 import { cryptoRandom } from '../src/runtime.js';
@@ -21,7 +21,7 @@ async function setup() {
   const store = new SqliteStore(':memory:');
   await store.init();
   const base: Omit<ClientRecord, 'clientId' | 'clientSecretHash'> = {
-    redirectUris: [CB], grantTypes: ['authorization_code'], scopes: ['read'], enabled: true,
+    redirectUris: [CB], grantTypes: ['authorization_code'], scopes: ['read', 'openid'], enabled: true,
   };
   await store.saveClient({ ...base, clientId: 'pub', clientSecretHash: null });
   const clock: Clock = { now: () => 1_000_000 };
@@ -61,13 +61,25 @@ async function done(s: Awaited<ReturnType<typeof setup>>) {
   await s.store.close();
 }
 
+/** A delivered authorization code must actually be redeemable at the token endpoint. */
+async function redeem(s: Awaited<ReturnType<typeof setup>>, code: string) {
+  const res = await s.server.inject({ method: 'POST', url: '/oauth/token',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    payload: new URLSearchParams({ grant_type: 'authorization_code', code,
+      redirect_uri: CB, client_id: 'pub', code_verifier: VERIFIER }).toString() });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.ok(res.json().access_token);
+  return res.json();
+}
+
 test('fragment mode delivers code/error, state and iss in the Location fragment', async () => {
   const s = await setup();
   const ok = await authz(s.server, { response_mode: 'fragment' });
   assert.equal(ok.statusCode, 302, ok.body);
-  assert.equal(new URL(String(ok.headers.location)).hash, new URL(String(ok.headers.location)).hash);
+  assert.equal(new URL(String(ok.headers.location)).hash.startsWith('#'), true);
   const good = fragmentParams(ok);
   assert.ok((good.get('code') ?? '').length >= 43);
+  await redeem(s, good.get('code')!);
   assert.equal(good.get('state'), 'st-1');
   assert.equal(good.get('iss'), ISSUER);
   assert.equal(good.get('error'), null);
@@ -97,6 +109,7 @@ test('form_post mode delivers an auto-submit HTML form with hidden code/error, s
   // Exact literal expected by the contract scenario.
   assert.ok(ok.body.includes(`name="iss" value="${ISSUER}"`), ok.body);
   assert.ok((formInputs(ok.body).code ?? '').length >= 43);
+  await redeem(s, formInputs(ok.body).code!);
   assert.equal(formInputs(ok.body).state, `post '<&>" state`);
   assert.ok(!ok.body.includes(`<&>`), 'unescaped state leaked into HTML');
 
@@ -140,6 +153,7 @@ test('JAR response_mode claim overrides the query parameter, including for error
   assert.equal(ok.statusCode, 302, ok.body);
   assert.equal(fragmentParams(ok).get('state'), 'jar-state');
   assert.equal(fragmentParams(ok).get('iss'), ISSUER);
+  await redeem(s, fragmentParams(ok).get('code')!);
   const err = await authz(s.server, { request: await jar('form_post', 'unsupported-hardening'), response_mode: 'query' });
   assert.equal(err.statusCode, 200, err.body);
   assert.equal(formInputs(err.body).error, 'unsupported_response_type');
@@ -156,6 +170,36 @@ test('JAR response_mode claim overrides the query parameter, including for error
     url: `/oauth/authorize?client_id=pub&request_uri=${encodeURIComponent(requestUri)}&response_mode=query` });
   assert.equal(par.statusCode, 302, par.body);
   assert.equal(fragmentParams(par).get('state'), 'par-state');
+  await redeem(s, fragmentParams(par).get('code')!);
+  await done(s);
+});
+
+test('response iss is always the configured issuer, matching metadata and the ID token, never the request', async () => {
+  const s = await setup();
+  const forged = 'https://attacker.example/iss';
+  const metadata = await s.server.inject({ method: 'GET', url: '/.well-known/openid-configuration' });
+  assert.equal(metadata.json().issuer, ISSUER);
+  for (const mode of ['query', 'fragment', 'form_post']) {
+    const res = await authz(s.server, { response_mode: mode, iss: forged, scope: 'openid', nonce: 'nonce-1' });
+    const params = mode === 'form_post' ? new URLSearchParams(formInputs(res.body))
+      : mode === 'fragment' ? fragmentParams(res)
+        : new URL(String(res.headers.location)).searchParams;
+    assert.equal(params.get('iss'), ISSUER, mode);
+    assert.notEqual(params.get('iss'), forged, mode);
+    assert.ok(params.get('code'), mode);
+  }
+  // The same configured issuer must appear in an ID token issued from one of
+  // those codes (RFC 9207 §2.3): clients compare all three values.
+  const ok = await authz(s.server, { scope: 'openid', nonce: 'nonce-2', iss: forged });
+  const params = new URL(String(ok.headers.location)).searchParams;
+  assert.equal(params.get('iss'), ISSUER);
+  const tokens = await redeem(s, params.get('code')!);
+  const jwks = createLocalJWKSet(await s.signer.publicJwks() as Parameters<typeof createLocalJWKSet>[0]);
+  const { payload } = await jwtVerify(String(tokens.id_token), jwks,
+    { issuer: ISSUER, audience: 'pub', currentDate: new Date(1_000_000 * 1000) });
+  assert.equal(payload.iss, ISSUER);
+  assert.equal(payload.iss, metadata.json().issuer);
+  assert.equal(payload.iss, params.get('iss'));
   await done(s);
 });
 
