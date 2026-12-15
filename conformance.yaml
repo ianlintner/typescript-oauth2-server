@@ -45,14 +45,21 @@ endpoint: http://localhost:8080
 #   hardening.jwks.old-key-published-during-grace
 #   hardening.jwks.old-key-retired-after-grace
 #   hardening.jwt-bcp.cross-jwt-confusion
-#     Reason: the four key-rotation drafts call the rotation endpoint, which
-#     this SUT implements (src/sut/capabilities.ts), but the pinned scenarios
-#     request alg RS256 while the seed provisions ES256, so rotation returns
-#     400 and the drafts stay deferred. Contract-side seed/alg alignment is
-#     tracked by C-V1-PROMOTE-C, not as an implementation deviation. The
-#     cross-JWT draft exercises a token-kind confusion path still in draft.
-#     All 22 currently stable hardening scenarios pass at the pin; draft and
-#     reference-deviation passes are evidence, not proof of full RFC coverage.
+#     Reason: the four key-rotation drafts begin with a
+#     `use: rotate-signing-key` step, but the hardening CI step supplies no
+#     CONFORMANCE_SUT_CONFIG, so the runner's rotate-signing-key helper throws
+#     "no endpoint configured" and the scenario defers before any HTTP request.
+#     This is runner wiring, not a missing endpoint: the SUT advertises
+#     key-rotation and serves POST /conformance/rotate-signing-key
+#     (src/sut/capabilities.ts) when a keyring signing plan is available.
+#     cross-jwt-confusion defers because its first step asks client-a for a
+#     client_credentials grant, but the pinned seed grants client-a only
+#     authorization_code + refresh_token, so the request is rejected and no
+#     access_token is captured for the substitution step. Both deferral causes
+#     are contract-side seed/config alignment (C-V1-PROMOTE-C or a later port
+#     ticket), not implementation deviations. All 22 currently stable hardening
+#     scenarios pass at the pin; draft and reference-deviation passes are
+#     evidence, not proof of full RFC coverage.
 # Owner-approved temporary deviations (Ian, 2026-12-10): the contract bump to
 # 4b1a34f promoted four RFC 8705 scenarios from draft to stable. TS has no
 # mTLS listener / proxy-cert ingress configured in the conformance harness and

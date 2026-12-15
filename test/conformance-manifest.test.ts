@@ -1,6 +1,7 @@
-// Regression tests for the owner-approved temporary RFC 8705 deviations in
-// conformance.yaml. The ratchet must keep them narrowly scoped to the four
-// promoted mTLS scenarios and must not let a later ticket widen them.
+// Regression tests for conformance.yaml: the owner-approved temporary RFC 8705
+// deviations must stay narrowly scoped to the four promoted mTLS scenarios,
+// the hardening claim must declare no MUST deviation, and the required
+// conformance job must gate the hardening profile.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -39,11 +40,49 @@ test('manifest claims hardening with no MUST deviations', () => {
 });
 
 test('required conformance job gates the hardening profile', () => {
-  const ci = readFileSync(path.join(repo, '.github/workflows/ci.yml'), 'utf8');
-  assert.match(ci, /name: Conformance \(oauth2-conformance core\)/);
-  assert.match(ci, /- name: Run the hardening profile against the TypeScript server/);
-  assert.match(ci, /CONFORMANCE_PROFILE=hardening scripts\/conformance-run\.sh build\/conformance-report-hardening\.json \.contract/);
-  assert.match(ci, /node scripts\/check-conformance-report\.mjs conformance\.yaml build\/conformance-report-hardening\.json/);
+  const workflow = parseYaml(readFileSync(path.join(repo, '.github/workflows/ci.yml'), 'utf8')) as {
+    jobs: {
+      conformance: {
+        name: string;
+        steps: Array<{
+          name?: string;
+          uses?: string;
+          if?: string;
+          'continue-on-error'?: boolean;
+          run?: string;
+        }>;
+      };
+    };
+  };
+  const job = workflow.jobs.conformance;
+  assert.ok(job, 'conformance job must exist');
+  assert.equal(job.name, 'Conformance (oauth2-conformance core)');
+
+  const step = job.steps.find(
+    (s) => s.name === 'Run the hardening profile against the TypeScript server',
+  );
+  assert.ok(step, 'hardening step must exist in the conformance job');
+  // The step must be an enforced, non-skipped, non-optional shell step: it has
+  // no `if:` guard, does not set continue-on-error, and asserts the pin/claim
+  // boundary command. A step that is commented out, `if: false`, or
+  // continue-on-error: true would not meet this and must fail the assertion.
+  assert.equal(step.if, undefined, 'hardening step must not be conditionally skipped');
+  assert.notEqual(step['continue-on-error'], true, 'hardening step must be blocking');
+  assert.ok(step.run, 'hardening step must be a run step');
+
+  const lines = step.run.split('\n').map((l) => l.trim()).filter(Boolean);
+  assert.ok(
+    lines.some((l) =>
+      /CONFORMANCE_PROFILE=hardening scripts\/conformance-run\.sh build\/conformance-report-hardening\.json \.contract/.test(l),
+    ),
+    'hardening step must run the hardening profile against the SUT',
+  );
+  assert.ok(
+    lines.some((l) =>
+      /node scripts\/check-conformance-report\.mjs conformance\.yaml build\/conformance-report-hardening\.json/.test(l),
+    ),
+    'hardening step must gate the hardening report through the deviation ratchet',
+  );
 });
 
 test('only the four owner-approved mTLS deviations are declared, scoped to sender-constrained', () => {

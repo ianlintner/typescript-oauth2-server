@@ -24,12 +24,26 @@ no stable scenario yet (10/18 MUST coverage, below the 90% v1.0 target). Those
 gaps are contract-side promotions tracked by the contract lane, not ratchet
 deviations here. Five scenarios stay *deferred contract drafts*, not
 deviations: four key-rotation drafts (the four `hardening.jwks.*` rotation
-scenarios) and `hardening.jwt-bcp.cross-jwt-confusion`. The rotation endpoint
-exists (`src/sut/capabilities.ts`), but the pinned contract scenarios request
-RS256 while the seed provisions ES256, so the endpoint rejects the rotation
-with 400; aligning the seed/alg is contract-lane work (C-V1-PROMOTE-C), not a
-missing implementation. The only declared deviations are the four
-owner-approved RFC 8705 mTLS gaps scoped to `sender-constrained`.
+scenarios) and `hardening.jwt-bcp.cross-jwt-confusion`:
+
+- The four key-rotation drafts each begin with a
+  `use: rotate-signing-key` step, but the hardening CI step passes no
+  `CONFORMANCE_SUT_CONFIG`, so the runner's `rotate-signing-key` helper throws
+  `rotate-signing-key: no endpoint configured` before it sends any request and
+  the scenario defers. Configuring the helper is contract-lane work
+  (C-V1-PROMOTE-C), not a missing endpoint: the SUT advertises `key-rotation`
+  and serves `POST /conformance/rotate-signing-key`
+  (`src/sut/capabilities.ts`) when a keyring signing plan is available.
+- `hardening.jwt-bcp.cross-jwt-confusion` defers because its first step asks
+  `client-a` for a `client_credentials` grant, but the pinned seed grants
+  `client-a` only `authorization_code` + `refresh_token`, so the request is
+  rejected (400) and no `access_token` is captured for the substitution step.
+  The SUT does validate a substituted token by key/type mismatch (the scenario's
+  `note`); a seed/grant that lets the draft actually exercise token
+  substitution is contract-lane work.
+
+The only declared deviations are the four owner-approved RFC 8705 mTLS gaps
+scoped to `sender-constrained`.
 
 The conformance matrix in `src/conformance/matrix.ts` lists every route-method registered by the Rust reference (95 entries; commit and route table pinned in `src/conformance/rust-routes.ts`), each with a status, milestone and Rust references. It is a route inventory, not evidence of protocol parity: three entries are now marked `passing` (`/oauth/device/verify`, and `GET`/`DELETE /connect/register/{client_id}`) because the TypeScript server serves them and its own tests exercise them; every other entry is `planned`, `deferred` or `deviation`. Rust test files listed per route only mention the path. Admin, eventing, Swagger and static mounts are recorded as deferred/unscheduled.
 
