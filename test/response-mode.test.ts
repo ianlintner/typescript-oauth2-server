@@ -234,6 +234,79 @@ test('a non-string JAR response_mode claim is rejected, never silently dropped t
   await done(s);
 });
 
+test('a numeric max_age JAR claim is normalized and honored; unsupported native claims/resource arrays are rejected', async () => {
+  const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+  const signer = await createJoseSigner(await exportPKCS8(privateKey), 'k1');
+  const store2 = new SqliteStore(':memory:');
+  await store2.init();
+  await store2.saveClient({ redirectUris: [CB], grantTypes: ['authorization_code'], scopes: ['read', 'openid'], enabled: true, clientId: 'pub', clientSecretHash: null });
+  const enc = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
+  const jar = (extra: Record<string, unknown>) => `${enc({ alg: 'none' })}.${enc({
+    iss: 'pub', aud: `${ISSUER}/oauth/authorize`, exp: 2_000_000,
+    response_type: 'code', client_id: 'pub', redirect_uri: CB, state: 'typed-state',
+    code_challenge: CHALLENGE, code_challenge_method: 'S256', response_mode: 'fragment',
+    ...extra,
+  })}.`;
+
+  // RFC 9101 §4: max_age is a JSON number. With a fresh session (authTime ==
+  // clock) it is honored (a code is issued and redeems), proving the number was
+  // normalized to a valid decimal string that the session-age check accepted.
+  const fresh = buildServer({ store: store2, signer, clock: { now: () => 1_000_000 }, random: cryptoRandom, issuer: ISSUER,
+    authenticate: async () => 'user-1', consent: consentAll('user-1'), authTime: () => 1_000_000 });
+  const ok = await authz(fresh, { request: jar({ max_age: 86400 }) });
+  assert.equal(ok.statusCode, 302, ok.body);
+  assert.equal(fragmentParams(ok).get('state'), 'typed-state');
+  assert.equal(fragmentParams(ok).get('iss'), ISSUER);
+  const code = fragmentParams(ok).get('code')!;
+  const redeemed = await fresh.inject({ method: 'POST', url: '/oauth/token',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    payload: new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: CB, client_id: 'pub', code_verifier: VERIFIER }).toString() });
+  assert.equal(redeemed.statusCode, 200, redeemed.body);
+
+  // A number that would stringify in exponent notation is not a valid max_age;
+  // it must be rejected outright rather than normalized to "1e+21" and then
+  // surfacing as a mismatched /^\d+$/ redirect error.
+  const exp = await authz(fresh, { request: jar({ max_age: 1e21 }) });
+  assert.equal(exp.statusCode, 400, exp.body);
+  assert.equal(exp.json().error, 'invalid_request');
+
+  // claims (OIDC Core §5.5, an object) and resource (RFC 8707 §2.1, an array)
+  // have no consumer in this SUT's authorize pipeline, so their native forms are
+  // rejected loudly rather than silently dropped (a code must never be issued
+  // while ignoring a requested resource or claim).
+  for (const bad of [{ claims: { id_token: { email: null } } }, { resource: ['https://api.example'] }]) {
+    const res = await authz(fresh, { request: jar(bad) });
+    assert.equal(res.statusCode, 400, `${JSON.stringify(bad)} must be rejected, got ${res.statusCode}: ${res.body}`);
+    assert.equal(res.json().error, 'invalid_request');
+    assert.equal(res.headers.location, undefined);
+  }
+
+  await fresh.close();
+  await store2.close();
+});
+
+test('a native authorization_details object in a JAR is reported as invalid_authorization_details', async () => {
+  const s = await setup();
+  const enc = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
+  // RFC 9396 §2: authorization_details must be a JSON array. A native object
+  // must yield invalid_authorization_details delivered through the selected
+  // response mode (parity with a pre-serialized string that fails parsing),
+  // not a bare invalid_request.
+  const jar = `${enc({ alg: 'none' })}.${enc({
+    iss: 'pub', aud: `${ISSUER}/oauth/authorize`, exp: 2_000_000,
+    response_type: 'code', client_id: 'pub', redirect_uri: CB, state: 'rar-state',
+    code_challenge: CHALLENGE, code_challenge_method: 'S256', response_mode: 'fragment',
+    authorization_details: { type: 'not-an-array' },
+  })}.`;
+  const res = await authz(s.server, { request: jar });
+  assert.equal(res.statusCode, 302, res.body);
+  const frag = fragmentParams(res);
+  assert.equal(frag.get('error'), 'invalid_authorization_details');
+  assert.equal(frag.get('state'), 'rar-state');
+  assert.equal(frag.get('iss'), ISSUER);
+  await done(s);
+});
+
 test('an unsupported top-level response_mode is rejected at PAR push time with 400 and is not stored', async () => {
   const s = await setup();
   for (const mode of ['bogus', 'QUERY', 'form-post']) {
@@ -274,11 +347,17 @@ test('a nested JAR inside a PAR push is rejected at push time with 400', async (
     response_type: 'code', client_id: 'pub', redirect_uri: CB, state: 'jar-in-par-state',
     code_challenge: CHALLENGE, code_challenge_method: 'S256', response_mode: 'fragment',
   })}.`;
+  // Complete outer authorization parameters, so that without the nested-JAR
+  // guard the push would succeed (201). The rejection below can therefore only
+  // come from the explicit `request`-inside-PAR guard, not a missing-parameter
+  // check.
   const pushed = await s.server.inject({ method: 'POST', url: '/oauth/par',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    payload: new URLSearchParams({ client_id: 'pub', request: jar, response_mode: 'query' }).toString() });
+    payload: new URLSearchParams({ client_id: 'pub', response_type: 'code', redirect_uri: CB,
+      state: 'par-state', code_challenge: CHALLENGE, code_challenge_method: 'S256',
+      request: jar, response_mode: 'query' }).toString() });
   assert.equal(pushed.statusCode, 400, pushed.body);
   assert.equal(pushed.json().error, 'invalid_request');
-  assert.equal(pushed.json().request_uri, undefined);
+  assert.match(String(pushed.json().error_description ?? ''), /request object is not supported inside/i);
   await done(s);
 });
