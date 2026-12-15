@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
 import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from 'jose';
-import { generateConformancePem } from '../src/conformance/signing.js';
+import { generateConformanceKeyMaterial } from '../src/conformance/signing.js';
 import { cryptoRandom } from '../src/runtime.js';
 import { buildConformanceControls } from '../src/sut/capabilities.js';
 import { buildServer } from '../src/server.js';
@@ -19,16 +19,17 @@ function es256Pem(): string {
   return generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
 }
 
-async function setup(opts: { conformance?: boolean; rotation?: boolean; algAgility?: boolean } = {}) {
+async function setup(opts: { conformance?: boolean; rotation?: boolean; algAgility?: boolean; pq?: boolean } = {}) {
   const clock = manualClock();
-  const entries = ['ES256', 'ES384', 'PS256'].map((alg) => ({
+  const generateKey = (alg: string) => generateConformanceKeyMaterial(alg, 3072);
+  const entries = await Promise.all(['ES256', 'ES384', opts.pq ? 'ML-DSA-65' : 'PS256'].map(async (alg) => ({
     kid: `seed-${alg.toLowerCase()}`,
     alg,
-    privateKeyPem: generateConformancePem(alg, 3072),
-  }));
+    ...(await generateKey(alg)),
+  })));
   const rotation = opts.rotation ?? true;
   const signer = await createKeyringSigner(entries, 'ES256', rotation
-    ? { clock, generateKeyPem: (alg) => generateConformancePem(alg, 3072) }
+    ? { clock, generateKey }
     : undefined);
   const store = new SqliteStore(':memory:');
   await store.init();
@@ -77,6 +78,31 @@ test('rotating ES384 makes new_kid the current ES384 signing key and leaves PS25
   assert.deepEqual(signer.algs().slice().sort(), ['ES256', 'ES384', 'PS256']);
   await server.close();
   await store.close();
+});
+
+test('rotating ML-DSA-65 keeps the old AKP during grace and leaves ES384 untouched', async (t) => {
+  const { server, store, signer, clock } = await setup({ pq: true });
+  t.after(async () => { await server.close(); await store.close(); });
+  const alg = 'ML-DSA-65';
+  const es384 = (await signer.publicJwks()).keys.find((key) => key.alg === 'ES384');
+  assert.ok(es384);
+  const before = await signer.sign({}, { alg });
+  const res = await rotate(server, { alg, grace_seconds: 3600 });
+  assert.equal(res.statusCode, 200);
+  const { previous_kid: previousKid, new_kid: newKid } = res.json();
+  assert.equal(previousKid, 'seed-ml-dsa-65');
+  assert.notEqual(newKid, previousKid);
+  const after = await signer.sign({}, { alg });
+  clock.advance(3599);
+  const jwks = await signer.publicJwks();
+  assert.deepEqual(jwks.keys.find((key) => key.alg === 'ES384'), es384);
+  assert.deepEqual(jwks.keys.filter((key) => key.kty === 'AKP').map((key) => key.kid).sort(), [newKid, previousKid].sort());
+  assert.ok(jwks.keys.every((key) => !('priv' in key) && !('d' in key)));
+  const verify = createLocalJWKSet(jwks);
+  assert.equal((await jwtVerify(before, verify, { algorithms: [alg] })).protectedHeader.kid, previousKid);
+  assert.equal((await jwtVerify(after, verify, { algorithms: [alg] })).protectedHeader.kid, newKid);
+  clock.advance(1);
+  assert.deepEqual(await kids(signer, alg), [newKid]);
 });
 
 test('previous key stays published during grace and disappears once grace elapses', async () => {

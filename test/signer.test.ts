@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { generateKeyPairSync, createPrivateKey, createPublicKey } from 'node:crypto';
 import { decodeProtectedHeader, exportPKCS8, generateKeyPair, jwtVerify, importJWK, createLocalJWKSet, exportJWK } from 'jose';
-import { createJoseSigner, createKeyringSigner, SUPPORTING_ALGS } from '../src/signer.js';
+import { createJoseSigner, createKeyringSigner, resolveLegacyDefaultAlg, SUPPORTING_ALGS, validateSigningKeyMaterial, type KeyringMaterial } from '../src/signer.js';
 
-const ALGS = ['RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'ES512', 'EdDSA'] as const;
+const CLASSICAL = ['RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'ES512', 'EdDSA'] as const;
+const PQ = ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87'] as const;
+const ALGS = [...CLASSICAL, ...PQ];
 
 function pemFor(alg: string, modulusLength = 3072): string {
   let privateKey;
@@ -23,8 +25,17 @@ function entry(alg: string, bits = 3072) {
   return { kid: `k-${alg}`, alg, privateKeyPem: pemFor(alg, bits) };
 }
 
+async function akp(alg: string) {
+  const { privateKey } = await generateKeyPair(alg, { extractable: true });
+  return { kid: `k-${alg}`, alg, privateJwk: { ...await exportJWK(privateKey), alg } };
+}
+
+async function allEntries() {
+  return [...CLASSICAL.map((alg) => entry(alg)), ...await Promise.all(PQ.map(akp))];
+}
+
 test('keyring signs with each supported alg and tokens verify against the published JWKS', async () => {
-  const entries = ALGS.map((alg) => entry(alg));
+  const entries = await allEntries();
   const signer = await createKeyringSigner(entries, 'ES256');
   assert.deepEqual([...signer.algs()].sort(), [...ALGS].sort());
   assert.equal(signer.defaultAlg, 'ES256');
@@ -93,10 +104,11 @@ test('keyring rejects duplicate kid, duplicate alg, empty kid, unknown alg, and 
 });
 
 test('published JWKS never contains private members', async () => {
-  const entries = ALGS.map((alg) => entry(alg));
+  const entries = await allEntries();
   const jwks = await (await createKeyringSigner(entries, 'ES256')).publicJwks();
-  const privateMembers = ['d', 'p', 'q', 'dp', 'dq', 'qi'];
+  const privateMembers = ['priv', 'd', 'p', 'q', 'dp', 'dq', 'qi'];
   for (const key of jwks.keys) {
+    if (key.kty === 'AKP') assert.deepEqual(Object.keys(key).sort(), ['alg', 'kid', 'kty', 'pub', 'use']);
     for (const member of privateMembers) assert.equal(member in key, false, `${member} leaked in JWKS`);
     assert.equal(key.use, 'sig');
     assert.ok(typeof key.kid === 'string' && key.kid.length > 0);
@@ -112,6 +124,7 @@ test('legacy createJoseSigner keeps byte-identical JWKS shape', async () => {
   const expected = { keys: [{ ...await exportJWK(createPublicKey(createPrivateKey(pem))), kid: 'legacy-kid', alg: 'ES256', use: 'sig' }] };
   assert.equal(JSON.stringify(jwks), JSON.stringify(expected));
   assert.equal(signer.defaultAlg, 'ES256');
+  assert.equal(signer.legacyDefaultAlg, 'ES256');
   assert.deepEqual(signer.algs(), ['ES256']);
   const jwt = await signer.sign({ sub: 'u1', iss: 'https://i.example' });
   assert.equal(decodeProtectedHeader(jwt).alg, 'ES256');
@@ -119,6 +132,66 @@ test('legacy createJoseSigner keeps byte-identical JWKS shape', async () => {
   assert.equal((await jwtVerify(jwt, pub)).payload.sub, 'u1');
 });
 
+test('ML-DSA-65 and ML-DSA-87 defaults require a separate legacy algorithm', async () => {
+  for (const alg of ['ML-DSA-65', 'ML-DSA-87']) {
+    const entries = [await akp(alg), entry('ES384')];
+    await assert.rejects(createKeyringSigner(entries, alg), /explicit legacy_default_alg/);
+    const signer = await createKeyringSigner(entries, alg, undefined, 'ES384');
+    assert.equal(signer.legacyDefaultAlg, 'ES384');
+    const jwt = await signer.sign({ sub: 'u' });
+    const result = await jwtVerify(jwt, createLocalJWKSet(await signer.publicJwks()), { algorithms: [alg] });
+    assert.equal(result.protectedHeader.alg, alg);
+  }
+});
+
+test('ML-DSA-44 is opt-in only and every mixed keyring needs ES384 or RSA', async () => {
+  const key = await akp('ML-DSA-44');
+  await assert.rejects(createKeyringSigner([key, entry('ES384')], key.alg, undefined, 'ES384'), /opt-in only/);
+  for (const alg of ['ES256', 'ES512', 'EdDSA']) {
+    await assert.rejects(createKeyringSigner([key, entry(alg)], alg), /classical fallback/);
+  }
+});
+
+test('legacy algorithm follows the classical default unless explicitly pinned to a configured classical key', () => {
+  const classical = [{ alg: 'ES256' }, { alg: 'RS256' }];
+  assert.equal(resolveLegacyDefaultAlg(classical, 'RS256'), 'RS256');
+  const mixed = [{ alg: 'ML-DSA-65' }, { alg: 'RS384' }, { alg: 'ES256' }];
+  assert.equal(resolveLegacyDefaultAlg(mixed, 'ML-DSA-65', 'RS384'), 'RS384');
+  assert.equal(resolveLegacyDefaultAlg(mixed, 'ML-DSA-65', 'ES256'), 'ES256');
+  for (const bad of ['ML-DSA-65', 'HS256', 'ES384']) {
+    assert.throws(() => resolveLegacyDefaultAlg(mixed, 'ML-DSA-65', bad), /legacy_default_alg/);
+  }
+});
+
 test('all supported algs are exported', () => {
   assert.deepEqual([...SUPPORTING_ALGS].sort(), [...ALGS].sort());
+});
+
+test('signing material is validated synchronously and exclusively by key type', async () => {
+  const { kid, alg, privateJwk } = await akp('ML-DSA-65');
+  const pem = entry('ES384');
+  for (const material of [{}, { ...pem, privateJwk }]) {
+    assert.throws(() => validateSigningKeyMaterial(kid, alg, material as KeyringMaterial), /exactly one/);
+  }
+  assert.throws(() => validateSigningKeyMaterial(kid, alg, pem), /requires.*privateJwk/);
+  assert.throws(() => validateSigningKeyMaterial(kid, 'ES384', { privateJwk }), /privateKeyPem/);
+  assert.throws(() => validateSigningKeyMaterial(kid, 'ES384', { privateKeyPem: 1 } as unknown as KeyringMaterial), /string/);
+  const valid = { ...privateJwk, use: 'sig', key_ops: ['sign'] };
+  assert.equal(validateSigningKeyMaterial(kid, alg, { privateJwk: valid }), undefined);
+  const malformed = [
+    { kty: 'OKP' }, { alg: 'ML-DSA-44' }, { d: undefined }, { use: 'enc' },
+    { key_ops: 'sign' }, { key_ops: [] }, { key_ops: ['verify'] }, { key_ops: ['sign', 'verify'] },
+    { priv: Buffer.alloc(31).toString('base64url') }, { pub: Buffer.alloc(1312).toString('base64url') },
+    { pub: `${valid.pub}=` }, { priv: `${valid.priv}=` }, { priv: 'A'.repeat(42) + 'B' },
+  ].map((override) => ({ ...valid, ...override }));
+  for (const bad of [null, [], 'not an object', new Date(), ...malformed]) {
+    assert.throws(() => validateSigningKeyMaterial(kid, alg, { privateJwk: bad } as KeyringMaterial),
+      (err: Error) => err.message.includes(kid) && !err.message.includes(valid.priv!));
+  }
+});
+
+test('startup rejects an AKP public key from a different seed', async () => {
+  const key = await akp('ML-DSA-65');
+  key.privateJwk.pub = (await akp(key.alg)).privateJwk.pub!;
+  await assert.rejects(createKeyringSigner([key, entry('ES384')], 'ES384'), /self-check/);
 });

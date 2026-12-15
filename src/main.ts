@@ -15,7 +15,7 @@ import type { ConsentHook } from './oauth.js';
 import { assertSafeForConformance, conformanceModeFromEnv, sharedConformanceStore } from './sut/mode.js';
 import { buildConformanceControls } from './sut/capabilities.js';
 import { applySeed, assertSeedClientAlgs, loadSeed } from './sut/seed.js';
-import { buildConformanceSigningPlan, generateConformancePem, rsaKeyBitsFromEnv } from './conformance/signing.js';
+import { buildConformanceSigningPlan, generateConformanceKeyMaterial, rsaKeyBitsFromEnv } from './conformance/signing.js';
 import { createTestRegistry, LOGIN_PATH, makeConsent, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, makeTestSessionId, registerTestLoginRoutes, rememberLoginRequest } from './sut/routes.js';
 import { createBackchannelLogoutHandler } from './backchannel-logout.js';
 import { setNetGuard } from './net-guard.js';
@@ -40,18 +40,21 @@ export async function startServer(env: Record<string, string | undefined>): Prom
   // (and fully validate) the seed BEFORE any key material is generated.
   if (mode.enabled) assertSafeForConformance(env, config);
   const seed = mode.enabled ? await loadSeed(mode.seedPath!) : undefined;
-  const plan = seed ? await buildConformanceSigningPlan(seed, config, env) : undefined;
+  const plan = seed ? await buildConformanceSigningPlan(seed, {
+    ...config,
+    legacyDefaultSigningAlg: config.signingKeys ? config.legacyDefaultSigningAlg : undefined,
+  }, env) : undefined;
   const sharedStore = mode.enabled && sharedConformanceStore(env, config);
   // §7.14: rotation is in-process conformance state (D-TALG-4: keys are only
   // generated in conformance mode). Shared-store runs span processes that
   // cannot agree on a rotated key, so they never get it.
   const rotation = plan && !sharedStore
-    ? { clock: systemClock, generateKeyPem: (alg: string) => generateConformancePem(alg, rsaKeyBitsFromEnv(env)) }
+    ? { clock: systemClock, generateKey: (alg: string) => generateConformanceKeyMaterial(alg, rsaKeyBitsFromEnv(env)) }
     : undefined;
   const signer = plan
-    ? await createKeyringSigner(plan.entries, plan.defaultAlg, rotation)
+    ? await createKeyringSigner(plan.entries, plan.defaultAlg, rotation, plan.legacyDefaultAlg)
     : config.signingKeys
-      ? await createKeyringSigner(config.signingKeys, config.defaultSigningAlg)
+      ? await createKeyringSigner(config.signingKeys, config.defaultSigningAlg, undefined, config.legacyDefaultSigningAlg)
       : await createJoseSigner(config.signingKeyPem, config.signingKeyId);
   // D-TALG-5: a seed that pins an algorithm absent from the live keyring is a
   // startup error, not a silent fallback to the server default.

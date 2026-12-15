@@ -10,7 +10,7 @@ import { cryptoRandom, systemClock } from '../src/runtime.js';
 import { consentAll } from '../src/oauth.js';
 import { hashClientSecret } from '../src/client-auth.js';
 import { parseSeed, assertProvisionable, SeedError } from '../src/sut/seed.js';
-import { buildConformanceSigningPlan, rsaKeyBitsFromEnv } from '../src/conformance/signing.js';
+import { buildConformanceSigningPlan, generateConformanceKeyMaterial, rsaKeyBitsFromEnv } from '../src/conformance/signing.js';
 import { startServer, type RunningServer } from '../src/main.js';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -62,6 +62,26 @@ test('OAUTH2_RSA_KEY_BITS defaults to 3072, permits 4096, rejects anything else'
   for (const bad of ['2048', '2049', '0', '-1', 'abc', '8192', '5120']) {
     assert.throws(() => rsaKeyBitsFromEnv({ OAUTH2_RSA_KEY_BITS: bad }), /OAUTH2_RSA_KEY_BITS/);
   }
+});
+
+test('PQ default conformance plan selects a deterministic classical legacy algorithm', async () => {
+  const seed = { ...parseSeed(readFileSync(SEED_PATH, 'utf8')), signingKeys: [] };
+  const alg = 'ML-DSA-65';
+  const pq = await generateConformanceKeyMaterial(alg, 3072);
+  assert.ok('privateJwk' in pq);
+  assert.deepEqual(Object.keys(pq.privateJwk).sort(), ['alg', 'kty', 'priv', 'pub']);
+  const signingKeys = [
+    { kid: 'pq', alg, ...pq },
+    { kid: 'ec', alg: 'ES384', ...await generateConformanceKeyMaterial('ES384', 3072) },
+  ];
+  const cfg = { ...config, signingKeyPem: '', signingKeys, defaultSigningAlg: alg, legacyDefaultSigningAlg: undefined };
+  const plan = await buildConformanceSigningPlan(seed, cfg, {});
+  assert.equal(plan.defaultAlg, alg);
+  assert.equal(plan.legacyDefaultAlg, 'ES384');
+  const withEs256 = { ...cfg, signingKeys: [...signingKeys, { kid: 'legacy', alg: 'ES256', privateKeyPem: CONFIGURED_PEM }] };
+  assert.equal((await buildConformanceSigningPlan(seed, withEs256, {})).legacyDefaultAlg, 'ES256');
+  const explicit = await buildConformanceSigningPlan(seed, { ...withEs256, legacyDefaultSigningAlg: 'ES384' }, {});
+  assert.equal(explicit.legacyDefaultAlg, 'ES384');
 });
 
 async function setupPlan(bits?: string) {

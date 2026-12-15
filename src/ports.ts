@@ -34,6 +34,8 @@ export interface Signer {
   algs(): readonly string[];
   /** Algorithm used when `sign` receives no explicit `alg`. */
   readonly defaultAlg: string;
+  /** Classical algorithm for existing clients without an algorithm pin. */
+  readonly legacyDefaultAlg: string;
   /**
    * Per-algorithm rotation (conformance only; absent on production signers).
    * Makes a newly generated key current for `alg` immediately and keeps the
