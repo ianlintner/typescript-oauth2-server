@@ -119,4 +119,6 @@ the protected header and claims. Check both per-field and total limits at
 each proxy, allowing room for `Authorization`, cookies and other headers.
 Fastify sets a defensive `http.maxHeaderSize: 32768` byte ceiling; it cannot
 raise upstream limits. For tighter budgets, consider opt-in `ML-DSA-44` or
-pair ML-DSA ID tokens with opaque access tokens.
+keep a classical client fallback for access tokens and pin ML-DSA explicitly
+with `id_token_signed_response_alg`. Pairing ML-DSA ID tokens with opaque
+access tokens requires an external implementation; this server issues JWTs.

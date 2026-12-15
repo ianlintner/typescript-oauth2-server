@@ -18,6 +18,20 @@ async function app(opts: { conformance?: { seedApplied: boolean; clients: number
   return { server, store };
 }
 
+test('both discovery documents omit ML-DSA when WebCrypto cannot verify it', async (t) => {
+  // On older Node 24 releases the capability API and ML-DSA are both absent.
+  if (typeof SubtleCrypto.supports === 'function') {
+    t.mock.method(SubtleCrypto, 'supports', (operation: string) => operation !== 'verify');
+  }
+  const { server, store } = await app();
+  t.after(async () => { await server.close(); await store.close(); });
+  for (const url of ['/.well-known/oauth-authorization-server', '/.well-known/openid-configuration']) {
+    const meta = (await server.inject({ method: 'GET', url })).json();
+    assert.deepEqual(meta.token_endpoint_auth_signing_alg_values_supported, ['RS256', 'ES256', 'HS256', 'HS384', 'HS512']);
+    assert.deepEqual(meta.request_object_signing_alg_values_supported, ['RS256', 'ES256']);
+  }
+});
+
 test('TCP header budget accepts 20 KiB and rejects over 32 KiB with 431', async (t) => {
   const { server, store } = await app();
   t.after(async () => { await server.close(); await store.close(); });

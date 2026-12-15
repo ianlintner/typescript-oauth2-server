@@ -282,6 +282,25 @@ test('admin rejects private or unusable AKP keys before persistence', async (t) 
   }
 });
 
+test('admin rejects unimportable AKP updates without replacing a working issuer', async (t) => {
+  const c = await setup(ADMIN_TOKEN);
+  t.after(async () => { await c.server.close(); await c.store.close(); });
+  const original = await c.store.getTrustedIssuer(EXT);
+  const alg = 'ML-DSA-65';
+  const key = { ...await exportJWK((await generateKeyPair(alg)).publicKey), alg };
+  for (const bad of [{ key_ops: ['verify', 'verify'] }, { key_ops: ['verify', 1] },
+    { key_ops: ['verify', 'sign'] }, { key_ops: ['verify', 'encrypt'] }, { ext: 'true' }]) {
+    for (const keys of [[{ ...key, ...bad }], [key, { ...key, ...bad }]]) {
+      const res = await c.server.inject({ method: 'POST', url: '/admin/trusted-issuers',
+        headers: { authorization: `Bearer ${ADMIN_TOKEN}` }, payload: { issuer: EXT, jwks: { keys } } });
+      assert.equal(res.statusCode, 400, JSON.stringify(bad));
+      assert.equal(res.json().error, 'invalid_request');
+      assert.deepEqual(await c.store.getTrustedIssuer(EXT), original);
+    }
+  }
+  assert.equal((await c.jwtb(await c.sign())).statusCode, 200);
+});
+
 test('admin: create, list and delete trusted issuers', async () => {
   const sigKey = await generateKeyPair('ES256', { extractable: true });
   const store = new SqliteStore(':memory:'); await store.init();

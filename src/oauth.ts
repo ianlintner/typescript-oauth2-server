@@ -1470,6 +1470,10 @@ export function registerOAuthRoutes(
   });
 
   // -- Discovery --
+  // Early Node 24 releases support classical keys but lack WebCrypto ML-DSA
+  // and the supports() API. External verification is independent of our keyring.
+  const canVerify = (alg: string) => !alg.startsWith('ML-DSA-') ||
+    (SubtleCrypto.supports?.('verify', alg) && SubtleCrypto.supports('importKey', alg, 'jwk'));
   const serverMetadata = {
     issuer: deps.issuer,
     authorization_endpoint: `${deps.issuer}/oauth/authorize`,
@@ -1500,9 +1504,9 @@ export function registerOAuthRoutes(
     grant_types_supported: ['authorization_code', 'refresh_token', 'client_credentials', 'urn:ietf:params:oauth:grant-type:device_code', 'urn:ietf:params:oauth:grant-type:jwt-bearer', TOKEN_EXCHANGE_GRANT_TYPE],
     token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post', 'client_secret_jwt', 'private_key_jwt', ...(deps.mtls ? MTLS_AUTH_METHODS : []), 'none'],
     ...(deps.mtls ? { tls_client_certificate_bound_access_tokens: true } : {}),
-    token_endpoint_auth_signing_alg_values_supported: [...CLIENT_ASSERTION_ALGS, ...CLIENT_SECRET_JWT_ALGS],
+    token_endpoint_auth_signing_alg_values_supported: [...CLIENT_ASSERTION_ALGS.filter(canVerify), ...CLIENT_SECRET_JWT_ALGS],
     request_parameter_supported: true,
-    request_object_signing_alg_values_supported: [...REQUEST_OBJECT_SIGNING_ALGS],
+    request_object_signing_alg_values_supported: REQUEST_OBJECT_SIGNING_ALGS.filter(canVerify),
     request_uri_parameter_supported: true,
     require_signed_request_object: deps.requireSignedRequestObject === true,
     authorization_details_types_supported: [...(deps.authorizationDetailsTypesSupported ?? [])],

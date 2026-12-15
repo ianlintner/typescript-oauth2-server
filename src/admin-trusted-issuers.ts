@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { importJWK, type JWK } from 'jose';
 import { OAuthError } from './errors.js';
 import { isVerificationAkp, validateJwksUri } from './jwks.js';
 import { safeEqual } from './oauth.js';
@@ -85,8 +86,11 @@ export function registerAdminTrustedIssuerRoutes(app: FastifyInstance, deps: Adm
             throw new OAuthError('invalid_request', 'jwks must contain public keys only');
           }
         }
-        if (k.kty === 'AKP' && !isVerificationAkp(k)) {
-          throw new OAuthError('invalid_request', 'invalid AKP verification key');
+        if (k.kty === 'AKP') {
+          const invalid = new OAuthError('invalid_request', 'invalid AKP verification key');
+          if (!isVerificationAkp(k)) throw invalid;
+          // Check every key with the grant verifier's importer before replacing the issuer.
+          try { await importJWK(k as JWK); } catch { throw invalid; }
         }
       }
     }
