@@ -4,6 +4,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPairSync } from 'node:crypto';
+import { exportJWK, generateKeyPair } from 'jose';
 import { ConfigError, loadConfig } from '../src/config.js';
 
 const SECRET = 'x'.repeat(32);
@@ -258,9 +259,47 @@ test('OAUTH2_SIGNING_KEYS_FILE loads a keyring; legacy form stays exclusive', ()
   }
 });
 
+test('mixed keyring loads AKP files, validates the legacy choice and gates PQ defaults', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'oauth2-akp-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = keyringEnv(dir, () => '{}');
+  const es = { kid: 'fallback', alg: 'ES384', pem_path: keyFile(dir, 'fallback', 'ES384') };
+  const legacy = { kid: 'legacy', alg: 'ES256', pem_path: keyFile(dir, 'legacy', 'ES256') };
+  const pq = await Promise.all(['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87'].map(async (alg) => {
+    const { privateKey } = await generateKeyPair(alg, { extractable: true });
+    const path = join(dir, `${alg}.json`);
+    writeFileSync(path, JSON.stringify({ ...await exportJWK(privateKey), alg }));
+    return { kid: alg, alg, jwk_path: path };
+  }));
+  const configure = (keys: unknown[], legacy_default_alg?: unknown, default_alg = 'ES384') => {
+    writeFileSync(env.OAUTH2_SIGNING_KEYS_FILE, JSON.stringify({ default_alg, legacy_default_alg, keys }));
+    return env;
+  };
+  const keys = [es, legacy, ...pq];
+  const c = loadConfig(configure(keys, 'ES256'));
+  assert.equal(c.defaultSigningAlg, 'ES384');
+  assert.equal(c.legacyDefaultSigningAlg, 'ES256');
+  assert.deepEqual(c.signingKeys?.filter((k) => 'privateJwk' in k).map((k) => k.alg), pq.map((k) => k.alg));
+  assert.equal(loadConfig(configure(keys)).legacyDefaultSigningAlg, 'ES384');
+  for (const { alg } of pq) rejects(configure(keys, 'ES384', alg), /requires clientFallbackAlg/);
+  for (const bad of [null, 42, 'ML-DSA-65', 'RS256', 'none']) rejects(configure(keys, bad), /legacy_default_alg/);
+  rejects(configure([legacy, ...pq], undefined, 'ES256'), /classical fallback/);
+  const key = pq[1]!;
+  rejects(configure([es, { ...key, pem_path: es.pem_path }]), /exactly one/);
+  rejects(configure([es, { ...key, jwk_path: undefined }]), /exactly one/);
+  rejects(configure([es, { ...key, jwk_path: 123 }]), /jwk_path/);
+  rejects(configure([es, { ...key, jwk_path: undefined, pem_path: es.pem_path }]), /privateJwk/);
+  for (const bad of ['{', 'null', '[]', '"secret"', '{"priv":"secret"}']) {
+    writeFileSync(key.jwk_path, bad);
+    assert.throws(() => loadConfig(configure(keys)), (e) => e instanceof ConfigError &&
+      e.message.includes(key.kid) && !e.message.includes('secret'));
+  }
+});
+
 test('legacy config keeps its ES256 default with no keyring entries', () => {
   const c = loadConfig(dev);
   assert.equal(c.defaultSigningAlg, 'ES256');
+  assert.equal(c.legacyDefaultSigningAlg, 'ES256');
   assert.equal(c.signingKeys, undefined);
   assert.equal(c.signingKeyPem, KEY);
   assert.equal(c.signingKeyId, 'k1');

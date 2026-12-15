@@ -7,8 +7,9 @@
 // signer and its derived public JWK.
 
 import { generateKeyPairSync } from 'node:crypto';
-import type { KeyringEntry } from '../signer.js';
-import { SUPPORTING_ALGS } from '../signer.js';
+import { exportJWK, generateKeyPair } from 'jose';
+import type { KeyringEntry, KeyringMaterial } from '../signer.js';
+import { ML_DSA_ALGS, SUPPORTING_ALGS, resolveLegacyDefaultAlg } from '../signer.js';
 import type { Seed } from '../sut/seed.js';
 import { assertProvisionable } from '../sut/seed.js';
 
@@ -18,6 +19,7 @@ const EC_CURVES: Readonly<Record<string, string>> = Object.freeze({
   ES512: 'secp521r1',
 });
 const ALLOWED_RSA_BITS: ReadonlySet<number> = new Set([3072, 4096]);
+const LEGACY_PREFERENCE = ['ES256', 'ES384', 'RS256', 'PS256', 'RS384', 'PS384', 'RS512', 'PS512', 'ES512', 'EdDSA'];
 
 /** Parse the conformance RSA key-size policy. Default 3072; 2048 and other values fail closed. */
 export function rsaKeyBitsFromEnv(env: Record<string, string | undefined>): number {
@@ -44,11 +46,19 @@ export function generateConformancePem(alg: string, rsaBits: number): string {
   return pair.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
 }
 
+export async function generateConformanceKeyMaterial(alg: string, rsaBits: number): Promise<KeyringMaterial> {
+  if (!ML_DSA_ALGS.has(alg)) return { privateKeyPem: generateConformancePem(alg, rsaBits) };
+  const { privateKey } = await generateKeyPair(alg, { extractable: true });
+  const { kty, pub, priv } = await exportJWK(privateKey);
+  return { privateJwk: { kty, alg, pub, priv } };
+}
+
 export interface ConformanceSigningPlan {
   /** Keyring entries in publication order: seeded keys first, configured key last when it still applies. */
   readonly entries: KeyringEntry[];
   /** Server default remains the configured key's alg (ES256 on the legacy env path). */
   readonly defaultAlg: string;
+  readonly legacyDefaultAlg: string;
   /** The kid values actually published in JWKS, in publication order. */
   readonly keyIds: string[];
 }
@@ -60,9 +70,8 @@ export interface ConformanceSigningPlan {
  * - The configured key is kept only when its alg is not seeded. If the seed
  *   seeds the same alg (normally ES256), the seed entry wins and the configured
  *   key is deliberately not published — the JWKS must reflect the seed exactly.
- * - The server default alg stays the configured key's alg (D-TALG-2), so a
- *   legacy client without a registered alg keeps signing with ES256 whenever
- *   ES256 is available.
+ * - Keep the configured server default (D-TALG-2). Only conformance may infer
+ *   the legacy algorithm for a PQ default; prefer ES256 regardless of seed order.
  */
 export async function buildConformanceSigningPlan(
   seed: Seed,
@@ -72,6 +81,7 @@ export async function buildConformanceSigningPlan(
     signingKeyPem: string;
     signingKeys?: readonly KeyringEntry[] | undefined;
     defaultSigningAlg?: string;
+    legacyDefaultSigningAlg?: string | undefined;
   },
   env: Record<string, string | undefined>,
 ): Promise<ConformanceSigningPlan> {
@@ -86,11 +96,11 @@ export async function buildConformanceSigningPlan(
     throw new Error('seeded signing keys are not supported with the shared-store conformance mode; configure stable signing keys instead');
   }
   const rsaBits = rsaKeyBitsFromEnv(env);
-  const entries: KeyringEntry[] = seedAlgs.map((key) => ({
+  const entries: KeyringEntry[] = await Promise.all(seedAlgs.map(async (key) => ({
     kid: key.kid,
     alg: key.alg,
-    privateKeyPem: generateConformancePem(key.alg, rsaBits),
-  }));
+    ...(await generateConformanceKeyMaterial(key.alg, rsaBits)),
+  })));
   const defaultAlg = config.defaultSigningAlg ?? 'ES256';
   if (!SUPPORTING_ALGS.includes(defaultAlg)) throw new Error(`default signing alg ${defaultAlg} is not supported`);
   // Configured keys are retained only for algs the seed does not provision:
@@ -107,5 +117,10 @@ export async function buildConformanceSigningPlan(
   if (!entries.some((entry) => entry.alg === defaultAlg)) {
     throw new Error(`default signing alg ${defaultAlg} has no configured key in the conformance keyring`);
   }
-  return { entries, defaultAlg, keyIds: entries.map((entry) => entry.kid) };
+  let explicitLegacyAlg = config.legacyDefaultSigningAlg;
+  if (explicitLegacyAlg === undefined && ML_DSA_ALGS.has(defaultAlg)) {
+    explicitLegacyAlg = LEGACY_PREFERENCE.find((alg) => entries.some((entry) => entry.alg === alg));
+  }
+  const legacyDefaultAlg = resolveLegacyDefaultAlg(entries, defaultAlg, explicitLegacyAlg);
+  return { entries, defaultAlg, legacyDefaultAlg, keyIds: entries.map((entry) => entry.kid) };
 }

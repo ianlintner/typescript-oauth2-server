@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { DEFAULT_SWEEP_INTERVAL_SECONDS } from './sweep.js';
 import { X509Certificate } from 'node:crypto';
 import { DEFAULT_CERT_HEADER, type MtlsConfig } from './mtls.js';
-import { SUPPORTING_ALGS, validateSigningKeyMaterial, type KeyringEntry } from './signer.js';
+import { ML_DSA_ALGS, SUPPORTING_ALGS, resolveLegacyDefaultAlg, validateSigningKeyMaterial, type KeyringEntry, type KeyringMaterial } from './signer.js';
 
 export class ConfigError extends Error {
   constructor(message: string) {
@@ -164,6 +164,7 @@ export interface Config {
   signingKeys: readonly KeyringEntry[] | undefined;
   /** Algorithm used when a sign call has no explicit alg (ES256 for legacy config). */
   defaultSigningAlg: string;
+  legacyDefaultSigningAlg: string;
   adminToken: string | undefined;
   /** Invalid-client rate limit (RFC 9700 §4.2): failures allowed per client per fixed window. */
   clientAuthLimit: { maxFailures: number; windowSeconds: number };
@@ -232,10 +233,35 @@ interface SigningFileEntry {
   kid?: unknown;
   alg?: unknown;
   pem_path?: unknown;
+  jwk_path?: unknown;
 }
 
-/** Load and validate the D-TALG-3 keyring file. Errors name kid/alg, never PEM material. */
-function loadSigningKeys(path: string): { signingKeys: KeyringEntry[]; defaultSigningAlg: string } {
+function readSigningMaterial({ pem_path, jwk_path }: SigningFileEntry, kid: string, alg: string): KeyringMaterial {
+  const label = `OAUTH2_SIGNING_KEYS_FILE signing key "${kid}" (alg "${alg}")`;
+  if (typeof pem_path === 'string' && jwk_path === undefined) {
+    try {
+      return { privateKeyPem: readFileSync(pem_path, 'utf8') };
+    } catch {
+      throw new ConfigError(`${label}: cannot read PEM`);
+    }
+  }
+  if (typeof jwk_path !== 'string' || pem_path !== undefined) {
+    throw new ConfigError(`${label} requires exactly one string pem_path or jwk_path`);
+  }
+  let jwk: unknown;
+  try {
+    jwk = JSON.parse(readFileSync(jwk_path, 'utf8'));
+  } catch {
+    throw new ConfigError(`${label}: cannot read JWK as JSON`);
+  }
+  if (jwk === null || typeof jwk !== 'object' || Array.isArray(jwk)) {
+    throw new ConfigError(`${label}: jwk_path must contain a JSON object`);
+  }
+  return { privateJwk: jwk as Record<string, unknown> };
+}
+
+/** Load and validate the D-TALG-3 keyring file. Errors never include key material. */
+function loadSigningKeys(path: string): { signingKeys: KeyringEntry[]; defaultSigningAlg: string; legacyDefaultSigningAlg: string } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(path, 'utf8'));
@@ -250,6 +276,13 @@ function loadSigningKeys(path: string): { signingKeys: KeyringEntry[]; defaultSi
   if (typeof defaultAlg !== 'string' || !SUPPORTING_ALGS.includes(defaultAlg)) {
     throw new ConfigError(`OAUTH2_SIGNING_KEYS_FILE default_alg "${String(defaultAlg)}" is not a supported algorithm`);
   }
+  if (ML_DSA_ALGS.has(defaultAlg)) {
+    throw new ConfigError('OAUTH2_SIGNING_KEYS_FILE default_alg ML-DSA-* requires clientFallbackAlg (enabled in T-PQ ticket 2)');
+  }
+  const explicitLegacyAlg = doc.legacy_default_alg;
+  if (explicitLegacyAlg !== undefined && typeof explicitLegacyAlg !== 'string') {
+    throw new ConfigError('OAUTH2_SIGNING_KEYS_FILE legacy_default_alg must be a string');
+  }
   if (!Array.isArray(doc.keys) || doc.keys.length === 0) {
     throw new ConfigError('OAUTH2_SIGNING_KEYS_FILE keys must be a nonempty array');
   }
@@ -261,8 +294,8 @@ function loadSigningKeys(path: string): { signingKeys: KeyringEntry[]; defaultSi
       throw new ConfigError('OAUTH2_SIGNING_KEYS_FILE keys entries must be objects');
     }
     const entry = raw as SigningFileEntry;
-    if (typeof entry.kid !== 'string' || typeof entry.alg !== 'string' || typeof entry.pem_path !== 'string') {
-      throw new ConfigError('OAUTH2_SIGNING_KEYS_FILE entries require string kid, alg and pem_path');
+    if (typeof entry.kid !== 'string' || typeof entry.alg !== 'string') {
+      throw new ConfigError('OAUTH2_SIGNING_KEYS_FILE entries require string kid and alg');
     }
     const kid = entry.kid;
     const alg = entry.alg;
@@ -271,23 +304,23 @@ function loadSigningKeys(path: string): { signingKeys: KeyringEntry[]; defaultSi
     seenKids.add(kid);
     seenAlgs.add(alg);
     if (kid.trim() === '') throw new ConfigError('OAUTH2_SIGNING_KEYS_FILE signing key kid must be nonempty');
-    let pem: string;
+    const material = readSigningMaterial(entry, kid, alg);
     try {
-      pem = readFileSync(entry.pem_path, 'utf8');
-    } catch {
-      throw new ConfigError(`OAUTH2_SIGNING_KEYS_FILE cannot read PEM for signing key "${kid}" (alg "${alg}")`);
-    }
-    try {
-      validateSigningKeyMaterial(kid, alg, pem);
+      validateSigningKeyMaterial(kid, alg, material);
     } catch (err) {
       throw new ConfigError(`OAUTH2_SIGNING_KEYS_FILE: ${err instanceof Error ? err.message : 'invalid signing key'}`);
     }
-    signingKeys.push({ kid, alg, privateKeyPem: pem });
+    signingKeys.push({ kid, alg, ...material });
   }
   if (!seenAlgs.has(defaultAlg)) {
     throw new ConfigError(`OAUTH2_SIGNING_KEYS_FILE default_alg "${defaultAlg}" has no configured key`);
   }
-  return { signingKeys, defaultSigningAlg: defaultAlg };
+  try {
+    const legacyDefaultSigningAlg = resolveLegacyDefaultAlg(signingKeys, defaultAlg, explicitLegacyAlg);
+    return { signingKeys, defaultSigningAlg: defaultAlg, legacyDefaultSigningAlg };
+  } catch (err) {
+    throw new ConfigError(`OAUTH2_SIGNING_KEYS_FILE: ${err instanceof Error ? err.message : 'invalid signing policy'}`);
+  }
 }
 
 /** Validate environment at startup. Fails closed; messages never include secret values. */
@@ -318,10 +351,12 @@ export function loadConfig(env: Env): Config {
   let signingKeyId = '';
   let signingKeys: readonly KeyringEntry[] | undefined;
   let defaultSigningAlg = 'ES256';
+  let legacyDefaultSigningAlg = 'ES256';
   if (signingFile !== undefined) {
     const keyring = loadSigningKeys(signingFile);
     signingKeys = keyring.signingKeys;
     defaultSigningAlg = keyring.defaultSigningAlg;
+    legacyDefaultSigningAlg = keyring.legacyDefaultSigningAlg;
   } else {
     signingKeyPem = required(env, 'OAUTH2_SIGNING_KEY_PEM');
     signingKeyId = required(env, 'OAUTH2_SIGNING_KEY_ID');
@@ -447,6 +482,7 @@ export function loadConfig(env: Env): Config {
     signingKeyId,
     signingKeys,
     defaultSigningAlg,
+    legacyDefaultSigningAlg,
     adminToken,
     clientAuthLimit: {
       maxFailures: parseBoundedInt(env, 'OAUTH2_CLIENT_AUTH_MAX_FAILURES', 10, 100_000),
