@@ -4,7 +4,8 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPairSync } from 'node:crypto';
-import { exportJWK, generateKeyPair } from 'jose';
+import { createLocalJWKSet, exportJWK, generateKeyPair, jwtVerify } from 'jose';
+import { createKeyringSigner } from '../src/signer.js';
 import { ConfigError, loadConfig } from '../src/config.js';
 
 const SECRET = 'x'.repeat(32);
@@ -259,7 +260,7 @@ test('OAUTH2_SIGNING_KEYS_FILE loads a keyring; legacy form stays exclusive', ()
   }
 });
 
-test('mixed keyring loads AKP files, validates the legacy choice and gates PQ defaults', async (t) => {
+test('mixed keyring loads AKP files and signs with PQ defaults only with a valid legacy choice', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'oauth2-akp-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const env = keyringEnv(dir, () => '{}');
@@ -281,7 +282,19 @@ test('mixed keyring loads AKP files, validates the legacy choice and gates PQ de
   assert.equal(c.legacyDefaultSigningAlg, 'ES256');
   assert.deepEqual(c.signingKeys?.filter((k) => 'privateJwk' in k).map((k) => k.alg), pq.map((k) => k.alg));
   assert.equal(loadConfig(configure(keys)).legacyDefaultSigningAlg, 'ES384');
-  for (const { alg } of pq) rejects(configure(keys, 'ES384', alg), /requires clientFallbackAlg/);
+  for (const alg of ['ML-DSA-65', 'ML-DSA-87']) {
+    const config = loadConfig(configure(keys, 'ES384', alg));
+    assert.equal(config.defaultSigningAlg, alg);
+    assert.equal(config.legacyDefaultSigningAlg, 'ES384');
+    const signer = await createKeyringSigner(config.signingKeys!, config.defaultSigningAlg, undefined, config.legacyDefaultSigningAlg);
+    const jwks = await signer.publicJwks();
+    assert.ok(jwks.keys.every((k) => !('priv' in k) && !('d' in k)));
+    const jwt = await signer.sign({ sub: 'alice' });
+    const verified = await jwtVerify(jwt, createLocalJWKSet(jwks), { algorithms: [alg] });
+    assert.equal(verified.protectedHeader.alg, alg);
+    rejects(configure(keys, undefined, alg), /legacy_default_alg/);
+  }
+  rejects(configure(keys, 'ES384', 'ML-DSA-44'), /opt-in only/);
   for (const bad of [null, 42, 'ML-DSA-65', 'RS256', 'none']) rejects(configure(keys, bad), /legacy_default_alg/);
   rejects(configure([legacy, ...pq], undefined, 'ES256'), /classical fallback/);
   const key = pq[1]!;

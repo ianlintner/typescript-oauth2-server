@@ -512,6 +512,11 @@ function requestedResource(client: ClientRecord, form: URLSearchParams): string 
   return resource;
 }
 
+/** Never substitute another algorithm for a stored choice, even if its key was removed. */
+export function clientFallbackAlg(client: ClientRecord, signer: Signer): string {
+  return client.defaultSigningAlg ?? signer.legacyDefaultAlg;
+}
+
 /**
  * The single place access-token claims and header are decided. `aud` is the requested resource when one
  * was accepted (RFC 8707 §2, a single string), otherwise the client id.
@@ -529,7 +534,7 @@ async function signAccessToken(deps: OAuthDeps, client: ClientRecord, t: {
   if (t.scope !== '') claims.scope = t.scope;
   { const cnf = cnfClaim(t.jkt ?? null, t.x5t ?? null); if (cnf) claims.cnf = cnf; }
   if (t.authorizationDetails) claims.authorization_details = t.authorizationDetails;
-  return deps.signer.sign(claims, { typ: ACCESS_TOKEN_TYP });
+  return deps.signer.sign(claims, { typ: ACCESS_TOKEN_TYP, alg: clientFallbackAlg(client, deps.signer) });
 }
 
 /**
@@ -612,7 +617,7 @@ async function deviceCodeGrant(deps: OAuthDeps, client: ClientRecord, hash: stri
       iss: deps.issuer, sub: subject, aud: client.clientId,
       iat, exp: iat + ACCESS_TOKEN_TTL_SECONDS, jti: deps.random.token(16),
     };
-    body.id_token = await deps.signer.sign(idClaims, { alg: client.idTokenSignedResponseAlg ?? deps.signer.defaultAlg });
+    body.id_token = await deps.signer.sign(idClaims, { alg: client.idTokenSignedResponseAlg ?? clientFallbackAlg(client, deps.signer) });
   }
 
   if (client.grantTypes.includes('refresh_token') && scopesList.length > 0) {
@@ -1084,7 +1089,7 @@ export function registerOAuthRoutes(
             idClaims.sid = record.sid;
             await deps.sessionParticipation?.record(record.sid, client.clientId);
           }
-          body.id_token = await deps.signer.sign(idClaims, { alg: client.idTokenSignedResponseAlg ?? deps.signer.defaultAlg });
+          body.id_token = await deps.signer.sign(idClaims, { alg: client.idTokenSignedResponseAlg ?? clientFallbackAlg(client, deps.signer) });
         }
 
         // Refresh token
@@ -1249,7 +1254,7 @@ export function registerOAuthRoutes(
             idClaims.sid = consumed.sid;
             await deps.sessionParticipation?.record(consumed.sid, client.clientId);
           }
-          body.id_token = await deps.signer.sign(idClaims, { alg: client.idTokenSignedResponseAlg ?? deps.signer.defaultAlg });
+          body.id_token = await deps.signer.sign(idClaims, { alg: client.idTokenSignedResponseAlg ?? clientFallbackAlg(client, deps.signer) });
         }
         return { body };
       });
@@ -1366,10 +1371,8 @@ export function registerOAuthRoutes(
     req: FastifyRequest, reply: FastifyReply, caller: ClientRecord, result: Record<string, unknown>,
   ) => {
     if (!wantsIntrospectionJwt(req)) return result;
-    // D-TALG-5 (owner-approved): an omitted client metadata pin means the server
-    // default alg. RFC 9701 §6's RS256 omitted-metadata default is deliberately
-    // not used; ticket 6 (D-TALG-6) tracks the interoperability deviation.
-    const alg = caller.introspectionSignedResponseAlg ?? deps.signer.defaultAlg;
+    // D-TALG-5: use the caller's fallback rather than assuming RS256 (RFC 9701 §6).
+    const alg = caller.introspectionSignedResponseAlg ?? clientFallbackAlg(caller, deps.signer);
     const jws = await deps.signer.sign({
       iss: deps.issuer,
       aud: caller.clientId,

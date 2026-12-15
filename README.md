@@ -107,16 +107,19 @@ When a conformance seed carries `signingKeys`, each entry's `alg` gets one gener
 
 ```json
 {
-  "default_alg": "ES256",
+  "default_alg": "ML-DSA-65",
+  "legacy_default_alg": "ES256",
   "keys": [
     { "kid": "es256-1", "alg": "ES256", "pem_path": "/etc/oauth2/es256.pkcs8.pem" },
-    { "kid": "rs256-1", "alg": "RS256", "pem_path": "/etc/oauth2/rs256.pkcs8.pem" }
+    { "kid": "es384-1", "alg": "ES384", "pem_path": "/etc/oauth2/es384.pkcs8.pem" },
+    { "kid": "pq-1", "alg": "ML-DSA-65", "jwk_path": "/etc/oauth2/ml-dsa-65.jwk" }
   ]
 }
 ```
 
-- Supported `alg` values: `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, `EdDSA` (Ed25519). `default_alg` must name one of the configured keys.
-- Each `pem_path` points to a PKCS#8 private-key PEM readable at startup. The publicly served JWKS contains only public members (`kid`, `alg`, `use: sig`); private material is never returned in an error message or endpoint.
+- Use `pem_path` for a PKCS#8 private-key PEM (`RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, `EdDSA`/Ed25519). Use `jwk_path` instead for a private `AKP` JWK (`ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`). ML-DSA requires Node >= 24 with OpenSSL 3.5+ and WebCrypto ML-DSA support. The JWKS publishes public material only.
+- Any ML-DSA key requires a classical fallback key: `ES384` or RSA >= 3072 bits. `ES256`, `ES512` and `EdDSA` alone do not satisfy this policy. `ML-DSA-44` is opt-in only, never a `default_alg`.
+- For an `ML-DSA-65` or `ML-DSA-87` default, set `legacy_default_alg` to a configured classical algorithm. In this example, `ES384` satisfies the fallback policy while `ES256` preserves existing clients. Dynamic registration saves that legacy choice even if the configuration later changes. See [client signing rules](docs/signing-algorithms.md).
 - Startup rejects an unknown alg, empty or duplicate `kid`, duplicate alg, a `default_alg` with no key, an unreadable PEM, a key whose type/curve does not match its alg, and RSA signing keys under 3072 bits (RS*/PS*).
 - With the legacy `OAUTH2_SIGNING_KEY_PEM` + `OAUTH2_SIGNING_KEY_ID` form the server keeps its single ES256 key, default algorithm and existing JWKS byte-for-byte. New tokens accept the `alg` sign option only when that algorithm is configured; no unconfigured algorithm is ever substituted.
 

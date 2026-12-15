@@ -104,6 +104,18 @@ async function verifyAgainstJwks(h: Harness, token: string, algs: string[]) {
 
 const ACCEPT_JWT = { accept: 'application/token-introspection+jwt' };
 
+test('JWT introspection fails closed when the caller’s stored signing algorithm is no longer configured', async () => {
+  const h = await setup({ entries: [{ kid: 'ec', alg: 'ES384', privateKeyPem: pemFor('ES384') }], defaultAlg: 'ES384' });
+  try {
+    const caller = await h.store.getClient('client-es');
+    assert.ok(caller);
+    await h.store.saveClient({ ...caller, defaultSigningAlg: 'ML-DSA-65' });
+    const res = await h.post('/oauth/introspect', { token: 'inactive' }, { ...ACCEPT_JWT, authorization: basic(caller.clientId) });
+    assert.equal(res.statusCode, 500);
+    assert.deepEqual(res.json(), { error: 'server_error' });
+  } finally { await h.close(); }
+});
+
 test('Accept: application/token-introspection+jwt returns a verifyable ES256 JWS with RFC 9701 shape', async () => {
   const h = await setup({
     entries: [{ kid: 'ec', alg: 'ES256', privateKeyPem: pemFor('ES256') }],

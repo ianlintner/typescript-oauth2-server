@@ -3,10 +3,41 @@
 ## Algorithms
 
 The issuer keyring (`src/signer.ts`) can hold one current key per algorithm
-from `RS256 RS384 RS512 PS256 PS384 PS512 ES256 ES384 ES512 EdDSA` (EdDSA is
-Ed25519). `none` and `HS*` are never used for issuer signing. RSA signing keys
-below 3072 bits are rejected. The server default stays `ES256`; an operator
-changes it only by configuring a keyring (`OAUTH2_SIGNING_KEYS_FILE`).
+from `RS256 RS384 RS512 PS256 PS384 PS512 ES256 ES384 ES512 EdDSA` (Ed25519)
+and `ML-DSA-44 ML-DSA-65 ML-DSA-87`. The single-key configuration stays on
+`ES256`. `none`, `HS*` and RSA keys below 3072 bits are not supported.
+
+In `OAUTH2_SIGNING_KEYS_FILE`, use `pem_path` for classical PKCS#8 keys and
+`jwk_path` for ML-DSA private JWKs (`kty: AKP`, matching `alg`, `pub` and
+`priv`). The public JWKS includes `AKP` keys with `pub`, never `priv` or `d`.
+ML-DSA requires Node >= 24 with OpenSSL 3.5+ and WebCrypto ML-DSA support.
+Startup checks that each ML-DSA key can sign and verify.
+
+Any keyring containing ML-DSA must also include `ES384` or RSA >= 3072 bits.
+`ES256`, `ES512` and `EdDSA` alone do not satisfy this fallback policy.
+`default_alg` selects a configured key for signing without an explicit algorithm.
+`ML-DSA-44` is opt-in only. For an `ML-DSA-65` or `ML-DSA-87` default,
+`legacy_default_alg` must explicitly name a configured classical algorithm.
+With a classical default, omitting `legacy_default_alg` uses `default_alg`.
+
+## Which algorithm does a client receive?
+
+The client fallback is its stored `defaultSigningAlg`, or the signer's
+`legacyDefaultAlg` (resolved from `legacy_default_alg`) if absent. The SQLite
+upgrade leaves `default_signing_alg` NULL on existing rows. Set the legacy
+algorithm to the previous default, e.g. `ES256`, and keep that key configured:
+these rows follow the current legacy setting until given a stored choice.
+
+- ID tokens and JWT introspection responses use the respective client's
+  explicit pin if present, otherwise its fallback. For introspection the
+  client is the authenticated caller, not the owner of the token being checked.
+- JWT access tokens (including token exchange) and back-channel logout tokens
+  use the client fallback, not either response pin. Neither has its own
+  registration parameter (D-ALG-2). To use ML-DSA for these tokens, provision
+  the client's internal `defaultSigningAlg` with a configured ML-DSA algorithm.
+- If the selected algorithm loses its signing key, issuance and signed
+  introspection fail with HTTP 500 `server_error`, not a substitute algorithm.
+  Back-channel delivery fails for that RP without failing RP-initiated logout.
 
 ## Conformance-mode per-algorithm rotation
 
@@ -62,14 +93,16 @@ Behavior here: `id_token_signing_alg_values_supported` is derived from the
 keyring, so `RS256` appears only when an RS256 key is configured. The default
 ES256-only deployment does not list it.
 
-### (b) An omitted `id_token_signed_response_alg` defaults to the server default
+### (b) Omitted signing metadata uses the client fallback (D-TALG-5)
 
 - OpenID Connect Dynamic Client Registration 1.0 section 2
   (`id_token_signed_response_alg`): "The default, if omitted, is `RS256`."
 
-Behavior here: an omitted value means the server default algorithm (ES256
-unless a keyring says otherwise), so already-registered clients keep their
-algorithm and nothing is silently switched. A value that is not a configured
-keyring alg (including `none`, `HS*` and unknown values) is rejected at
-registration with `invalid_client_metadata` (RFC 7591 section 3.2.2), never
-substituted.
+`POST /connect/register` saves the current classical `legacyDefaultAlg` as
+an internal snapshot. `GET` does not expose it and `PUT` cannot change it.
+Omitting `id_token_signed_response_alg` or `introspection_signed_response_alg`
+at registration uses that snapshot, not an implicit `RS256` or a new ML-DSA
+server default. Changing `legacy_default_alg` later does not change the snapshot.
+Explicit pins, including ML-DSA, must be configured in the keyring. Unconfigured
+algorithms, `none`, `HS*` and unknown values are rejected at registration with
+`invalid_client_metadata` (RFC 7591 section 3.2.2).

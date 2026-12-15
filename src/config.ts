@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { DEFAULT_SWEEP_INTERVAL_SECONDS } from './sweep.js';
 import { X509Certificate } from 'node:crypto';
 import { DEFAULT_CERT_HEADER, type MtlsConfig } from './mtls.js';
-import { ML_DSA_ALGS, SUPPORTING_ALGS, resolveLegacyDefaultAlg, validateSigningKeyMaterial, type KeyringEntry, type KeyringMaterial } from './signer.js';
+import { SUPPORTING_ALGS, resolveLegacyDefaultAlg, validateSigningKeyMaterial, type KeyringEntry, type KeyringMaterial } from './signer.js';
 
 export class ConfigError extends Error {
   constructor(message: string) {
@@ -276,9 +276,7 @@ function loadSigningKeys(path: string): { signingKeys: KeyringEntry[]; defaultSi
   if (typeof defaultAlg !== 'string' || !SUPPORTING_ALGS.includes(defaultAlg)) {
     throw new ConfigError(`OAUTH2_SIGNING_KEYS_FILE default_alg "${String(defaultAlg)}" is not a supported algorithm`);
   }
-  if (ML_DSA_ALGS.has(defaultAlg)) {
-    throw new ConfigError('OAUTH2_SIGNING_KEYS_FILE default_alg ML-DSA-* requires clientFallbackAlg (enabled in T-PQ ticket 2)');
-  }
+
   const explicitLegacyAlg = doc.legacy_default_alg;
   if (explicitLegacyAlg !== undefined && typeof explicitLegacyAlg !== 'string') {
     throw new ConfigError('OAUTH2_SIGNING_KEYS_FILE legacy_default_alg must be a string');
