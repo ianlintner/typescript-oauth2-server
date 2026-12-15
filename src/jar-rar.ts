@@ -1,8 +1,9 @@
-import { importJWK, jwtVerify, type JWK } from 'jose';
+import { importJWK, jwtVerify } from 'jose';
+import { candidateKeys } from './jwks.js';
 import { OAuthError } from './errors.js';
 import type { ClientRecord } from './ports.js';
 
-export const REQUEST_OBJECT_SIGNING_ALGS = ['RS256', 'ES256'] as const;
+export const REQUEST_OBJECT_SIGNING_ALGS = ['RS256', 'ES256', 'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87'] as const;
 
 /** RFC 9396 §2: authorization_details must be a JSON array of typed objects. */
 export function parseAuthorizationDetails(raw: string | undefined, allowedTypes: readonly string[] | undefined): unknown[] | undefined {
@@ -69,19 +70,15 @@ export async function verifyJar(request: string, client: ClientRecord, authoriza
     if ((client.tokenEndpointAuthMethod ?? 'none') !== 'none' || client.clientSecretHash !== null) {
       throw new OAuthError('invalid_request', 'JAR alg=none is only accepted for public clients');
     }
-  } else if ((REQUEST_OBJECT_SIGNING_ALGS as readonly string[]).includes(String(alg))) {
-    if (!client.jwks?.keys?.length) throw new OAuthError('invalid_request', 'No matching kid in client JWKS for JAR');
+  } else if (typeof alg === 'string' && (REQUEST_OBJECT_SIGNING_ALGS as readonly string[]).includes(alg)) {
     const kid = typeof header.kid === 'string' ? header.kid : undefined;
-    const keys = client.jwks.keys.filter((k: JWK) =>
-      (alg === 'ES256' ? k.kty === 'EC' : k.kty === 'RSA') &&
-      k.use !== 'enc' && (k.alg === undefined || k.alg === alg) &&
-      (kid === undefined || k.kid === kid));
+    const keys = candidateKeys(client.jwks ?? undefined, alg, kid);
     if (keys.length === 0) throw new OAuthError('invalid_request', 'No matching kid in client JWKS for JAR');
     let verified = false;
     for (const key of keys) {
       try {
-        const keyLike = await importJWK(key, String(alg));
-        await jwtVerify(request, keyLike, { algorithms: [String(alg)], audience: authorizationEndpoint, issuer: client.clientId, currentDate: new Date(now * 1000) });
+        const keyLike = await importJWK(key, alg);
+        await jwtVerify(request, keyLike, { algorithms: [alg], audience: authorizationEndpoint, issuer: client.clientId, currentDate: new Date(now * 1000) });
         verified = true;
         break;
       } catch { /* try the next candidate key */ }

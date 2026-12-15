@@ -7,7 +7,7 @@ import type { Clock } from '../src/ports.js';
 import { cryptoRandom } from '../src/runtime.js';
 import { consentAll } from '../src/oauth.js';
 import { buildServer } from '../src/server.js';
-import { createJoseSigner } from '../src/signer.js';
+import { createJoseSigner, createKeyringSigner } from '../src/signer.js';
 import { SqliteStore } from '../src/sqlite-store.js';
 
 const ISSUER = 'http://localhost:8080';
@@ -20,7 +20,7 @@ async function setup() {
   const signer = await createJoseSigner(await exportPKCS8(sigKey.privateKey), 'k1');
   const store = new SqliteStore(':memory:'); await store.init();
   const es = await generateKeyPair('ES256', { extractable: true });
-  const rs = await generateKeyPair('RS256', { extractable: true });
+  const rs = await generateKeyPair('RS256', { extractable: true, modulusLength: 2048 });
   const other = await generateKeyPair('ES256', { extractable: true });
   const pub = async (k: CryptoKey, kid: string): Promise<JWK> => ({ ...(await exportJWK(k)), kid });
   const base = { redirectUris: [], grantTypes: ['client_credentials'], scopes: ['read'], enabled: true };
@@ -42,10 +42,33 @@ async function setup() {
   return { store, server, state, es, rs, other, sign, post, cc };
 }
 
-test('ES256 and RS256 assertions authenticate a private_key_jwt client', async () => {
+test('alg-less EC and RSA-2048 verify client assertions but RSA-2048 cannot sign server tokens', async () => {
   const c = await setup();
+  assert.ok((await c.store.getClient('pk'))!.jwks!.keys.every((k) => k.alg === undefined));
   assert.equal((await c.cc(await c.sign(c.es.privateKey, 'ES256', {}, 'es'))).statusCode, 200);
   assert.equal((await c.cc(await c.sign(c.rs.privateKey, 'RS256', {}, 'rs'))).statusCode, 200);
+  const privateKeyPem = await exportPKCS8(c.rs.privateKey);
+  await assert.rejects(createKeyringSigner([{ kid: 'weak', alg: 'RS256', privateKeyPem }], 'RS256'), /at least 3072 bits/);
+});
+
+test('private_key_jwt verifies AKP assertions only with matching public verification keys', async (t) => {
+  const c = await setup();
+  t.after(async () => { await c.server.close(); await c.store.close(); });
+  const client = (await c.store.getClient('pk'))!;
+  for (const alg of ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']) {
+    const { privateKey, publicKey } = await generateKeyPair(alg);
+    const key = { ...await exportJWK(publicKey), alg, kid: alg };
+    const authenticate = async (overrides = {}) => {
+      await c.store.saveClient({ ...client, jwks: { keys: [{ ...key, ...overrides }] } });
+      return c.cc(await c.sign(privateKey, alg, {}, alg));
+    };
+    assert.equal((await authenticate()).statusCode, 200, alg);
+    if (alg === 'ML-DSA-65') {
+      for (const bad of [{ priv: 'private' }, { d: 'private' }, { alg: undefined }, { alg: 'ML-DSA-87' }, { key_ops: [] }, { pub: 'AA' }]) {
+        await rejected(c, await authenticate(bad));
+      }
+    }
+  }
 });
 
 test('kid may be omitted and issuer identifier is an accepted audience', async () => {
@@ -142,7 +165,7 @@ test('discovery advertises private_key_jwt with exactly the implemented algs', a
   const c = await setup();
   const meta = (await c.server.inject({ method: 'GET', url: '/.well-known/oauth-authorization-server' })).json();
   assert.ok(meta.token_endpoint_auth_methods_supported.includes('private_key_jwt'));
-  assert.deepEqual(meta.token_endpoint_auth_signing_alg_values_supported, ['RS256', 'ES256', 'HS256', 'HS384', 'HS512']);
+  assert.deepEqual(meta.token_endpoint_auth_signing_alg_values_supported, ['RS256', 'ES256', 'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87', 'HS256', 'HS384', 'HS512']);
 });
 
 test('dynamic registration: private_key_jwt requires inline public jwks and issues no secret', async () => {

@@ -342,12 +342,37 @@ test('RAR authorization_details survive a PAR request_uri at the authorization e
   await done(s);
 });
 
+test('required signed JAR verifies AKP request objects only with matching public keys', async (t) => {
+  const s = await setup({ requireSignedRequestObject: true });
+  t.after(() => done(s));
+  const client = (await s.store.getClient('conf'))!;
+  for (const alg of ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']) {
+    const { privateKey, publicKey } = await generateKeyPair(alg);
+    const key = { ...await exportJwkPublic(publicKey), alg, kid: alg };
+    const request = await new SignJWT({ iss: 'conf', aud: `${ISSUER}/oauth/authorize`, exp: 2_000_000,
+      response_type: 'code', client_id: 'conf', redirect_uri: CB, scope: 'read',
+      code_challenge: CHALLENGE, code_challenge_method: 'S256' }).setProtectedHeader({ alg, kid: alg }).sign(privateKey);
+    const submit = async (overrides = {}) => {
+      await s.store.saveClient({ ...client, jwks: { keys: [{ ...key, ...overrides }] } });
+      return authorize(s.server, { client_id: 'conf', request });
+    };
+    await codeFrom(await submit());
+    if (alg === 'ML-DSA-65') {
+      for (const bad of [{ priv: 'private' }, { d: 'private' }, { alg: undefined }, { alg: 'ML-DSA-87' }, { key_ops: ['sign'] }, { pub: 'AA' }]) {
+        const res = await submit(bad);
+        assert.equal(res.statusCode, 400);
+        assert.equal(res.json().error, 'invalid_request');
+      }
+    }
+  }
+});
+
 test('discovery advertises JAR and RAR metadata', async () => {
   const s = await setup({ authorizationDetailsTypesSupported: ['payment'] });
   const res = await s.server.inject({ method: 'GET', url: '/.well-known/oauth-authorization-server' });
   assert.equal(res.statusCode, 200);
   const meta = res.json();
-  assert.deepEqual(meta.request_object_signing_alg_values_supported, ['RS256', 'ES256']);
+  assert.deepEqual(meta.request_object_signing_alg_values_supported, ['RS256', 'ES256', 'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']);
   assert.ok(meta.authorization_details_types_supported.includes('payment'));
   assert.equal(meta.require_signed_request_object, false);
   await done(s);

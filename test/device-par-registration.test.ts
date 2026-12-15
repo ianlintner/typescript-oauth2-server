@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { generateKeyPair, exportPKCS8 } from 'jose';
+import { generateKeyPair, exportJWK, exportPKCS8 } from 'jose';
 import { hashClientSecret } from '../src/client-auth.js';
 import type { ClientRecord } from '../src/ports.js';
 import { cryptoRandom } from '../src/runtime.js';
@@ -558,6 +558,31 @@ test('device verify throttles repeated wrong user codes (RFC 8628 §5.1)', async
 
 const regPost = (s: Awaited<ReturnType<typeof setup>>, body: unknown, headers: Record<string, string> = {}) => s.server.inject({
   method: 'POST', url: '/connect/register', headers: { 'content-type': 'application/json', ...headers }, payload: JSON.stringify(body),
+});
+
+test('registration accepts public AKP and alg-less EC/RSA keys but not malformed or private AKP', async (t) => {
+  const s = await setup();
+  t.after(async () => { await s.server.close(); await s.store.close(); });
+  const register = (...keys: unknown[]) => regPost(s, {
+    redirect_uris: [CB], token_endpoint_auth_method: 'private_key_jwt', jwks: { keys },
+  });
+  for (const alg of ['ES256', 'RS256', 'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']) {
+    const jwk = await exportJWK((await generateKeyPair(alg)).publicKey);
+    const key = { ...jwk, alg: alg.startsWith('ML-DSA-') ? alg : undefined };
+    const ok = await register(key);
+    assert.equal(ok.statusCode, 201, ok.body);
+    if (alg !== 'ML-DSA-65') continue;
+    assert.equal((await register({ ...key, use: 'sig', key_ops: ['verify'] })).statusCode, 201);
+    for (const bad of [{ alg: undefined }, { alg: 'ML-DSA-87' }, { alg: 'ES256' }, { use: 'enc' },
+      { key_ops: [] }, { key_ops: 'verify' }, { key_ops: ['sign'] }, { pub: 'AA' }, { pub: `${jwk.pub}=` }]) {
+      const res = await register({ ...key, ...bad });
+      assert.equal(res.statusCode, 400);
+      assert.equal(res.json().error, 'invalid_client_metadata');
+    }
+    for (const field of ['priv', 'd']) {
+      assert.equal((await register(key, { ...key, [field]: 'private' })).statusCode, 400);
+    }
+  }
 });
 
 test('registration refuses non-allow-listed grant types by default', async () => {

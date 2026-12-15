@@ -1,5 +1,7 @@
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { importJWK, type JWK } from 'jose';
+import { canonicalAkpPub } from './jwks.js';
+import { AKP_PUB_BYTES, ML_DSA_ALGS } from './signer.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { OAuthError } from './errors.js';
 import { CHALLENGE_RE } from './oauth.js';
@@ -798,13 +800,21 @@ async function normalizeJwks(value: unknown): Promise<{ keys: Array<Record<strin
   const keys = (value as { keys: unknown[] }).keys;
   if (keys.length === 0) throw bad('jwks must contain at least one key');
   for (const k of keys) {
-    if (typeof k !== 'object' || k === null || !['RSA', 'EC'].includes(String((k as Record<string, unknown>).kty))) throw bad('jwks keys must be RSA or EC');
-    for (const priv of ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k', 'oth']) if (priv in k) throw bad('jwks must contain public keys only');
+    if (typeof k !== 'object' || k === null || !('kty' in k) || (k.kty !== 'RSA' && k.kty !== 'EC' && k.kty !== 'AKP')) {
+      throw bad('jwks keys must be RSA, EC, or AKP');
+    }
+    for (const priv of ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k', 'oth', 'priv']) if (priv in k) throw bad('jwks must contain public keys only');
   }
-  // At least one key must import as a usable RS256 or ES256 public verification key.
+  // At least one key must import as a usable public verification key.
   let usable = false;
   for (const k of keys as Array<Record<string, unknown>>) {
-    const alg = k.kty === 'RSA' ? 'RS256' : k.crv === 'P-256' ? 'ES256' : undefined;
+    let alg: string | undefined;
+    if (k.kty === 'AKP') {
+      if (typeof k.alg !== 'string' || !ML_DSA_ALGS.has(k.alg) || !canonicalAkpPub(k.pub, AKP_PUB_BYTES[k.alg]!)) continue;
+      alg = k.alg;
+    } else {
+      alg = k.kty === 'RSA' ? 'RS256' : k.crv === 'P-256' ? 'ES256' : undefined;
+    }
     if (!alg || (k.alg !== undefined && k.alg !== alg) || (k.use !== undefined && k.use !== 'sig')) continue;
     // RFC 7517 §4.3: a supplied key_ops restricts what the key may do. importJWK honours it, so a
     // key that omits 'verify' (notably key_ops: []) imports without verify usage and can never
@@ -814,7 +824,7 @@ async function normalizeJwks(value: unknown): Promise<{ keys: Array<Record<strin
     if (alg === 'RS256' && (typeof k.n !== 'string' || Buffer.from(k.n, 'base64url').length < 256)) continue;
     try { await importJWK(k as unknown as JWK, alg); usable = true; break; } catch { /* unusable key */ }
   }
-  if (!usable) throw bad('jwks must contain at least one usable RS256 or ES256 public key');
+  if (!usable) throw bad('jwks must contain at least one usable RS256, ES256, or ML-DSA public key');
   return { keys: keys as Array<Record<string, unknown>> };
 }
 

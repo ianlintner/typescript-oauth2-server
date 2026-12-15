@@ -8,7 +8,8 @@ import type { ClientRecord, Clock, Signer } from '../src/ports.js';
 import { cryptoRandom } from '../src/runtime.js';
 import { consentAll } from '../src/oauth.js';
 import { buildServer } from '../src/server.js';
-import { createJoseSigner } from '../src/signer.js';
+import { createJoseSigner, createKeyringSigner } from '../src/signer.js';
+import { generateConformanceKeyMaterial } from '../src/conformance/signing.js';
 import { SqliteStore } from '../src/sqlite-store.js';
 
 const ISSUER = 'http://localhost:8080';
@@ -19,21 +20,27 @@ const T0 = 1_000_000;
 const SECRET = 'exchange-client-secret-value';
 const basic = (id: string) => `Basic ${Buffer.from(`${id}:${SECRET}`).toString('base64')}`;
 
-async function setup(opts: { maxDelegationDepth?: number; clients?: Partial<ClientRecord> & { clientId: string }[] } = {}) {
-  const { privateKey } = await generateKeyPair('ES256', { extractable: true });
-  const signer = await createJoseSigner(await exportPKCS8(privateKey), 'k1');
+async function setup(opts: { pq?: boolean; maxDelegationDepth?: number; clients?: Partial<ClientRecord> & { clientId: string }[] } = {}) {
+  const state = { v: T0 };
+  const clock: Clock = { now: () => state.v };
+  const { privateKey } = await generateKeyPair(opts.pq ? 'ES384' : 'ES256', { extractable: true });
+  const privateKeyPem = await exportPKCS8(privateKey);
+  const generateKey = (alg: string) => generateConformanceKeyMaterial(alg, 3072);
+  const signer = opts.pq ? await createKeyringSigner([
+    { kid: 'k1', alg: 'ES384', privateKeyPem },
+    { kid: 'pq', alg: 'ML-DSA-65', ...await generateKey('ML-DSA-65') },
+  ], 'ML-DSA-65', { clock, generateKey }, 'ES384') : await createJoseSigner(privateKeyPem, 'k1');
   const store = new SqliteStore(':memory:');
   await store.init();
   const secretHash = await hashClientSecret(SECRET);
   const base = { redirectUris: [], grantTypes: ['client_credentials', GT], scopes: ['read', 'write'], enabled: true };
   // a: exchanging client. b: another client whose tokens a may or may not exchange.
-  await store.saveClient({ ...base, clientId: 'a', clientSecretHash: secretHash });
+  await store.saveClient({ ...base, clientId: 'a', clientSecretHash: secretHash,
+    ...(opts.pq ? { defaultSigningAlg: signer.defaultAlg } : {}) });
   await store.saveClient({ ...base, clientId: 'b', clientSecretHash: secretHash });
   await store.saveClient({ ...base, clientId: 'noexch', clientSecretHash: secretHash, grantTypes: ['client_credentials'] });
   await store.saveClient({ ...base, clientId: 'pub', clientSecretHash: null });
   await store.saveClient({ ...base, clientId: 'narrow', clientSecretHash: secretHash, scopes: ['read'] });
-  const state = { v: T0 };
-  const clock: Clock = { now: () => state.v };
   const server = buildServer({
     store, signer, clock, random: cryptoRandom, issuer: ISSUER, authenticate: async () => 'u', consent: consentAll('u'),
     ...(opts.maxDelegationDepth !== undefined ? { maxDelegationDepth: opts.maxDelegationDepth } : {}),
@@ -61,6 +68,34 @@ async function setup(opts: { maxDelegationDepth?: number; clients?: Partial<Clie
     post({ grant_type: GT, subject_token_type: AT, ...form }, { authorization: basic(client), ...headers });
   return { store, server, signer: signer as Signer, state, post, cc, mint, exchange };
 }
+
+test('introspection and exchange verify an ML-DSA-65 subject through AKP rotation grace only', async (t) => {
+  const c = await setup({ pq: true });
+  t.after(async () => { await c.server.close(); await c.store.close(); });
+  const token = await c.cc('a');
+  assert.equal(decodeProtectedHeader(token).alg, 'ML-DSA-65');
+  assert.equal(decodeProtectedHeader(token).kid, 'pq');
+  const introspect = async () => {
+    const res = await c.server.inject({ method: 'POST', url: '/oauth/introspect',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basic('a') },
+      payload: new URLSearchParams({ token }).toString() });
+    assert.equal(res.statusCode, 200);
+    return res.json().active;
+  };
+  const exchange = () => c.exchange('a', { subject_token: token, scope: 'read' });
+  assert.equal(await introspect(), true);
+  assert.equal((await exchange()).statusCode, 200);
+  const { previousKid, newKid } = await c.signer.rotate!('ML-DSA-65', 60);
+  assert.equal(previousKid, 'pq');
+  c.state.v += 59;
+  assert.equal(await introspect(), true);
+  const res = await exchange();
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(decodeProtectedHeader(res.json().access_token).kid, newKid);
+  c.state.v += 1;
+  assert.equal(await introspect(), false);
+  assert.equal((await exchange()).statusCode, 400);
+});
 
 test('exchanged access token inherits the subject grant and is revoked by its cascade', async () => {
   const c = await setup();
