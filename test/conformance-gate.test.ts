@@ -103,3 +103,54 @@ test('an unscoped deviation keeps applying to every profile', () => {
   assert.equal(r.status, 1);
   assert.match(r.stderr, /RFC6749-1-any no longer fails/);
 });
+
+// Regression for the hardening claim: only `stable` passes are evidence.
+// The pinned hardening report passes 36 scenarios, but 14 of those are draft
+// or reference-deviation; the CI gate must still reject a run with no stable
+// evidence and any undeclared stable failure.
+const hardeningManifest = (extra: string) => `implementation: impl
+contract: ${SHA}
+profiles: [hardening]
+deviations:
+${extra}`;
+
+test('hardening passes from draft/reference-deviation scenarios are not gate evidence', () => {
+  const report = {
+    contract: SHA, implementation: 'impl', profile: 'hardening',
+    results: [
+      { id: 'hardening.jwt-bcp.audience-validated', status: 'draft', outcome: 'pass', requirements: ['RFC8725-3.9-audience-validated'] },
+      { id: 'hardening.key-strength.rsa-3072-default', status: 'reference-deviation', outcome: 'pass', requirements: ['HARD-3072'] },
+      { id: 'hardening.jwks.old-key-retired-after-grace', status: 'draft', outcome: 'deferred', requirements: ['HARD-ROT'] },
+    ],
+  };
+  const r = gate(hardeningManifest(''), report);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /no passing stable scenario/);
+});
+
+test('an undeclared stable hardening failure fails the gate even when drafts pass', () => {
+  const report = {
+    contract: SHA, implementation: 'impl', profile: 'hardening',
+    results: [
+      { id: 'hardening.mixup.iss-on-success-query', status: 'stable', outcome: 'pass', requirements: ['RFC9207-2'] },
+      { id: 'hardening.jwt-bcp.hs-secret-entropy', status: 'draft', outcome: 'pass', requirements: ['RFC8725-3.5'] },
+      { id: 'hardening.mixup.iss-on-error-form-post', status: 'stable', outcome: 'fail', requirements: ['RFC9207-2-form-post'] },
+    ],
+  };
+  const r = gate(hardeningManifest(''), report);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /hardening\.mixup\.iss-on-error-form-post/);
+});
+
+test('hardening gate accepts stable passes alongside contract drafts and deferred scenarios', () => {
+  const report = {
+    contract: SHA, implementation: 'impl', profile: 'hardening',
+    results: [
+      { id: 'hardening.holes.referrer-policy-on-authorize-pages', status: 'stable', outcome: 'pass', requirements: ['HARD-HOLE'] },
+      { id: 'hardening.jwt-bcp.audience-validated', status: 'draft', outcome: 'pass', requirements: ['RFC8725-3.9'] },
+      { id: 'hardening.jwks.old-key-retired-after-grace', status: 'draft', outcome: 'deferred', requirements: ['HARD-ROT'] },
+    ],
+  };
+  const r = gate(hardeningManifest(''), report);
+  assert.equal(r.status, 0, r.stderr);
+});

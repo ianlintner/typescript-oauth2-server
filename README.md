@@ -6,6 +6,31 @@ This repository is in early implementation. It is **not** an operational or spec
 
 The Rust implementation is the behavioral reference; differences and intentionally deferred features will be recorded explicitly as the port is built.
 
+## Conformance claims
+
+`conformance.yaml` pins contract `4b1a34f275d768922e83772377b510d567cb264b` and claims these profiles, each gated in the required `Conformance (oauth2-conformance core)` CI job:
+
+| Profile | Claimed | CI step |
+|---|---|---|
+| core, token-lifecycle, oidc-basic, extended-grants, sender-constrained, operations | yes | one step per profile in `.github/workflows/ci.yml` |
+| hardening | yes (pin `4b1a34f`) | `Run the hardening profile against the TypeScript server` |
+
+At the pinned contract the hardening run executes 41 scenarios: all 22 `stable`
+scenarios pass with zero undeclared stable failures, 14 `draft` /
+`reference-deviation` scenarios also pass, and 5 contract drafts are deferred.
+This is a claim about **all currently stable scenarios**, not full RFC coverage:
+`.contract/docs/hardening-coverage.md` notes 8 MUST/MUST NOT requirements with
+no stable scenario yet (10/18 MUST coverage, below the 90% v1.0 target). Those
+gaps are contract-side promotions tracked by the contract lane, not ratchet
+deviations here. Five scenarios stay *deferred contract drafts*, not
+deviations: four key-rotation drafts (the four `hardening.jwks.*` rotation
+scenarios) and `hardening.jwt-bcp.cross-jwt-confusion`. The rotation endpoint
+exists (`src/sut/capabilities.ts`), but the pinned contract scenarios request
+RS256 while the seed provisions ES256, so the endpoint rejects the rotation
+with 400; aligning the seed/alg is contract-lane work (C-V1-PROMOTE-C), not a
+missing implementation. The only declared deviations are the four
+owner-approved RFC 8705 mTLS gaps scoped to `sender-constrained`.
+
 The conformance matrix in `src/conformance/matrix.ts` lists every route-method registered by the Rust reference (95 entries; commit and route table pinned in `src/conformance/rust-routes.ts`), each with a status, milestone and Rust references. It is a route inventory, not evidence of protocol parity: three entries are now marked `passing` (`/oauth/device/verify`, and `GET`/`DELETE /connect/register/{client_id}`) because the TypeScript server serves them and its own tests exercise them; every other entry is `planned`, `deferred` or `deviation`. Rust test files listed per route only mention the path. Admin, eventing, Swagger and static mounts are recorded as deferred/unscheduled.
 
 The harness checks each server against `fixture.expect` (status, declared response headers, and declared top-level claims), then compares those selected contract fields between servers. It does **not** compare entire normalized response bodies during fixture execution: incidental headers and undeclared claims are ignored. Header names are case insensitive. Only named token and timestamp fields with valid primitive types are normalized. Client-controlled state/nonce, OAuth errors, malformed token/time values, and all other strings remain exact. Redirects are not followed automatically, and interpolated paths cannot leave either configured server origin.

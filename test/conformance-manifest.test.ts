@@ -20,12 +20,30 @@ const approved = [
 function manifest() {
   return parseYaml(readFileSync(manifestPath, 'utf8')) as {
     contract: string;
+    profiles: string[];
     deviations: { requirement: string; profile?: string; reason: string }[];
   };
 }
 
 test('manifest pins the C-ALG contract revision', () => {
   assert.equal(manifest().contract, '4b1a34f275d768922e83772377b510d567cb264b');
+});
+
+test('manifest claims hardening with no MUST deviations', () => {
+  const m = manifest();
+  assert.ok(m.profiles.includes('hardening'), 'hardening must be a claimed profile');
+  assert.ok(
+    m.deviations.every((d) => d.profile !== 'hardening'),
+    'hardening must not declare deviations (v1.0 bar: 100%, no MUST deviation)',
+  );
+});
+
+test('required conformance job gates the hardening profile', () => {
+  const ci = readFileSync(path.join(repo, '.github/workflows/ci.yml'), 'utf8');
+  assert.match(ci, /name: Conformance \(oauth2-conformance core\)/);
+  assert.match(ci, /- name: Run the hardening profile against the TypeScript server/);
+  assert.match(ci, /CONFORMANCE_PROFILE=hardening scripts\/conformance-run\.sh build\/conformance-report-hardening\.json \.contract/);
+  assert.match(ci, /node scripts\/check-conformance-report\.mjs conformance\.yaml build\/conformance-report-hardening\.json/);
 });
 
 test('only the four owner-approved mTLS deviations are declared, scoped to sender-constrained', () => {
