@@ -40,6 +40,11 @@ the first release will be cut through the project's release process.
 - Conformance mode (`OAUTH2_CONFORMANCE_MODE`), seeded storage and signing
   keys, a shared-store harness (restart + multi-instance), storage-fault
   injection, and a black-box conformance runner integrated into CI.
+- Claimed the `hardening` profile at contract `4b1a34f` in `conformance.yaml`,
+  with a gated CI step in the required conformance job (all 22 currently stable
+  scenarios pass, no undeclared stable failures or MUST deviations; 14 draft /
+  reference-deviation scenarios also pass, 5 contract drafts deferred — not
+  full RFC coverage).
 
 ### Security
 

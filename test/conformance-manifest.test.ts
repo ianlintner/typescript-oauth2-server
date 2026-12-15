@@ -1,6 +1,7 @@
-// Regression tests for the owner-approved temporary RFC 8705 deviations in
-// conformance.yaml. The ratchet must keep them narrowly scoped to the four
-// promoted mTLS scenarios and must not let a later ticket widen them.
+// Regression tests for conformance.yaml: the owner-approved temporary RFC 8705
+// deviations must stay narrowly scoped to the four promoted mTLS scenarios,
+// the hardening claim must declare no MUST deviation, and the required
+// conformance job must gate the hardening profile.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -20,12 +21,79 @@ const approved = [
 function manifest() {
   return parseYaml(readFileSync(manifestPath, 'utf8')) as {
     contract: string;
+    profiles: string[];
     deviations: { requirement: string; profile?: string; reason: string }[];
   };
 }
 
 test('manifest pins the C-ALG contract revision', () => {
   assert.equal(manifest().contract, '4b1a34f275d768922e83772377b510d567cb264b');
+});
+
+test('manifest claims hardening with no MUST deviations', () => {
+  const m = manifest();
+  assert.ok(m.profiles.includes('hardening'), 'hardening must be a claimed profile');
+  assert.ok(
+    m.deviations.every((d) => d.profile !== 'hardening'),
+    'hardening must not declare deviations (v1.0 bar: 100%, no MUST deviation)',
+  );
+});
+
+test('required conformance job gates the hardening profile', () => {
+  const workflow = parseYaml(readFileSync(path.join(repo, '.github/workflows/ci.yml'), 'utf8')) as {
+    jobs: {
+      conformance: {
+        name: string;
+        steps: Array<{
+          name?: string;
+          uses?: string;
+          if?: string;
+          'continue-on-error'?: boolean;
+          run?: string;
+        }>;
+      };
+    };
+  };
+  const job = workflow.jobs.conformance;
+  assert.ok(job, 'conformance job must exist');
+  assert.equal(job.name, 'Conformance (oauth2-conformance core)');
+
+  const step = job.steps.find(
+    (s) => s.name === 'Run the hardening profile against the TypeScript server',
+  );
+  assert.ok(step, 'hardening step must exist in the conformance job');
+  // The step must be an enforced, non-skipped, non-optional shell step: it has
+  // no `if:` guard, does not set continue-on-error, and asserts the pin/claim
+  // boundary command. A step that is commented out, `if: false`, or
+  // continue-on-error: true would not meet this and must fail the assertion.
+  assert.equal(step.if, undefined, 'hardening step must not be conditionally skipped');
+  // `continue-on-error` must be absent or the literal `false`; any other value
+  // (including an expression that evaluates truthy, like `${{ true }}`) would
+  // make the step non-blocking and must fail.
+  assert.ok(
+    step['continue-on-error'] === undefined || step['continue-on-error'] === false,
+    'hardening step must be blocking (continue-on-error absent or false)',
+  );
+  assert.ok(step.run, 'hardening step must be a run step');
+
+  // Compare executable (non-comment, non-`|| true`) command lines exactly, so a
+  // step whose running command is commented out, suffixed with `|| true`, or
+  // otherwise weakened no longer satisfies the assertion.
+  const commands = step.run
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l !== '')
+    .filter((l) => !l.startsWith('#'));
+  // Refuse a trailing `|| true` (or `|| { true; }`) that neuters the exit code.
+  const runLines = commands.filter((l) => !/\|\|\s*(true|{\s*true\s*;\s*})\s*;?\s*$/.test(l));
+  assert.ok(
+    runLines.includes('CONFORMANCE_PROFILE=hardening scripts/conformance-run.sh build/conformance-report-hardening.json .contract'),
+    'hardening step must run the hardening profile against the SUT',
+  );
+  assert.ok(
+    runLines.includes('node scripts/check-conformance-report.mjs conformance.yaml build/conformance-report-hardening.json'),
+    'hardening step must gate the hardening report through the deviation ratchet',
+  );
 });
 
 test('only the four owner-approved mTLS deviations are declared, scoped to sender-constrained', () => {

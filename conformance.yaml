@@ -11,7 +11,7 @@
 # failing must be removed.
 implementation: ts-oauth2-server
 contract: 4b1a34f275d768922e83772377b510d567cb264b
-profiles: [core, token-lifecycle, oidc-basic, extended-grants, sender-constrained, operations]
+profiles: [core, token-lifecycle, oidc-basic, extended-grants, sender-constrained, operations, hardening]
 endpoint: http://localhost:8080
 # Deferred draft scenarios (persistence, contract-side — NOT deviations):
 #   operations.persistence.refresh-rotation-across-replicas
@@ -39,6 +39,27 @@ endpoint: http://localhost:8080
 #     the drafts are `draft` and the SUT's issuer-based htu check is the
 #     established, CI-passing behaviour for the stable sender-constrained
 #     profile (whose scenarios pin htu to the issuer).
+# Deferred hardening draft scenarios (contract-side, NOT deviations):
+#   hardening.jwks.kid-unique-across-rotation
+#   hardening.jwks.new-tokens-use-new-kid
+#   hardening.jwks.old-key-published-during-grace
+#   hardening.jwks.old-key-retired-after-grace
+#   hardening.jwt-bcp.cross-jwt-confusion
+#     Reason: the four key-rotation drafts begin with a
+#     `use: rotate-signing-key` step, but the hardening CI step supplies no
+#     CONFORMANCE_SUT_CONFIG, so the runner's rotate-signing-key helper throws
+#     "no endpoint configured" and the scenario defers before any HTTP request.
+#     This is runner wiring, not a missing endpoint: the SUT advertises
+#     key-rotation and serves POST /conformance/rotate-signing-key
+#     (src/sut/capabilities.ts) when a keyring signing plan is available.
+#     cross-jwt-confusion defers because its first step asks client-a for a
+#     client_credentials grant, but the pinned seed grants client-a only
+#     authorization_code + refresh_token, so the request is rejected and no
+#     access_token is captured for the substitution step. Both deferral causes
+#     are contract-side seed/config alignment (C-V1-PROMOTE-C or a later port
+#     ticket), not implementation deviations. All 22 currently stable hardening
+#     scenarios pass at the pin; draft and reference-deviation passes are
+#     evidence, not proof of full RFC coverage.
 # Owner-approved temporary deviations (Ian, 2026-12-10): the contract bump to
 # 4b1a34f promoted four RFC 8705 scenarios from draft to stable. TS has no
 # mTLS listener / proxy-cert ingress configured in the conformance harness and
