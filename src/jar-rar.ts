@@ -34,7 +34,7 @@ function decodeJar(request: string): { header: Record<string, unknown>; claims: 
   }
 }
 
-const JAR_CLAIM_KEYS = ['response_type', 'client_id', 'redirect_uri', 'scope', 'state', 'nonce',
+const JAR_CLAIM_KEYS = ['response_type', 'response_mode', 'client_id', 'redirect_uri', 'scope', 'state', 'nonce',
   'code_challenge', 'code_challenge_method', 'authorization_details', 'claims', 'acr_values', 'resource',
   'prompt', 'max_age', 'login_hint'] as const;
 
@@ -91,11 +91,48 @@ export async function verifyJar(request: string, client: ClientRecord, authoriza
     throw new OAuthError('invalid_request', `Unsupported alg '${String(alg)}' for JAR`);
   }
 
+  // Authorization parameters carried in a request object have per-claim JSON
+  // types (RFC 9101 §4). Most are strings. Two claims need special handling:
+  //   max_age                -> JSON number  (RFC 9101 §4, e.g. 86400), normalized
+  //                             to its decimal string so the session-age check in
+  //                             oauth.ts applies.
+  //   authorization_details  -> JSON array (RFC 9396 §2), also accepted as a
+  //                             pre-serialized string (the outer query form).
+  // Everything else — including `resource` (RFC 8707 §2.1) and `claims` (OIDC
+  // Core §5.5) — has no consumer in this SUT's authorize pipeline, so a native
+  // array/object form is rejected loudly rather than silently dropped.
   const merged: Record<string, string> = {};
   for (const key of JAR_CLAIM_KEYS) {
     const value = claims[key];
-    if (typeof value === 'string') merged[key] = value;
-    else if (value !== undefined && key === 'authorization_details') merged[key] = JSON.stringify(value);
+    if (value === undefined) continue;
+    if (key === 'authorization_details') {
+      // Never hard-reject here: native arrays/objects are serialized and handed
+      // to parseAuthorizationDetails in oauth.ts, which reports the canonical
+      // invalid_authorization_details through the selected response mode (with
+      // state and iss) rather than a bare invalid_request.
+      merged[key] = typeof value === 'string' ? value : JSON.stringify(value);
+      continue;
+    }
+    if (key === 'max_age') {
+      // RFC 9101 §4: numerical values are JSON numbers (e.g. 86400). Normalize a
+      // safe JSON integer to its decimal string so oauth.ts's /^\d+$/ session-age
+      // check actually applies. Number.isSafeInteger rejects 1e21 (which would
+      // stringify in exponent notation) and any fractional value, keeping the
+      // decimal-string guarantee. A decimal-string form (outer query parameter)
+      // is also tolerated; anything else is malformed.
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) merged[key] = String(value);
+      else if (typeof value === 'string' && /^\d+$/.test(value)) merged[key] = value;
+      else throw new OAuthError('invalid_request', `JAR 'max_age' claim must be a non-negative integer`);
+      continue;
+    }
+    // Everything else is a plain string authorization parameter. A non-string
+    // claim (e.g. response_mode=["form_post"] or =123, claims={}, resource=[..])
+    // is a malformed request, not a value to silently drop — dropping it would
+    // fall back to query delivery and expose codes through an unintended channel.
+    if (typeof value !== 'string') {
+      throw new OAuthError('invalid_request', `JAR '${key}' claim must be a string`);
+    }
+    merged[key] = value;
   }
   return merged;
 }
