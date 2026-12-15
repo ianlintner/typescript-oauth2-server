@@ -508,6 +508,15 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     const params: Record<string, string> = Object.fromEntries(entries);
     // Never allow a request_uri to piggy-back into a pushed request.
     delete params.request_uri;
+    // This port does not support JAR-inside-PAR: RFC 9126 §4 permits pushing a
+    // JWT request object, but the pushed request would then be processed as if it
+    // arrived in the query and this endpoint cannot verify the JAR to extract the
+    // top-level response_type/redirect_uri/code_challenge it validates below. Reject
+    // a nested request explicitly rather than failing later with a misleading
+    // 'response_type is required'.
+    if (params.request !== undefined) {
+      throw new OAuthError('invalid_request', 'a request object is not supported inside a pushed request');
+    }
     // RFC 9126 §2.3: validate the request at push time as the authorization endpoint would.
     // A pushed request must be complete on its own: the authorization endpoint ignores
     // front-channel parameters when a request_uri is used (RFC 9126 §4).

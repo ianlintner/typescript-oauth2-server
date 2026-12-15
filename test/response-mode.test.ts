@@ -234,7 +234,7 @@ test('a non-string JAR response_mode claim is rejected, never silently dropped t
   await done(s);
 });
 
-test('an unsupported response_mode is rejected at PAR push time with 400', async () => {
+test('an unsupported top-level response_mode is rejected at PAR push time with 400 and is not stored', async () => {
   const s = await setup();
   for (const mode of ['bogus', 'QUERY', 'form-post']) {
     const pushed = await s.server.inject({ method: 'POST', url: '/oauth/par',
@@ -244,6 +244,41 @@ test('an unsupported response_mode is rejected at PAR push time with 400', async
         response_mode: mode }).toString() });
     assert.equal(pushed.statusCode, 400, mode);
     assert.equal(pushed.json().error, 'invalid_request', mode);
+    assert.equal(pushed.json().request_uri, undefined, mode);
   }
+  // A valid push still succeeds and its code redeems, proving the validation
+  // did not gate the whole endpoint.
+  const ok = await s.server.inject({ method: 'POST', url: '/oauth/par',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    payload: new URLSearchParams({ client_id: 'pub', response_type: 'code', redirect_uri: CB,
+      state: 'par-state', code_challenge: CHALLENGE, code_challenge_method: 'S256',
+      response_mode: 'fragment' }).toString() });
+  assert.equal(ok.statusCode, 201, ok.body);
+  const authorize = await s.server.inject({ method: 'GET',
+    url: `/oauth/authorize?client_id=pub&request_uri=${encodeURIComponent(ok.json().request_uri)}` });
+  assert.equal(authorize.statusCode, 302, authorize.body);
+  const frag = fragmentParams(authorize);
+  await redeem(s, frag.get('code')!);
+  assert.equal(frag.get('iss'), ISSUER);
+  await done(s);
+});
+
+test('a nested JAR inside a PAR push is rejected at push time with 400', async () => {
+  const s = await setup();
+  const enc = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
+  // This port does not support JAR-inside-PAR (RFC 9126 §4) because push-time
+  // validation needs top-level response_type/redirect_uri/code_challenge. The
+  // nested request is rejected explicitly, not dropped or deferred.
+  const jar = `${enc({ alg: 'none' })}.${enc({
+    iss: 'pub', aud: `${ISSUER}/oauth/authorize`, exp: 2_000_000,
+    response_type: 'code', client_id: 'pub', redirect_uri: CB, state: 'jar-in-par-state',
+    code_challenge: CHALLENGE, code_challenge_method: 'S256', response_mode: 'fragment',
+  })}.`;
+  const pushed = await s.server.inject({ method: 'POST', url: '/oauth/par',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    payload: new URLSearchParams({ client_id: 'pub', request: jar, response_mode: 'query' }).toString() });
+  assert.equal(pushed.statusCode, 400, pushed.body);
+  assert.equal(pushed.json().error, 'invalid_request');
+  assert.equal(pushed.json().request_uri, undefined);
   await done(s);
 });
