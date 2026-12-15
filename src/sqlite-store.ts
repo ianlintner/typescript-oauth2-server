@@ -423,8 +423,8 @@ const ops = {
       ...(r.backchannel_logout_session_required === null ? {} : { backchannelLogoutSessionRequired: r.backchannel_logout_session_required === 1 }),
       ...(r.frontchannel_logout_uri ? { frontchannelLogoutUri: r.frontchannel_logout_uri } : {}),
       ...(r.frontchannel_logout_session_required === null ? {} : { frontchannelLogoutSessionRequired: r.frontchannel_logout_session_required === 1 }),
-      ...(r.id_token_signed_response_alg ? { idTokenSignedResponseAlg: r.id_token_signed_response_alg } : {}),
-      ...(r.introspection_signed_response_alg ? { introspectionSignedResponseAlg: r.introspection_signed_response_alg } : {}),
+      ...(r.id_token_signed_response_alg === null ? {} : { idTokenSignedResponseAlg: r.id_token_signed_response_alg }),
+      ...(r.introspection_signed_response_alg === null ? {} : { introspectionSignedResponseAlg: r.introspection_signed_response_alg }),
       ...(r.default_signing_alg === null ? {} : { defaultSigningAlg: r.default_signing_alg }),
     };
   },

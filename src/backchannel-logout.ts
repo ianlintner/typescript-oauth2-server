@@ -66,7 +66,7 @@ export async function buildLogoutToken(
   if (claims.sub === undefined && claims.sid === undefined) {
     throw new Error('cannot build a logout token without sub or sid');
   }
-  return deps.signer.sign(claims, { typ: LOGOUT_TOKEN_TYP, ...(input.alg ? { alg: input.alg } : {}) });
+  return deps.signer.sign(claims, { typ: LOGOUT_TOKEN_TYP, ...(input.alg === undefined ? {} : { alg: input.alg }) });
 }
 
 /**

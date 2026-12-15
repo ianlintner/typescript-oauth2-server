@@ -6,14 +6,16 @@ import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { decodeJwt, decodeProtectedHeader, exportJWK, generateKeyPair } from 'jose';
+import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, exportJWK, generateKeyPair, jwtVerify, SignJWT } from 'jose';
 import { hashClientSecret } from '../src/client-auth.js';
 import { buildLogoutToken, createBackchannelLogoutHandler } from '../src/backchannel-logout.js';
 import { TOKEN_EXCHANGE_GRANT_TYPE } from '../src/token-exchange.js';
-import { consentAll } from '../src/oauth.js';
+import { consentAll, JWT_BEARER_GRANT_TYPE, sha256Hex } from '../src/oauth.js';
 import type { Clock } from '../src/ports.js';
 import { cryptoRandom } from '../src/runtime.js';
 import { buildServer } from '../src/server.js';
+import { InMemorySessionParticipation, type LogoutContext } from '../src/session.js';
+import { refreshTokenId } from '../src/token-digest.js';
 import { createKeyringSigner } from '../src/signer.js';
 import { SqliteStore } from '../src/sqlite-store.js';
 import { startServer } from '../src/main.js';
@@ -47,6 +49,8 @@ async function makeServer(opts: {
   clientAlg?: string | null;
   storePath?: string;
   dynamicRegistration?: boolean;
+  sessionParticipation?: InMemorySessionParticipation;
+  onLogout?: (ctx: LogoutContext) => void;
 } = {}) {
   const algs = opts.algs ?? ['ES256', 'ES384', 'PS256'];
   const entries = await Promise.all(algs.map(async (alg) => {
@@ -67,6 +71,8 @@ async function makeServer(opts: {
     store, signer, clock, random: cryptoRandom, issuer: ISSUER,
     authenticate: async () => 'alice', consent: consentAll('alice'),
     dynamicRegistration: opts.dynamicRegistration,
+    sessionId: opts.sessionParticipation ? () => 'session' : undefined,
+    sessionParticipation: opts.sessionParticipation, onLogout: opts.onLogout,
   });
   const exchangeTokens = async (clientId: string, secret = SECRET) => {
     const q = new URLSearchParams({
@@ -92,6 +98,116 @@ async function makeServer(opts: {
 const mixed = { algs: ['ML-DSA-65', 'ES256', 'ES384'], defaultAlg: 'ML-DSA-65', legacyDefaultAlg: 'ES256' };
 type Server = Awaited<ReturnType<typeof makeServer>>;
 
+function redeem(s: Server, form: Record<string, string>) {
+  return s.server.inject({
+    method: 'POST', url: '/oauth/token',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    payload: new URLSearchParams({ client_id: 'rp', client_secret: SECRET, ...form }).toString(),
+  });
+}
+
+for (const grant of ['device access', 'device ID', 'JWT bearer']) {
+  test(`${grant} signing failure leaves no tokens and permits exactly one retry after key restoration`, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'signing-retry-'));
+    const storePath = join(dir, 'retry.db');
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const s = await makeServer({ storePath, algs: ['ES256', 'ES384'] });
+    let form: Record<string, string>;
+    try {
+      const client = await s.store.getClient('alg-client');
+      assert.ok(client);
+      await s.store.saveClient({
+        ...client, clientId: 'rp', grantTypes: ['device_code', 'refresh_token', JWT_BEARER_GRANT_TYPE],
+        ...(grant === 'device ID' ? { idTokenSignedResponseAlg: 'ML-DSA-65' } : { defaultSigningAlg: 'ML-DSA-65' }),
+      });
+      if (grant === 'JWT bearer') {
+        const issuer = 'https://idp.example';
+        const key = await generateKeyPair('ES256');
+        await s.store.saveTrustedIssuer({
+          id: 'external', issuer, jwks: { keys: [{ ...await exportJWK(key.publicKey), kid: 'external' }] },
+          allowedAudiences: [], subjectMapping: 'sub', allowedClientIds: [], enabled: true,
+          createdAt: 1_000_000, updatedAt: 1_000_000,
+        });
+        const assertion = await new SignJWT({ iss: issuer, aud: ISSUER, sub: 'alice', jti: 'one', iat: 1_000_000, exp: 1_000_060 })
+          .setProtectedHeader({ alg: 'ES256', kid: 'external' }).sign(key.privateKey);
+        form = { grant_type: JWT_BEARER_GRANT_TYPE, assertion };
+      } else {
+        await s.store.saveDeviceCode({
+          deviceCodeHash: sha256Hex('device'), userCodeHash: sha256Hex('user'), clientId: 'rp',
+          scope: 'openid', expiresAt: 1_000_060, interval: 5, lastPolledAt: null, status: 'approved', subject: 'alice',
+        });
+        form = { grant_type: 'device_code', device_code: 'device' };
+      }
+      const failed = await redeem(s, form);
+      assert.equal(failed.statusCode, 500, failed.body);
+      assert.equal(failed.json().error, 'server_error');
+    } finally { await s.server.close(); await s.store.close(); }
+    const db = new DatabaseSync(storePath);
+    try {
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM access_tokens').get()?.n, 0);
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM refresh_tokens').get()?.n, 0);
+    } finally { db.close(); }
+    const restored = await makeServer({ ...mixed, storePath });
+    try {
+      const retry = await redeem(restored, form);
+      assert.equal(retry.statusCode, 200, retry.body);
+      const replay = await redeem(restored, form);
+      assert.equal(replay.statusCode, 400);
+      assert.equal(replay.json().error, 'invalid_grant');
+    } finally { await restored.server.close(); await restored.store.close(); }
+  });
+}
+
+for (const grant_type of ['authorization_code', 'refresh_token']) {
+  test(`failed ${grant_type} ID signing does not add an RP to logout recipients`, async () => {
+    const recipients: string[] = [];
+    const sessionParticipation = new InMemorySessionParticipation();
+    const s = await makeServer({
+      ...mixed, sessionParticipation, onLogout: ({ clients }) => { recipients.push(...clients); },
+    });
+    try {
+      const client = await s.store.getClient('alg-client');
+      assert.ok(client);
+      const rp = { ...client, clientId: 'rp', grantTypes: ['authorization_code', 'refresh_token'] };
+      await s.store.saveClient({ ...rp, idTokenSignedResponseAlg: 'ML-DSA-87' });
+      const common = { clientId: 'rp', scope: 'openid', subject: 'alice', sid: 'session', expiresAt: 1_000_060 };
+      let form: Record<string, string>;
+      if (grant_type === 'authorization_code') {
+        await s.store.saveAuthorizationCode({
+          ...common, codeHash: sha256Hex('code'), redirectUri: CB, codeChallenge: CHALLENGE,
+          consumedAt: null, nonce: null, authTime: null,
+        });
+        form = { grant_type, code: 'code', redirect_uri: CB, code_verifier: VERIFIER };
+      } else {
+        await s.store.saveRefreshToken({
+          ...common, jti: refreshTokenId('refresh'), family: 'family', parentJti: null, revokedByReplayAt: null, revokedAt: null,
+        });
+        form = { grant_type, refresh_token: 'refresh' };
+      }
+      const failed = await redeem(s, form);
+      assert.equal(failed.statusCode, 500, failed.body);
+      assert.equal(failed.json().error, 'server_error');
+      const hint = await s.exchangeIdToken();
+      const logout = await s.server.inject({ method: 'GET', url: `/oauth/logout?id_token_hint=${hint}` });
+      assert.equal(logout.statusCode, 200, logout.body);
+      assert.deepEqual(recipients, ['alg-client']);
+      await s.store.saveClient(rp);
+      const retry = await redeem(s, form);
+      assert.equal(retry.statusCode, 200, retry.body);
+      assert.deepEqual(sessionParticipation.clientsFor('session'), ['rp']);
+    } finally { await s.server.close(); await s.store.close(); }
+  });
+}
+
+test('a failed participation hook cannot hide tokens after commit', async () => {
+  const sessionParticipation = new InMemorySessionParticipation();
+  sessionParticipation.record = () => { throw new Error('session service unavailable'); };
+  const s = await makeServer({ ...mixed, sessionParticipation });
+  try {
+    assert.equal(decodeJwt(await s.exchangeIdToken()).sid, 'session');
+  } finally { await s.server.close(); await s.store.close(); }
+});
+
 async function issuedAlgs(s: Server, id: string, secret: string) {
   const tokens = await s.exchangeTokens(id, secret);
   const headers = {
@@ -103,12 +219,57 @@ async function issuedAlgs(s: Server, id: string, secret: string) {
     payload: new URLSearchParams({ token: tokens.access_token }).toString(),
   });
   assert.equal(response.statusCode, 200, response.body);
-  assert.equal((decodeJwt(response.body).token_introspection as { active: boolean }).active, true);
+  const jwks = createLocalJWKSet((await s.server.inject({ method: 'GET', url: '/.well-known/jwks.json' })).json());
+  const verify = (token: string) => jwtVerify(token, jwks, {
+    issuer: ISSUER, audience: id, currentDate: new Date(1_000_000_000),
+  });
+  const introspection = await verify(response.body);
+  assert.equal((introspection.payload.token_introspection as { active: boolean }).active, true);
   return {
-    id: decodeProtectedHeader(tokens.id_token).alg, access: decodeProtectedHeader(tokens.access_token).alg,
-    introspection: decodeProtectedHeader(response.body).alg,
+    id: (await verify(tokens.id_token)).protectedHeader.alg, access: (await verify(tokens.access_token)).protectedHeader.alg,
+    introspection: introspection.protectedHeader.alg,
   };
 }
+
+test('empty stored response pins survive SQLite round-trip instead of selecting the fallback', async () => {
+  const s = await makeServer(mixed);
+  try {
+    const client = await s.store.getClient('alg-client');
+    assert.ok(client);
+    await s.store.saveClient({ ...client, idTokenSignedResponseAlg: '', introspectionSignedResponseAlg: '' });
+    const stored = await s.store.getClient(client.clientId);
+    assert.deepEqual([stored?.idTokenSignedResponseAlg, stored?.introspectionSignedResponseAlg], ['', '']);
+  } finally { await s.server.close(); await s.store.close(); }
+});
+
+test('logout handler signs with the client fallback, not either response pin, and rejects an empty fallback', async () => {
+  const s = await makeServer({ ...mixed, algs: [...mixed.algs, 'ML-DSA-87', 'ML-DSA-44'] });
+  try {
+    const client = await s.store.getClient('alg-client');
+    assert.ok(client);
+    const rp = {
+      ...client, defaultSigningAlg: 'ML-DSA-87', backchannelLogoutUri: 'https://app.example/logout',
+      idTokenSignedResponseAlg: 'ES384', introspectionSignedResponseAlg: 'ML-DSA-44',
+    };
+    await s.store.saveClient(rp);
+    await s.store.saveClient({ ...rp, clientId: 'invalid', defaultSigningAlg: '' });
+    const delivered: string[] = [];
+    const failures: string[] = [];
+    const logout = createBackchannelLogoutHandler({
+      store: s.store, signer: s.signer, clock: { now: () => 1_000_000 }, random: cryptoRandom, issuer: ISSUER,
+      sender: async (_, jwt) => { delivered.push(jwt); }, onFailure: (_, id) => { failures.push(id); },
+    });
+    await logout({ clients: [rp.clientId, 'invalid'], sub: 'alice', sid: 'session' });
+    assert.deepEqual(failures, ['invalid']);
+    assert.equal(delivered.length, 1);
+    const jwks = createLocalJWKSet((await s.server.inject({ method: 'GET', url: '/.well-known/jwks.json' })).json());
+    const { payload } = await jwtVerify(delivered[0]!, jwks, {
+      algorithms: ['ML-DSA-87'], issuer: ISSUER, audience: rp.clientId, typ: 'logout+jwt', currentDate: new Date(1_000_000_000),
+    });
+    assert.equal(payload.sid, 'session');
+    assert.deepEqual(await issuedAlgs(s, rp.clientId, SECRET), { id: 'ES384', access: 'ML-DSA-87', introspection: 'ML-DSA-44' });
+  } finally { await s.server.close(); await s.store.close(); }
+});
 
 for (const migrated of [true, false]) {
   const expected = migrated ? 'ES256' : 'ML-DSA-65';
@@ -342,7 +503,7 @@ test('access tokens and logout tokens stay on the server default for a pinned cl
     });
     assert.equal(tok.statusCode, 200, tok.body);
     assert.equal(decodeProtectedHeader(tok.json().access_token).alg, 'ES256');
-    // The real backchannel-logout builder takes no client alg (D-ALG-2).
+    // Direct callers omitting alg retain the builder's keyring default.
     const logoutToken = await buildLogoutToken(
       { signer: s.signer, clock: { now: () => 1_000_000 }, random: cryptoRandom, issuer: ISSUER },
       { audience: 'alg-client', sub: 'u' },
