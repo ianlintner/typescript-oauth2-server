@@ -4,6 +4,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { OAuthError } from './errors.js';
 import { CHALLENGE_RE } from './oauth.js';
 import { parseAuthorizationDetails } from './jar-rar.js';
+import { resolveResponseMode } from './response-mode.js';
 import { logoutUriError, redirectUriMatches } from './redirect-uri.js';
 import { hashClientSecret, sealClientHmacSecret, verifyClientSecret } from './client-auth.js';
 import type { ClientRecord, Store } from './ports.js';
@@ -516,6 +517,11 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     if (params.response_type !== 'code') {
       throw new OAuthError('unsupported_response_type', 'only response_type=code is supported');
     }
+    // RFC 9126 §2.1 step 3: validate the mode at push time when possible — it needs no
+    // user interaction, so an unsupported response_mode must be rejected here rather
+    // than at the later authorization call. resolveResponseMode throws a direct
+    // invalid_request for an unknown mode.
+    resolveResponseMode(new URLSearchParams(Object.entries(params)));
     if (params.redirect_uri === undefined || params.redirect_uri === '') {
       throw new OAuthError('invalid_request', 'redirect_uri is required');
     }

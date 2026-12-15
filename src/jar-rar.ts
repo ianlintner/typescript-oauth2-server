@@ -94,8 +94,29 @@ export async function verifyJar(request: string, client: ClientRecord, authoriza
   const merged: Record<string, string> = {};
   for (const key of JAR_CLAIM_KEYS) {
     const value = claims[key];
-    if (typeof value === 'string') merged[key] = value;
-    else if (value !== undefined && key === 'authorization_details') merged[key] = JSON.stringify(value);
+    if (value === undefined) continue;
+    if (key === 'authorization_details') {
+      // RFC 9396 §2: authorization_details is a JSON array. It may arrive in the
+      // request object as either a native array or a pre-serialized JSON string
+      // (matching the outer query-parameter form); anything else is a malformed
+      // request, not a value to silently drop.
+      if (Array.isArray(value)) {
+        merged[key] = JSON.stringify(value);
+      } else if (typeof value === 'string') {
+        merged[key] = value;
+      } else {
+        throw new OAuthError('invalid_request', `JAR 'authorization_details' claim must be an array`);
+      }
+      continue;
+    }
+    // RFC 9101 §4: every authorization parameter carried in the request object is a
+    // string. A non-string claim (e.g. response_mode=["form_post"] or =123) is a
+    // malformed request, not a value to silently drop — dropping it would fall back
+    // to query delivery and expose codes through an unintended channel.
+    if (typeof value !== 'string') {
+      throw new OAuthError('invalid_request', `JAR '${key}' claim must be a string`);
+    }
+    merged[key] = value;
   }
   return merged;
 }

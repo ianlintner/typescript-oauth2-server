@@ -105,7 +105,8 @@ test('form_post mode delivers an auto-submit HTML form with hidden code/error, s
   assert.match(String(ok.headers['content-security-policy'] ?? ''), /frame-ancestors/);
   assert.match(ok.body, /<form[^>]*method="post"/i);
   assert.match(ok.body, new RegExp(`action="${CB.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`));
-  assert.match(ok.body, /<script[^>]*>\s*(document\.forms\[0\]|document\.getElementById)/);
+  assert.match(ok.body, /<script[^>]*>\s*document\.forms\[0\]\.submit\(\);/);
+  assert.match(ok.body, /<noscript>[\s\S]*<button[^>]*type="submit"[^>]*>Continue<\/button>[\s\S]*<\/noscript>/);
   // Exact literal expected by the contract scenario.
   assert.ok(ok.body.includes(`name="iss" value="${ISSUER}"`), ok.body);
   assert.ok((formInputs(ok.body).code ?? '').length >= 43);
@@ -210,6 +211,39 @@ test('discovery advertises all supported response modes and RFC 9207 iss', async
     assert.equal(res.statusCode, 200);
     assert.deepEqual(res.json().response_modes_supported, ['query', 'fragment', 'form_post']);
     assert.equal(res.json().authorization_response_iss_parameter_supported, true);
+  }
+  await done(s);
+});
+
+test('a non-string JAR response_mode claim is rejected, never silently dropped to query', async () => {
+  const s = await setup();
+  const enc = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
+  // RFC 9101 §4: authorization parameters in the request object are strings. A
+  // JSON array or number must be a malformed request, not a fallback to query.
+  for (const mode of [['form_post'], 123]) {
+    const jar = `${enc({ alg: 'none' })}.${enc({
+      iss: 'pub', aud: `${ISSUER}/oauth/authorize`, exp: 2_000_000,
+      response_type: 'code', client_id: 'pub', redirect_uri: CB, state: 'jar-state',
+      code_challenge: CHALLENGE, code_challenge_method: 'S256', response_mode: mode,
+    })}.`;
+    const res = await authz(s.server, { request: jar });
+    assert.equal(res.statusCode, 400, `mode=${JSON.stringify(mode)}`);
+    assert.equal(res.json().error, 'invalid_request');
+    assert.equal(res.headers.location, undefined, 'must not redirect to a query delivery');
+  }
+  await done(s);
+});
+
+test('an unsupported response_mode is rejected at PAR push time with 400', async () => {
+  const s = await setup();
+  for (const mode of ['bogus', 'QUERY', 'form-post']) {
+    const pushed = await s.server.inject({ method: 'POST', url: '/oauth/par',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: new URLSearchParams({ client_id: 'pub', response_type: 'code', redirect_uri: CB,
+        state: 'par-state', code_challenge: CHALLENGE, code_challenge_method: 'S256',
+        response_mode: mode }).toString() });
+    assert.equal(pushed.statusCode, 400, mode);
+    assert.equal(pushed.json().error, 'invalid_request', mode);
   }
   await done(s);
 });
