@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { OAuthError } from './errors.js';
-import { validateJwksUri } from './jwks.js';
+import { isVerificationAkp, validateJwksUri } from './jwks.js';
 import { safeEqual } from './oauth.js';
 import type { Clock, Random, Store, TrustedIssuerRecord } from './ports.js';
 
@@ -76,14 +76,17 @@ export function registerAdminTrustedIssuerRoutes(app: FastifyInstance, deps: Adm
     if (jwks !== undefined) {
       // Reject private key material before persisting: this is a public verification-key
       // registry, so RFC 7517 private parameters must never be stored or echoed back.
-      for (const k of jwks.keys as unknown[]) {
+      for (const k of jwks.keys) {
         if (typeof k !== 'object' || k === null) {
           throw new OAuthError('invalid_request', 'jwks keys must be objects');
         }
-        for (const priv of ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k', 'oth']) {
-          if (priv in (k as Record<string, unknown>)) {
+        for (const priv of ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k', 'oth', 'priv']) {
+          if (priv in k) {
             throw new OAuthError('invalid_request', 'jwks must contain public keys only');
           }
+        }
+        if (k.kty === 'AKP' && !isVerificationAkp(k)) {
+          throw new OAuthError('invalid_request', 'invalid AKP verification key');
         }
       }
     }

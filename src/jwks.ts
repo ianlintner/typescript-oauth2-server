@@ -1,12 +1,13 @@
 import type { JWK } from 'jose';
 import { OAuthError } from './errors.js';
 import type { Jwks } from './ports.js';
+import { AKP_PUB_BYTES, ML_DSA_ALGS } from './signer.js';
 import { assertPublicHost, isIpLiteral, isPublicAddress } from './net-guard.js';
 
 export { setNetGuard as setJwksNetGuard } from './net-guard.js';
 
-/** Algorithms accepted for RFC 7523 JWT-bearer assertions (§2.2). RS/ES/PS are the RFC 7518 asymmetric families. */
-export const ASSERTION_ALGS = ['RS256', 'ES256', 'PS256'] as const;
+/** RFC 7523 JWT-bearer grants also accept PS256, unlike client assertions and JAR. */
+export const ASSERTION_ALGS = ['RS256', 'ES256', 'PS256', 'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87'] as const;
 
 const JWKS_TIMEOUT_MS = 10_000; // mirrors the reference's 10s fetch timeout
 const JWKS_MAX_BYTES = 128 * 1024; // 128 KiB cap so a hostile endpoint cannot OOM the verifier
@@ -87,13 +88,29 @@ export function validateJwksUri(uri: string): void {
   }
 }
 
+/** Buffer.from alone accepts padding, whitespace and non-canonical trailing bits. */
+export function canonicalAkpPub(pub: unknown, size: number): boolean {
+  if (typeof pub !== 'string' || pub.length !== Math.ceil(size * 4 / 3)) return false;
+  const bytes = Buffer.from(pub, 'base64url');
+  return bytes.length === size && bytes.toString('base64url') === pub;
+}
+
+export function isVerificationAkp(k: Record<string, unknown>): boolean {
+  return k.kty === 'AKP' && typeof k.alg === 'string' && ML_DSA_ALGS.has(k.alg) &&
+    k.priv === undefined && k.d === undefined && (k.use === undefined || k.use === 'sig') &&
+    (k.key_ops === undefined || (Array.isArray(k.key_ops) && k.key_ops.includes('verify'))) &&
+    canonicalAkpPub(k.pub, AKP_PUB_BYTES[k.alg]!);
+}
+
 /** Candidate verification keys for a given alg/kid, filtered from a JWKS document. */
 export function candidateKeys(jwks: Jwks | undefined, alg: string, kid: string | undefined): JWK[] {
   if (!jwks) return [];
-  const kty = alg.startsWith('ES') ? 'EC' : 'RSA';
-  return (jwks.keys ?? []).filter(
-    (k) => k !== null && typeof k === 'object' && k.kty === kty && k.use !== 'enc' && (k.alg === undefined || k.alg === alg) && (kid === undefined || k.kid === kid),
-  ) as JWK[];
+  const kty = alg.startsWith('ML-DSA-') ? 'AKP' : alg.startsWith('ES') ? 'EC' : 'RSA';
+  return (jwks.keys ?? []).filter((k) => {
+    if (!k || typeof k !== 'object' || k.kty !== kty || (kid !== undefined && k.kid !== kid)) return false;
+    if (kty === 'AKP') return k.alg === alg && isVerificationAkp(k);
+    return k.use !== 'enc' && (k.alg === undefined || k.alg === alg);
+  }) as JWK[];
 }
 
 /**

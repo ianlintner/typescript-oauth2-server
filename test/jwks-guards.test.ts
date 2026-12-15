@@ -105,6 +105,21 @@ test('candidateKeys skips null and non-object entries and still returns valid ke
   assert.equal(candidateKeys(jwks, 'RS256', undefined).length, 1);
 });
 
+test('candidateKeys requires an algorithm-bound public AKP with verify usage', () => {
+  const alg = 'ML-DSA-65';
+  const key = { kty: 'AKP', alg, kid: 'pq', pub: Buffer.alloc(1952).toString('base64url'), key_ops: ['verify'] };
+  const invalid = [
+    { alg: undefined }, { alg: 'ML-DSA-44' }, { pub: undefined }, { pub: 'AA' }, { pub: `${key.pub}=` },
+    { priv: 'private' }, { d: 'private' }, { key_ops: [] }, { key_ops: 'verify' }, { use: 'enc' }, { kid: 'other' },
+  ].map((changes) => ({ ...key, ...changes }));
+  const matches = candidateKeys({ keys: [...invalid, key] }, alg, 'pq');
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0], key);
+  for (const [name, kty] of [['RS256', 'RSA'], ['PS256', 'RSA'], ['ES256', 'EC']] as const) {
+    assert.equal(candidateKeys({ keys: [{ kty }] }, name, undefined).length, 1);
+  }
+});
+
 test('fetchJwks rejects a redirect rather than following it', async () => {
   const prev = globalThis.fetch;
   globalThis.fetch = (async () => new Response(null, { status: 302, headers: { location: 'http://evil.example/jwks.json' } })) as typeof fetch;

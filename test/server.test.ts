@@ -18,6 +18,19 @@ async function app(opts: { conformance?: { seedApplied: boolean; clients: number
   return { server, store };
 }
 
+test('TCP header budget accepts 20 KiB and rejects over 32 KiB with 431', async (t) => {
+  const { server, store } = await app();
+  t.after(async () => { await server.close(); await store.close(); });
+  const origin = await server.listen({ port: 0, host: '127.0.0.1' });
+  const status = async (size: number) => {
+    const response = await fetch(`${origin}/health`, { headers: { authorization: `Bearer ${'a'.repeat(size)}` } });
+    await response.text();
+    return response.status;
+  };
+  assert.equal(await status(20 * 1024), 200);
+  assert.equal(await status(33 * 1024), 431);
+});
+
 test('GET /health is ok, identifies the service and timestamps the probe', async () => {
   const { server, store } = await app();
   const res = await server.inject({ method: 'GET', url: '/health' });

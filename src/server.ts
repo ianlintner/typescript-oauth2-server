@@ -117,6 +117,7 @@ const DEFAULT_BODY_LIMIT = 64 * 1024;
 export function buildServer(deps: Deps): FastifyInstance {
   // Forwarding headers are only honored when the operator names the trusted proxy hop(s).
   const app = Fastify({
+    http: { maxHeaderSize: 32768 },
     logger: false,
     bodyLimit: deps.bodyLimit ?? DEFAULT_BODY_LIMIT,
     ...(deps.trustProxy !== undefined ? { trustProxy: deps.trustProxy } : {}),

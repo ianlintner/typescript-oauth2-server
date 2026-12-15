@@ -6,7 +6,8 @@ import { hashClientSecret } from '../src/client-auth.js';
 import type { Clock } from '../src/ports.js';
 import { claimsForScope } from '../src/oauth.js';
 import { cryptoRandom } from '../src/runtime.js';
-import { createJoseSigner } from '../src/signer.js';
+import { createJoseSigner, createKeyringSigner } from '../src/signer.js';
+import { generateConformanceKeyMaterial } from '../src/conformance/signing.js';
 import { SqliteStore } from '../src/sqlite-store.js';
 import { consentAll } from '../src/oauth.js';
 import { buildServer } from '../src/server.js';
@@ -17,17 +18,23 @@ const VERIFIER = 'v'.repeat(43);
 const CHALLENGE = createHash('sha256').update(VERIFIER).digest('base64url');
 const SECRET = 'confidential-client-secret-value';
 
-async function setup(opts: { authTime?: number | null } = {}) {
-  const pair = await generateKeyPair('ES256', { extractable: true });
-  const signer = await createJoseSigner(await exportPKCS8(pair.privateKey), 'k1');
+async function setup(opts: { authTime?: number | null; pq?: boolean } = {}) {
+  let now = 1_000_000;
+  const clock: Clock = { now: () => now };
+  const pair = await generateKeyPair(opts.pq ? 'ES384' : 'ES256', { extractable: true });
+  const privateKeyPem = await exportPKCS8(pair.privateKey);
+  const generateKey = (alg: string) => generateConformanceKeyMaterial(alg, 3072);
+  const signer = opts.pq ? await createKeyringSigner([
+    { kid: 'k1', alg: 'ES384', privateKeyPem },
+    { kid: 'pq', alg: 'ML-DSA-65', ...await generateKey('ML-DSA-65') },
+  ], 'ML-DSA-65', { clock, generateKey }, 'ES384') : await createJoseSigner(privateKeyPem, 'k1');
   const store = new SqliteStore(':memory:');
   await store.init();
   await store.saveClient({
     clientId: 'conf', clientSecretHash: await hashClientSecret(SECRET), redirectUris: [CB],
+    ...(opts.pq ? { defaultSigningAlg: signer.defaultAlg } : {}),
     grantTypes: ['authorization_code', 'client_credentials'], scopes: ['openid', 'email', 'profile'], enabled: true,
   });
-  let now = 1_000_000;
-  const clock: Clock = { now: () => now };
   let ended = 0;
   const server = buildServer({
     store, signer, clock, random: cryptoRandom, issuer: ISSUER,
@@ -62,6 +69,32 @@ async function exchange(s: Awaited<ReturnType<typeof setup>>, extra: Record<stri
   assert.equal(tok.statusCode, 200);
   return tok.json() as { access_token: string; id_token?: string };
 }
+
+test('userinfo and logout verify ML-DSA-65 tokens through the AKP rotation grace period only', async (t) => {
+  const s = await setup({ pq: true });
+  t.after(async () => { await s.server.close(); await s.store.close(); });
+  const { access_token, id_token } = await exchange(s, {});
+  assert.ok(id_token);
+  for (const token of [access_token, id_token]) {
+    const header = decodeProtectedHeader(token);
+    assert.equal(header.alg, 'ML-DSA-65');
+    assert.equal(header.kid, 'pq');
+  }
+  const info = () => s.server.inject({ method: 'GET', url: '/oauth/userinfo', headers: { authorization: `Bearer ${access_token}` } });
+  const logout = () => s.server.inject({ method: 'GET', url: `/oauth/logout?id_token_hint=${id_token}` });
+  const accepted = async () => {
+    assert.equal((await info()).json().sub, 'alice');
+    assert.equal((await logout()).statusCode, 200);
+  };
+  await accepted();
+  assert.equal((await s.signer.rotate!('ML-DSA-65', 60)).previousKid, 'pq');
+  s.advance(59);
+  await accepted();
+  s.advance(1);
+  assert.equal((await info()).statusCode, 401);
+  assert.equal((await logout()).statusCode, 400);
+  assert.equal(s.ended(), 2);
+});
 
 test('id_token echoes nonce and omits auth_time unless max_age was requested', async () => {
   const s = await setup();

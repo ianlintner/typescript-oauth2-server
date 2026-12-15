@@ -106,3 +106,17 @@ server default. Changing `legacy_default_alg` later does not change the snapshot
 Explicit pins, including ML-DSA, must be configured in the keyring. Unconfigured
 algorithms, `none`, `HS*` and unknown values are rejected at registration with
 `invalid_client_metadata` (RFC 7591 section 3.2.2).
+
+## TLS 1.3 and HTTP header budgets
+
+Configure hybrid key exchange where TLS terminates (the reverse proxy or TLS
+listener). Prefer `X25519MLKEM768` by default; `SecP384r1MLKEM1024` is a
+higher-security option where both peers support it. Token signing does not
+configure TLS, and the conformance contract does not test TLS negotiation.
+
+In a compact `ML-DSA-65` JWS the signature alone takes about 4.45 KB, before
+the protected header and claims. Check both per-field and total limits at
+each proxy, allowing room for `Authorization`, cookies and other headers.
+Fastify sets a defensive `http.maxHeaderSize: 32768` byte ceiling; it cannot
+raise upstream limits. For tighter budgets, consider opt-in `ML-DSA-44` or
+pair ML-DSA ID tokens with opaque access tokens.

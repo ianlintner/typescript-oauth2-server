@@ -22,7 +22,7 @@ const T0 = 1_000_000;
 const EXT = 'https://idp.example'; // external trusted issuer
 const ADMIN_TOKEN = 'test-admin-token-value'; // configured admin secret for trusted-issuer routes
 
-async function setup() {
+async function setup(adminToken?: string) {
   const sigKey = await generateKeyPair('ES256', { extractable: true });
   const signer = await createJoseSigner(await exportPKCS8(sigKey.privateKey), 'k1');
   const store = new SqliteStore(':memory:'); await store.init();
@@ -38,7 +38,7 @@ async function setup() {
   });
   const state = { v: T0 };
   const clock: Clock = { now: () => state.v };
-  const server = buildServer({ store, signer, clock, random: cryptoRandom, issuer: ISSUER, authenticate: async () => 'u', consent: consentAll('u') });
+  const server = buildServer({ store, signer, clock, random: cryptoRandom, issuer: ISSUER, adminToken, authenticate: async () => 'u', consent: consentAll('u') });
   const sign = (claims: Record<string, unknown> = {}, kid?: string) => {
     const body: Record<string, unknown> = { iss: EXT, sub: 'alice', aud: ISSUER, jti: randomUUID(), iat: T0, exp: T0 + 60, ...claims };
     for (const [k, v] of Object.entries(body)) if (v === undefined) delete body[k];
@@ -248,6 +248,38 @@ test('consolidated scope validation rejects before issuer lookup and does not bu
   const retry = await c.jwtb(assertion, { scope: 'read' });
   assert.equal(retry.statusCode, 200, retry.body);
   assert.equal((retry.json() as { scope?: string }).scope, 'read');
+});
+
+test('jwt-bearer verifies ML-DSA assertions against admin-registered AKP keys', async (t) => {
+  const c = await setup(ADMIN_TOKEN);
+  t.after(async () => { await c.server.close(); await c.store.close(); });
+  for (const alg of ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']) {
+    const { publicKey, privateKey } = await generateKeyPair(alg);
+    const key = { ...await exportJWK(publicKey), alg, kid: alg };
+    const registered = await c.server.inject({ method: 'POST', url: '/admin/trusted-issuers',
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}` }, payload: { issuer: EXT, jwks: { keys: [key] } } });
+    assert.equal(registered.statusCode, 201);
+    const assertion = await new SignJWT({ iss: EXT, sub: 'alice', aud: ISSUER, jti: randomUUID(), iat: T0, exp: T0 + 60 })
+      .setProtectedHeader({ alg, kid: alg }).sign(privateKey);
+    const result = await c.jwtb(assertion);
+    assert.equal(result.statusCode, 200, result.body);
+    assert.equal(subOf(result.json().access_token), `${EXT}:alice`);
+  }
+});
+
+test('admin rejects private or unusable AKP keys before persistence', async (t) => {
+  const c = await setup(ADMIN_TOKEN);
+  t.after(async () => { await c.server.close(); await c.store.close(); });
+  const alg = 'ML-DSA-65';
+  const key = { ...await exportJWK((await generateKeyPair(alg)).publicKey), alg };
+  const issuer = 'https://unregistered.example';
+  for (const bad of [{ priv: 'private' }, { d: 'private' }, { key_ops: ['sign'] }, { alg: 'ML-DSA-87' }, { pub: 'AA' }]) {
+    const res = await c.server.inject({ method: 'POST', url: '/admin/trusted-issuers',
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}` }, payload: { issuer, jwks: { keys: [{ ...key, ...bad }] } } });
+    assert.equal(res.statusCode, 400);
+    assert.equal(res.json().error, 'invalid_request');
+    assert.equal(await c.store.getTrustedIssuer(issuer), null);
+  }
 });
 
 test('admin: create, list and delete trusted issuers', async () => {

@@ -1,13 +1,13 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { refreshTokenId } from './token-digest.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { decodeProtectedHeader, importJWK, jwtVerify, type JWK } from 'jose';
+import { decodeProtectedHeader, importJWK, jwtVerify } from 'jose';
 import { hashClientSecret, unsealClientHmacSecret, verifyClientSecret } from './client-auth.js';
 import { verifyOwnJwt as verifyOwnJwtWithKeyring } from './own-jwt.js';
 import { DPOP_SIGNING_ALGS, issueDpopNonce, validateDpopProof, type DpopNonceConfig } from './dpop.js';
 import { OAuthError } from './errors.js';
 import { buildFrontchannelLogoutPage } from './frontchannel-logout.js';
-import { ASSERTION_ALGS, candidateKeys as jwksCandidateKeys, fetchJwks } from './jwks.js';
+import { ASSERTION_ALGS, candidateKeys, fetchJwks } from './jwks.js';
 import { parseAuthorizationDetails, mergeJarParams, REQUEST_OBJECT_SIGNING_ALGS, verifyJar } from './jar-rar.js';
 import { MTLS_AUTH_METHODS, certThumbprint, certificateAuthenticates, isMtlsAuthMethod, presentedCertificate, type MtlsConfig } from './mtls.js';
 import { logoutUriError, redirectUriMatches } from './redirect-uri.js';
@@ -228,7 +228,7 @@ export function formDecode(value: string): string {
 
 export const CLIENT_ASSERTION_TYPE = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
 /** Algorithms accepted for private_key_jwt client assertions (RFC 7523 §2.2). */
-export const CLIENT_ASSERTION_ALGS = ['RS256', 'ES256'] as const;
+export const CLIENT_ASSERTION_ALGS = ['RS256', 'ES256', 'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87'] as const;
 /** HMAC algorithms accepted for client_secret_jwt assertions (RFC 7523 §2.2 / RFC 7518 §3.2). */
 export const CLIENT_SECRET_JWT_ALGS = ['HS256', 'HS384', 'HS512'] as const;
 /** RFC 7523 §2.1 JWT-bearer authorization grant type. */
@@ -240,12 +240,6 @@ const JWT_BEARER_JTI_PREFIX = 'jwtb:';
 export const isPublicClient = (c: ClientRecord): boolean =>
   c.clientSecretHash === null && c.tokenEndpointAuthMethod !== 'private_key_jwt'
   && c.tokenEndpointAuthMethod !== 'client_secret_jwt' && !isMtlsAuthMethod(c.tokenEndpointAuthMethod);
-
-function candidateKeys(client: ClientRecord, alg: string, kid: string | undefined): JWK[] {
-  const kty = alg === 'ES256' ? 'EC' : 'RSA';
-  return (client.jwks?.keys ?? []).filter((k) => k.kty === kty && k.use !== 'enc' && (k.alg === undefined || k.alg === alg) &&
-    (kid === undefined || k.kid === kid)) as JWK[];
-}
 
 /** private_key_jwt (RFC 7523 §2.2 / OIDC Core 9): every failure is the same opaque invalid_client. */
 async function authenticateByAssertion(deps: OAuthDeps, assertion: string, claimedId: string | undefined,
@@ -265,7 +259,7 @@ async function authenticateByAssertion(deps: OAuthDeps, assertion: string, claim
   if (!client || !client.enabled || client.tokenEndpointAuthMethod !== 'private_key_jwt') throw invalid;
   const now = deps.clock.now();
   let exp: number | undefined, jti: string | undefined;
-  for (const jwk of candidateKeys(client, alg, kid)) {
+  for (const jwk of candidateKeys(client.jwks ?? undefined, alg, kid)) {
     try {
       const { payload } = await jwtVerify(assertion, await importJWK(jwk, alg), {
         algorithms: [alg], issuer: client.clientId, subject: client.clientId,
@@ -734,7 +728,7 @@ export function registerOAuthRoutes(
     // kid, or an assertion whose `sub`/`jti` is missing or empty) is skipped,
     // so a mismatch collapses to the shared opaque invalid_grant.
     const verifyAssertion = async (keys: Jwks | undefined): Promise<Record<string, unknown> | undefined> => {
-      for (const jwk of jwksCandidateKeys(keys, alg, kid)) {
+      for (const jwk of candidateKeys(keys, alg, kid)) {
         try {
           const { payload: p } = await jwtVerify(assertion, await importJWK(jwk, alg), {
             algorithms: [alg],
@@ -869,7 +863,7 @@ export function registerOAuthRoutes(
     if (requestObject !== undefined && requiredSigned) {
       let alg: string | undefined;
       try { alg = decodeProtectedHeader(requestObject).alg; } catch { alg = undefined; }
-      if (alg !== 'RS256' && alg !== 'ES256') throw new OAuthError('invalid_request', 'a signed request object is required');
+      if (!(REQUEST_OBJECT_SIGNING_ALGS as readonly string[]).includes(alg ?? '')) throw new OAuthError('invalid_request', 'a signed request object is required');
     }
     let effectiveRedirectUri = redirectUri;
     if (requestObject !== undefined) {
