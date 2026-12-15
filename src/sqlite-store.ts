@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS clients (
   frontchannel_logout_session_required INTEGER,
   id_token_signed_response_alg TEXT,
   introspection_signed_response_alg TEXT,
+  default_signing_alg TEXT,
   mtls TEXT
 );
 CREATE TABLE IF NOT EXISTS authorization_codes (
@@ -145,6 +146,7 @@ interface ClientRow {
   frontchannel_logout_session_required: number | null;
   id_token_signed_response_alg: string | null;
   introspection_signed_response_alg: string | null;
+  default_signing_alg: string | null;
   mtls: string | null;
 }
 
@@ -293,8 +295,8 @@ const ops = {
 
   saveClient(db: DatabaseSync, c: ClientRecord): void {
     db.prepare(
-      `INSERT INTO clients (client_id, client_secret_hash, redirect_uris, grant_types, scopes, enabled, registration, token_endpoint_auth_method, client_secret_key, jwks, jwks_uri, resources, allowed_actors, require_signed_request_object, authorization_details_types, post_logout_redirect_uris, backchannel_logout_uri, backchannel_logout_session_required, frontchannel_logout_uri, frontchannel_logout_session_required, mtls, id_token_signed_response_alg, introspection_signed_response_alg)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO clients (client_id, client_secret_hash, redirect_uris, grant_types, scopes, enabled, registration, token_endpoint_auth_method, client_secret_key, jwks, jwks_uri, resources, allowed_actors, require_signed_request_object, authorization_details_types, post_logout_redirect_uris, backchannel_logout_uri, backchannel_logout_session_required, frontchannel_logout_uri, frontchannel_logout_session_required, mtls, id_token_signed_response_alg, introspection_signed_response_alg, default_signing_alg)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(client_id) DO UPDATE SET client_secret_hash=excluded.client_secret_hash,
          redirect_uris=excluded.redirect_uris, grant_types=excluded.grant_types,
          scopes=excluded.scopes, enabled=excluded.enabled, registration=excluded.registration,
@@ -304,7 +306,8 @@ const ops = {
          post_logout_redirect_uris=excluded.post_logout_redirect_uris, backchannel_logout_uri=excluded.backchannel_logout_uri,
          backchannel_logout_session_required=excluded.backchannel_logout_session_required,
          frontchannel_logout_uri=excluded.frontchannel_logout_uri, frontchannel_logout_session_required=excluded.frontchannel_logout_session_required, mtls=excluded.mtls,
-         id_token_signed_response_alg=excluded.id_token_signed_response_alg, introspection_signed_response_alg=excluded.introspection_signed_response_alg`,
+         id_token_signed_response_alg=excluded.id_token_signed_response_alg, introspection_signed_response_alg=excluded.introspection_signed_response_alg,
+         default_signing_alg=excluded.default_signing_alg`,
     ).run(
       c.clientId, c.clientSecretHash, JSON.stringify(c.redirectUris), JSON.stringify(c.grantTypes), JSON.stringify(c.scopes),
       c.enabled ? 1 : 0, c.registration ? JSON.stringify(c.registration) : null,
@@ -321,6 +324,7 @@ const ops = {
       c.mtls ? JSON.stringify(c.mtls) : null,
       c.idTokenSignedResponseAlg ?? null,
       c.introspectionSignedResponseAlg ?? null,
+      c.defaultSigningAlg ?? null,
     );
   },
 
@@ -419,8 +423,9 @@ const ops = {
       ...(r.backchannel_logout_session_required === null ? {} : { backchannelLogoutSessionRequired: r.backchannel_logout_session_required === 1 }),
       ...(r.frontchannel_logout_uri ? { frontchannelLogoutUri: r.frontchannel_logout_uri } : {}),
       ...(r.frontchannel_logout_session_required === null ? {} : { frontchannelLogoutSessionRequired: r.frontchannel_logout_session_required === 1 }),
-      ...(r.id_token_signed_response_alg ? { idTokenSignedResponseAlg: r.id_token_signed_response_alg } : {}),
-      ...(r.introspection_signed_response_alg ? { introspectionSignedResponseAlg: r.introspection_signed_response_alg } : {}),
+      ...(r.id_token_signed_response_alg === null ? {} : { idTokenSignedResponseAlg: r.id_token_signed_response_alg }),
+      ...(r.introspection_signed_response_alg === null ? {} : { introspectionSignedResponseAlg: r.introspection_signed_response_alg }),
+      ...(r.default_signing_alg === null ? {} : { defaultSigningAlg: r.default_signing_alg }),
     };
   },
 
@@ -883,8 +888,8 @@ export class SqliteStore implements Store {
     ] as const) {
       if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE clients ADD COLUMN ${col} ${type}`);
     }
-    // Databases created before per-client signing algorithms lack these two columns.
-    for (const col of ['id_token_signed_response_alg', 'introspection_signed_response_alg']) {
+    // Leave existing rows NULL so they continue using the legacy signing algorithm.
+    for (const col of ['id_token_signed_response_alg', 'introspection_signed_response_alg', 'default_signing_alg']) {
       if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE clients ADD COLUMN ${col} TEXT`);
     }
     const codeCols = db.prepare('PRAGMA table_info(authorization_codes)').all() as unknown as Array<{ name: string }>;

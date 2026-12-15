@@ -625,6 +625,8 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       scopes: scope.split(' ').filter((s) => s !== ''),
       enabled: true,
       tokenEndpointAuthMethod: authMethod,
+      // D-TALG-5: snapshot once, outside wire metadata so PUT cannot change it.
+      defaultSigningAlg: deps.signer.legacyDefaultAlg,
       ...logout.record,
       ...(idTokenAlg ? { idTokenSignedResponseAlg: idTokenAlg } : {}),
       ...(introspectionAlg ? { introspectionSignedResponseAlg: introspectionAlg } : {}),

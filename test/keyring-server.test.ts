@@ -3,6 +3,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
 import { decodeProtectedHeader } from 'jose';
 import { hashClientSecret } from '../src/client-auth.js';
+import { createBackchannelLogoutHandler } from '../src/backchannel-logout.js';
 import { ACCESS_TOKEN_TYP, consentAll } from '../src/oauth.js';
 import type { Clock, Signer } from '../src/ports.js';
 import { cryptoRandom } from '../src/runtime.js';
@@ -116,6 +117,32 @@ for (const { name, entries, defaultAlg } of [
     }
   });
 }
+
+test('removed client signing key fails issuance and exchange, but logout remains best effort', async () => {
+  const c = await setup([{ kid: 'ec', alg: 'ES384', privateKeyPem: pemFor('ES384') }], 'ES384');
+  try {
+    const token = await c.issue();
+    const client = await c.store.getClient('a');
+    assert.ok(client);
+    await c.store.saveClient({ ...client, defaultSigningAlg: 'ML-DSA-65', backchannelLogoutUri: 'https://app.example/logout' });
+    const failures: unknown[] = [];
+    const delivered: string[] = [];
+    const logout = createBackchannelLogoutHandler({
+      store: c.store, signer: c.signer, clock: { now: () => T0 }, random: cryptoRandom, issuer: ISSUER,
+      sender: async (uri) => { delivered.push(uri); }, onFailure: (err) => failures.push(err),
+    });
+    await logout({ clients: ['a'], sub: 'u', sid: null });
+    const issue = await c.post('/oauth/token', { grant_type: 'client_credentials', scope: 'read' }, { authorization: basic('a') });
+    const exchange = await c.post('/oauth/token', {
+      grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange', subject_token: token,
+      subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+    }, { authorization: basic('a') });
+    assert.deepEqual([issue.statusCode, exchange.statusCode, delivered], [500, 500, []]);
+    for (const res of [issue, exchange]) assert.deepEqual(res.json(), { error: 'server_error' });
+    assert.equal(failures.length, 1);
+    assert.match(String(failures[0]), /no configured signing key for alg "ML-DSA-65"/);
+  } finally { await c.server.close(); await c.store.close(); }
+});
 
 test('discovery advertises the configured signing algorithms', async () => {
   const c = await setup([

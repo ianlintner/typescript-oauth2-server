@@ -59,6 +59,8 @@ test('init() upgrades a pre-logout clients table with the five metadata columns 
     await store.init(); // re-running init on the upgraded DB must not re-ALTER
     const db = new DatabaseSync(path);
     const columns = db.prepare('PRAGMA table_info(clients)').all() as Array<{ name: string }>;
+    assert.equal(columns.filter((c) => c.name === 'default_signing_alg').length, 1);
+    assert.equal(db.prepare('SELECT default_signing_alg FROM clients').get()?.default_signing_alg, null);
     db.close();
     for (const col of ['post_logout_redirect_uris', 'backchannel_logout_uri', 'backchannel_logout_session_required', 'frontchannel_logout_uri', 'frontchannel_logout_session_required']) {
       assert.equal(columns.filter((c) => c.name === col).length, 1, `${col} appears exactly once`);
@@ -66,6 +68,7 @@ test('init() upgrades a pre-logout clients table with the five metadata columns 
     const oldClient = await store.getClient('legacy');
     assert.ok(oldClient);
     assert.equal(oldClient.postLogoutRedirectUris, undefined);
+    assert.equal(oldClient.defaultSigningAlg, undefined);
     await store.saveClient({
       clientId: 'logout', clientSecretHash: null, redirectUris: [], grantTypes: [], scopes: [], enabled: true,
       postLogoutRedirectUris: ['https://client.example/out'],

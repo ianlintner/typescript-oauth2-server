@@ -512,6 +512,11 @@ function requestedResource(client: ClientRecord, form: URLSearchParams): string 
   return resource;
 }
 
+/** Never substitute another algorithm for a stored choice, even if its key was removed. */
+export function clientFallbackAlg(client: ClientRecord, signer: Signer): string {
+  return client.defaultSigningAlg ?? signer.legacyDefaultAlg;
+}
+
 /**
  * The single place access-token claims and header are decided. `aud` is the requested resource when one
  * was accepted (RFC 8707 §2, a single string), otherwise the client id.
@@ -529,7 +534,7 @@ async function signAccessToken(deps: OAuthDeps, client: ClientRecord, t: {
   if (t.scope !== '') claims.scope = t.scope;
   { const cnf = cnfClaim(t.jkt ?? null, t.x5t ?? null); if (cnf) claims.cnf = cnf; }
   if (t.authorizationDetails) claims.authorization_details = t.authorizationDetails;
-  return deps.signer.sign(claims, { typ: ACCESS_TOKEN_TYP });
+  return deps.signer.sign(claims, { typ: ACCESS_TOKEN_TYP, alg: clientFallbackAlg(client, deps.signer) });
 }
 
 /**
@@ -583,49 +588,46 @@ async function deviceCodeGrant(deps: OAuthDeps, client: ClientRecord, hash: stri
     throw new OAuthError('authorization_pending', 'authorization is pending');
   }
 
-  // approved: consume atomically (one-time).
-  const consumed = await deps.store.consumeDeviceCode(hash, now);
-  if (!consumed) throw new OAuthError('invalid_grant', 'device_code already used');
+  // Pending poll updates must survive their OAuth errors. Only an approved
+  // code is consumed in the issuance transaction, after which either signing
+  // failure rolls back the claim and all token records together.
+  return deps.store.transaction(async (tx) => {
+    const iat = deps.clock.now();
+    const consumed = await tx.consumeDeviceCode(hash, iat);
+    if (!consumed || consumed.clientId !== client.clientId) throw new OAuthError('invalid_grant', 'device_code already used');
 
-  const subject = consumed.subject ?? consumed.clientId;
-  const scopes = consumed.scope;
-  const scopesList = scopes ? scopes.split(' ') : [];
-  const includesOpenid = scopesList.includes('openid');
-
-  const iat = now;
-  const atJti = deps.random.token(16);
-  const accessToken = await signAccessToken(deps, client, { subject, iat, jti: atJti, scope: scopes, resource, x5t });
-
-  const grant = deps.random.token(24);
-  await deps.store.saveAccessToken({
-    jti: atJti, clientId: client.clientId, subject, scope: scopes,
-    expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null, grant,
-  });
-
-  const body: Record<string, unknown> = {
-    access_token: accessToken, token_type: 'Bearer', expires_in: ACCESS_TOKEN_TTL_SECONDS,
-    ...(scopes !== '' ? { scope: scopes } : {}),
-  };
-
-  if (includesOpenid) {
-    const idClaims: Record<string, unknown> = {
-      iss: deps.issuer, sub: subject, aud: client.clientId,
-      iat, exp: iat + ACCESS_TOKEN_TTL_SECONDS, jti: deps.random.token(16),
+    const subject = consumed.subject ?? consumed.clientId;
+    const scopes = consumed.scope;
+    const scopesList = scopes ? scopes.split(' ') : [];
+    const atJti = deps.random.token(16);
+    const accessToken = await signAccessToken(deps, client, { subject, iat, jti: atJti, scope: scopes, resource, x5t });
+    const body: Record<string, unknown> = {
+      access_token: accessToken, token_type: 'Bearer', expires_in: ACCESS_TOKEN_TTL_SECONDS,
+      ...(scopes !== '' ? { scope: scopes } : {}),
     };
-    body.id_token = await deps.signer.sign(idClaims, { alg: client.idTokenSignedResponseAlg ?? deps.signer.defaultAlg });
-  }
+    if (scopesList.includes('openid')) {
+      const idClaims: Record<string, unknown> = {
+        iss: deps.issuer, sub: subject, aud: client.clientId,
+        iat, exp: iat + ACCESS_TOKEN_TTL_SECONDS, jti: deps.random.token(16),
+      };
+      body.id_token = await deps.signer.sign(idClaims, { alg: client.idTokenSignedResponseAlg ?? clientFallbackAlg(client, deps.signer) });
+    }
 
-  if (client.grantTypes.includes('refresh_token') && scopesList.length > 0) {
-    const rtValue = deps.random.token(24);
-    const rtId = refreshTokenId(rtValue);
-    await deps.store.saveRefreshToken({
-      jti: rtId, clientId: client.clientId, subject, scope: scopes, expiresAt: iat + (deps.refreshTokenTtl ?? 86_400),
-      family: grant, parentJti: null, revokedByReplayAt: null, revokedAt: null, resource: resource ?? null,
+    const grant = deps.random.token(24);
+    await tx.saveAccessToken({
+      jti: atJti, clientId: client.clientId, subject, scope: scopes,
+      expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null, grant,
     });
-    body.refresh_token = rtValue;
-  }
-
-  return body;
+    if (client.grantTypes.includes('refresh_token') && scopesList.length > 0) {
+      const rtValue = deps.random.token(24);
+      await tx.saveRefreshToken({
+        jti: refreshTokenId(rtValue), clientId: client.clientId, subject, scope: scopes, expiresAt: iat + (deps.refreshTokenTtl ?? 86_400),
+        family: grant, parentJti: null, revokedByReplayAt: null, revokedAt: null, resource: resource ?? null,
+      });
+      body.refresh_token = rtValue;
+    }
+    return body;
+  });
 }
 
 export function registerOAuthRoutes(
@@ -784,23 +786,24 @@ export function registerOAuthRoutes(
 
     // jti replay: (issuer, jti) accepted once within the assertion's lifetime.
     const replayKey = `${JWT_BEARER_JTI_PREFIX}${createHash('sha256').update(JSON.stringify([trusted.issuer, jti])).digest('base64url')}`;
-    if (!await deps.store.consumeDpopJti(replayKey, exp, now)) throw invalid;
-
-    const iat = deps.clock.now();
-    const atJti = deps.random.token(16);
-    const accessToken = await signAccessToken(deps, client, { subject, iat, jti: atJti, scope, jkt, resource, x5t });
-
-    await deps.store.saveAccessToken({
-      jti: atJti, clientId: client.clientId, subject, scope,
-      expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null, grant: atJti,
+    // Reject replays before signing, but only commit the replay marker if
+    // signing and storing the access token both succeed.
+    return deps.store.transaction(async (tx) => {
+      const iat = deps.clock.now();
+      if (exp <= iat || !await tx.consumeDpopJti(replayKey, exp, iat)) throw invalid;
+      const atJti = deps.random.token(16);
+      const accessToken = await signAccessToken(deps, client, { subject, iat, jti: atJti, scope, jkt, resource, x5t });
+      await tx.saveAccessToken({
+        jti: atJti, clientId: client.clientId, subject, scope,
+        expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null, grant: atJti,
+      });
+      return {
+        access_token: accessToken,
+        token_type: jkt ? 'DPoP' : 'Bearer',
+        expires_in: ACCESS_TOKEN_TTL_SECONDS,
+        ...(scope ? { scope } : {}),
+      };
     });
-
-    return {
-      access_token: accessToken,
-      token_type: jkt ? 'DPoP' : 'Bearer',
-      expires_in: ACCESS_TOKEN_TTL_SECONDS,
-      ...(scope ? { scope } : {}),
-    };
   };
 
   app.get('/oauth/authorize', { config: { rateLimit: AUTHORIZE_RATE_LIMIT } }, async (req, reply) => {
@@ -997,6 +1000,22 @@ export function registerOAuthRoutes(
     });
   }
 
+  type GrantOutcome = { error: OAuthError } | { body: Record<string, unknown>; sid: string | null | undefined };
+  const sendCommittedGrant = async (reply: FastifyReply, client: ClientRecord, outcome: GrantOutcome) => {
+    if ('error' in outcome) throw outcome.error;
+    // Participation is external to the store: never notify a client whose
+    // ID token failed to sign or whose issuance transaction rolled back.
+    if (outcome.sid) {
+      try {
+        await deps.sessionParticipation?.record(outcome.sid, client.clientId);
+      } catch {
+        // The grant already committed. A 500 would strand live tokens.
+        reply.log.warn('failed to record logout participation after token issuance');
+      }
+    }
+    return reply.header('pragma', 'no-cache').send(outcome.body);
+  };
+
   app.post('/oauth/token', { config: { rateLimit: routeLimits.token.rateLimit } }, async (req, reply) => {
     const form = req.body;
     if (!(form instanceof URLSearchParams)) {
@@ -1024,7 +1043,7 @@ export function registerOAuthRoutes(
       // Consumption, validation and issuance share one transaction so a concurrent replay
       // (which revokes the grant) is ordered either before the code is spent or after every
       // descendant token exists. Validation failures after consumption still burn the code.
-      const outcome = await deps.store.transaction(async (tx): Promise<{ error: OAuthError } | { body: Record<string, unknown> }> => {
+      const outcome = await deps.store.transaction(async (tx): Promise<GrantOutcome> => {
         const record = await tx.consumeAuthorizationCode(sha256Hex(code), deps.clock.now());
         if (!record) {
           // A code that cannot be redeemed again also withdraws whatever its earlier redemption issued.
@@ -1080,11 +1099,8 @@ export function registerOAuthRoutes(
           };
           if (record.nonce) idClaims.nonce = record.nonce;
           if (record.authTime !== null) idClaims.auth_time = record.authTime;
-          if (record.sid) {
-            idClaims.sid = record.sid;
-            await deps.sessionParticipation?.record(record.sid, client.clientId);
-          }
-          body.id_token = await deps.signer.sign(idClaims, { alg: client.idTokenSignedResponseAlg ?? deps.signer.defaultAlg });
+          if (record.sid) idClaims.sid = record.sid;
+          body.id_token = await deps.signer.sign(idClaims, { alg: client.idTokenSignedResponseAlg ?? clientFallbackAlg(client, deps.signer) });
         }
 
         // Refresh token
@@ -1101,10 +1117,9 @@ export function registerOAuthRoutes(
           });
           body.refresh_token = rtValue;
         }
-        return { body };
+        return { body, sid: includesOpenid ? record.sid : null };
       });
-      if ('error' in outcome) throw outcome.error;
-      return reply.header('pragma', 'no-cache').send(outcome.body);
+      return sendCommittedGrant(reply, client, outcome);
     }
 
     // -- client_credentials --
@@ -1172,7 +1187,7 @@ export function registerOAuthRoutes(
 
       // Rotation (consume + new tokens) is one transaction, so a concurrent replay's grant
       // revocation is ordered before the token is spent or after its successors exist.
-      const outcome = await deps.store.transaction(async (tx): Promise<{ error: OAuthError } | { body: Record<string, unknown> }> => {
+      const outcome = await deps.store.transaction(async (tx): Promise<GrantOutcome> => {
         const consumed = await tx.consumeRefreshToken(presentedId, deps.clock.now());
         if (!consumed) {
           // The token passed the lookup but could not be consumed: another request already used it.
@@ -1245,16 +1260,12 @@ export function registerOAuthRoutes(
             iss: deps.issuer, sub: consumed.subject, aud: client.clientId,
             iat, exp: iat + ACCESS_TOKEN_TTL_SECONDS, jti: deps.random.token(16),
           };
-          if (consumed.sid) {
-            idClaims.sid = consumed.sid;
-            await deps.sessionParticipation?.record(consumed.sid, client.clientId);
-          }
-          body.id_token = await deps.signer.sign(idClaims, { alg: client.idTokenSignedResponseAlg ?? deps.signer.defaultAlg });
+          if (consumed.sid) idClaims.sid = consumed.sid;
+          body.id_token = await deps.signer.sign(idClaims, { alg: client.idTokenSignedResponseAlg ?? clientFallbackAlg(client, deps.signer) });
         }
-        return { body };
+        return { body, sid: includesOpenid ? consumed.sid : null };
       });
-      if ('error' in outcome) throw outcome.error;
-      return reply.header('pragma', 'no-cache').send(outcome.body);
+      return sendCommittedGrant(reply, client, outcome);
     }
 
     // -- device_code (RFC 8628 §3.4) --
@@ -1366,10 +1377,8 @@ export function registerOAuthRoutes(
     req: FastifyRequest, reply: FastifyReply, caller: ClientRecord, result: Record<string, unknown>,
   ) => {
     if (!wantsIntrospectionJwt(req)) return result;
-    // D-TALG-5 (owner-approved): an omitted client metadata pin means the server
-    // default alg. RFC 9701 §6's RS256 omitted-metadata default is deliberately
-    // not used; ticket 6 (D-TALG-6) tracks the interoperability deviation.
-    const alg = caller.introspectionSignedResponseAlg ?? deps.signer.defaultAlg;
+    // D-TALG-5: use the caller's fallback rather than assuming RS256 (RFC 9701 §6).
+    const alg = caller.introspectionSignedResponseAlg ?? clientFallbackAlg(caller, deps.signer);
     const jws = await deps.signer.sign({
       iss: deps.issuer,
       aud: caller.clientId,

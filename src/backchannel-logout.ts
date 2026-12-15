@@ -1,7 +1,7 @@
 /**
  * OIDC Back-Channel Logout 1.0 delivery (T-LOGOUT ticket 4).
  *
- * Tokens are signed with the server's own ES256 signer and carry the explicit
+ * Tokens are signed with the RP's fallback algorithm and carry the explicit
  * `typ: logout+jwt` (design D1), so RPs verify them against `jwks_uri`. Delivery
  * is best-effort: a failing, slow or unsafe receiver is logged/metric-counted
  * and never changes the RP-initiated logout response (design D6).
@@ -11,6 +11,7 @@
  */
 import { LOOPBACK_HOSTS } from './redirect-uri.js';
 import { assertPublicHost } from './net-guard.js';
+import { clientFallbackAlg } from './oauth.js';
 import type { Clock, Random, Signer, Store } from './ports.js';
 import type { LogoutContext } from './session.js';
 
@@ -35,6 +36,7 @@ export interface LogoutTokenDeps {
 export interface LogoutTokenInput {
   /** The RP's `client_id`, used as the token's single `aud`. */
   audience: string;
+  alg?: string | undefined;
   sub?: string | null;
   sid?: string | null;
 }
@@ -64,7 +66,7 @@ export async function buildLogoutToken(
   if (claims.sub === undefined && claims.sid === undefined) {
     throw new Error('cannot build a logout token without sub or sid');
   }
-  return deps.signer.sign(claims, { typ: LOGOUT_TOKEN_TYP });
+  return deps.signer.sign(claims, { typ: LOGOUT_TOKEN_TYP, ...(input.alg === undefined ? {} : { alg: input.alg }) });
 }
 
 /**
@@ -142,6 +144,7 @@ export function createBackchannelLogoutHandler(deps: BackchannelLogoutDeps) {
         if (!client?.enabled || !client.backchannelLogoutUri) return;
         const token = await buildLogoutToken(deps, {
           audience: clientId, sub: ctx.sub, sid: ctx.sid,
+          alg: clientFallbackAlg(client, deps.signer),
         });
         await send(client.backchannelLogoutUri, token);
       } catch (error) {

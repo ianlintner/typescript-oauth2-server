@@ -182,16 +182,18 @@ for (const [name, make] of factories) {
     try {
       await a.saveClient({
         clientId: id, clientSecretHash: null, redirectUris: ['https://client.example/cb'], grantTypes: [], scopes: ['openid'], enabled: true,
-        idTokenSignedResponseAlg: 'ES384', introspectionSignedResponseAlg: 'PS256',
+        defaultSigningAlg: 'ML-DSA-65', idTokenSignedResponseAlg: 'ES384', introspectionSignedResponseAlg: 'PS256',
       });
       const stored = await a.getClient(id);
       assert.equal(stored?.idTokenSignedResponseAlg, 'ES384');
       assert.equal(stored?.introspectionSignedResponseAlg, 'PS256');
+      assert.equal(stored?.defaultSigningAlg, 'ML-DSA-65');
       // A partial update clears an absent field instead of leaving a stale pin.
       await a.saveClient({ clientId: id, clientSecretHash: null, redirectUris: [], grantTypes: [], scopes: [], enabled: true });
       const updated = await a.getClient(id);
       assert.equal(updated?.idTokenSignedResponseAlg, undefined);
       assert.equal(updated?.introspectionSignedResponseAlg, undefined);
+      assert.equal(updated?.defaultSigningAlg, undefined);
     } finally { await a.close(); }
   });
   test(`${name}: OIDC logout client registration metadata survives save/load and update`, async () => {

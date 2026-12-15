@@ -1,6 +1,6 @@
 import { verifyOwnJwt } from './own-jwt.js';
 import { OAuthError } from './errors.js';
-import { ACCESS_TOKEN_TYP } from './oauth.js';
+import { ACCESS_TOKEN_TYP, clientFallbackAlg } from './oauth.js';
 import type { ClientRecord } from './ports.js';
 import type { OAuthDeps } from './oauth.js';
 
@@ -263,7 +263,7 @@ export async function tokenExchangeGrant(
   if (presentedJkt || presentedX5t) claims.cnf = { ...(presentedJkt ? { jkt: presentedJkt } : {}), ...(presentedX5t ? { 'x5t#S256': presentedX5t } : {}) };
   const issuedAct = actClaim(act);
   if (issuedAct) claims.act = issuedAct;
-  const accessToken = await deps.signer.sign(claims, { typ: ACCESS_TOKEN_TYP });
+  const accessToken = await deps.signer.sign(claims, { typ: ACCESS_TOKEN_TYP, alg: clientFallbackAlg(client, deps.signer) });
   await deps.store.saveAccessToken({
     jti, clientId: client.clientId, subject: subject.sub, scope: scope.join(' '),
     expiresAt: exp, revokedAt: null, tokenHash: null, grant: subject.grant,
