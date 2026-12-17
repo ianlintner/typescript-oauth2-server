@@ -1,7 +1,6 @@
 // Regression tests for conformance.yaml: the owner-approved temporary RFC 8705
 // deviations must stay narrowly scoped to the four promoted mTLS scenarios,
-// the hardening claim must declare no MUST deviation, and the required
-// conformance job must gate the hardening profile.
+// and CI must gate the hardening and resource profiles without deviations.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -39,7 +38,16 @@ test('manifest claims hardening with no MUST deviations', () => {
   );
 });
 
-test('required conformance job gates the hardening profile', () => {
+test('manifest claims resource without deviations', () => {
+  const m = manifest();
+  assert.ok(m.profiles.includes('resource'), 'resource must be a claimed profile');
+  assert.ok(
+    m.deviations.every((d) => d.profile !== undefined && d.profile !== 'resource'),
+    'no scoped or global deviation may apply to resource',
+  );
+});
+
+function conformanceSteps() {
   const workflow = parseYaml(readFileSync(path.join(repo, '.github/workflows/ci.yml'), 'utf8')) as {
     jobs: {
       conformance: {
@@ -57,8 +65,11 @@ test('required conformance job gates the hardening profile', () => {
   const job = workflow.jobs.conformance;
   assert.ok(job, 'conformance job must exist');
   assert.equal(job.name, 'Conformance (oauth2-conformance core)');
+  return job.steps;
+}
 
-  const step = job.steps.find(
+test('required conformance job gates the hardening profile', () => {
+  const step = conformanceSteps().find(
     (s) => s.name === 'Run the hardening profile against the TypeScript server',
   );
   assert.ok(step, 'hardening step must exist in the conformance job');
@@ -94,6 +105,19 @@ test('required conformance job gates the hardening profile', () => {
     runLines.includes('node scripts/check-conformance-report.mjs conformance.yaml build/conformance-report-hardening.json'),
     'hardening step must gate the hardening report through the deviation ratchet',
   );
+});
+
+test('required conformance job gates the resource profile', () => {
+  const step = conformanceSteps().find(
+    (s) => s.name === 'Run the resource profile against the TypeScript server',
+  );
+  assert.ok(step, 'resource step must exist in the conformance job');
+  assert.equal(step.if, undefined, 'resource step must be unconditional');
+  assert.equal(step['continue-on-error'], undefined, 'resource step must be blocking');
+  assert.deepEqual(step.run?.trim().split('\n'), [
+    'CONFORMANCE_PROFILE=resource scripts/conformance-run.sh build/conformance-report-resource.json .contract',
+    'node scripts/check-conformance-report.mjs conformance.yaml build/conformance-report-resource.json',
+  ]);
 });
 
 test('only the four owner-approved mTLS deviations are declared, scoped to sender-constrained', () => {

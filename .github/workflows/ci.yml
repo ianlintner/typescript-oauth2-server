@@ -111,6 +111,11 @@ jobs:
           CONFORMANCE_PROFILE=hardening scripts/conformance-run.sh build/conformance-report-hardening.json .contract
           node scripts/check-conformance-report.mjs conformance.yaml build/conformance-report-hardening.json
 
+      - name: Run the resource profile against the TypeScript server
+        run: |
+          CONFORMANCE_PROFILE=resource scripts/conformance-run.sh build/conformance-report-resource.json .contract
+          node scripts/check-conformance-report.mjs conformance.yaml build/conformance-report-resource.json
+
       # Drafts-only evidence (D-TALG-7): alg-agility has no stable scenarios
       # contract-side, so it is deliberately not in conformance.yaml `profiles:`.
       # The check fails an empty run, so at least one draft must actually pass.

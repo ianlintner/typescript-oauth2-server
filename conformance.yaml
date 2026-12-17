@@ -11,7 +11,7 @@
 # failing must be removed.
 implementation: ts-oauth2-server
 contract: 4b1a34f275d768922e83772377b510d567cb264b
-profiles: [core, token-lifecycle, oidc-basic, extended-grants, sender-constrained, operations, hardening]
+profiles: [core, token-lifecycle, oidc-basic, extended-grants, sender-constrained, operations, hardening, resource]
 endpoint: http://localhost:8080
 # Deferred draft scenarios (persistence, contract-side — NOT deviations):
 #   operations.persistence.refresh-rotation-across-replicas
