@@ -51,15 +51,28 @@ export function protectedResourceMetadata(issuer: string, mtls?: MtlsConfig): Re
 
 /**
  * RFC 6750 §3 / §3.1 Bearer challenge and RFC 9449 §7 DPoP challenge.
- * `issuer` is accepted for signature stability but the RFC 9728 §5.1
- * `resource_metadata` parameter is deliberately NOT emitted: it is a MAY-level
- * advertisement that the stable RFC 6750 exact-match scenarios
- * (`RFC6750-3-missing-token-challenge`, `RFC6750-3.1-invalid-token-error-attribute`)
- * forbid on `/oauth/userinfo` (they pin the challenge to exactly `Bearer` /
- * `Bearer error="invalid_token"`). Emitting it regresses the token-lifecycle
- * and oidc-basic profiles; the RFC 9728 §5.1 defer is owned by the R-10 epic.
+ *
+ * The RFC 9728 §5.1 `resource_metadata` parameter is deliberately NOT emitted
+ * on any scheme. It is a MAY-level advertisement (RFC 9728 §5), whereas the
+ * RFC 6750 §3 challenge-scheme-bearer contract MUSTs pin the `/oauth/userinfo`
+ * Bearer challenge to the exact `Bearer` / `Bearer error="invalid_token"`
+ * strings and RFC 9449 §7 pins the DPoP challenge shape. The contract itself
+ * keeps `resource.metadata.www-authenticate-resource-metadata` as a
+ * `reference-deviation` (deferred; the Rust reference also does not emit it).
+ *
+ * `algs` is DPoP-only: RFC 9449 §7 requires a proof-rejection challenge to
+ * advertise the acceptable signing algorithms (`algs="... space-separated"`).
+ * It is ignored for the Bearer scheme.
  */
-export function formatWwwAuthenticate(scheme: 'Bearer' | 'DPoP', _issuer: string, error?: string): string {
-  if (scheme === 'DPoP') return error ? `DPoP error="${error}"` : 'DPoP';
+export function formatWwwAuthenticate(
+  scheme: 'Bearer' | 'DPoP',
+  _issuer: string,
+  error?: string,
+  algs?: readonly string[],
+): string {
+  if (scheme === 'DPoP') {
+    if (error === undefined) return 'DPoP';
+    return algs !== undefined ? `DPoP error="${error}", algs="${algs.join(' ')}"` : `DPoP error="${error}"`;
+  }
   return error ? `Bearer error="${error}"` : 'Bearer';
 }

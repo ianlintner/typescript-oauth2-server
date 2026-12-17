@@ -116,6 +116,10 @@ test('formatWwwAuthenticate helper preserves the documented shapes', () => {
   assert.equal(formatWwwAuthenticate('Bearer', ISSUER, 'invalid_token'), 'Bearer error="invalid_token"');
   assert.equal(formatWwwAuthenticate('DPoP', ISSUER), 'DPoP');
   assert.equal(formatWwwAuthenticate('DPoP', ISSUER, 'invalid_token'), 'DPoP error="invalid_token"');
+  assert.equal(formatWwwAuthenticate('DPoP', ISSUER, 'invalid_dpop_proof', ['ES256', 'ES384']), 'DPoP error="invalid_dpop_proof", algs="ES256 ES384"');
+  // Never add resource_metadata, and `algs` is DPoP-only.
+  assert.equal(formatWwwAuthenticate('Bearer', ISSUER, 'invalid_token'), 'Bearer error="invalid_token"');
+  assert.doesNotMatch(formatWwwAuthenticate('DPoP', ISSUER, 'invalid_token'), /resource_metadata/);
 });
 
 test('acr_values_supported is published by both discovery documents and validated at startup', async () => {

@@ -1565,12 +1565,12 @@ export function registerOAuthRoutes(
       try {
         const { jkt } = await validateDpopProof(deps, req.headers.dpop, { method: 'GET', url: `${deps.issuer}/oauth/userinfo`, accessToken: token });
         if (jkt !== bound) {
-          return reply.status(401).header('www-authenticate', 'DPoP error="invalid_token"').send({ error: 'invalid_token' });
+          return reply.status(401).header('www-authenticate', formatWwwAuthenticate('DPoP', deps.issuer, 'invalid_token')).send({ error: 'invalid_token' });
         }
       } catch (err) {
         if (!(err instanceof OAuthError) || (err.code !== 'invalid_dpop_proof' && err.code !== 'use_dpop_nonce')) throw err;
         if (err.dpopNonce !== undefined) reply.header('dpop-nonce', err.dpopNonce);
-        return reply.status(401).header('www-authenticate', `DPoP error="${err.code}", algs="${DPOP_SIGNING_ALGS.join(' ')}"`)
+        return reply.status(401).header('www-authenticate', formatWwwAuthenticate('DPoP', deps.issuer, err.code, DPOP_SIGNING_ALGS))
           .send({ error: err.code, ...(err.description ? { error_description: err.description } : {}) });
       }
     }
