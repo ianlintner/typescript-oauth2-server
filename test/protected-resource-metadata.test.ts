@@ -7,6 +7,7 @@ import { SqliteStore } from '../src/sqlite-store.js';
 import { Metrics } from '../src/metrics.js';
 import { buildServer } from '../src/server.js';
 import { cryptoRandom } from '../src/runtime.js';
+import { hashClientSecret } from '../src/client-auth.js';
 import { DPOP_SIGNING_ALGS } from '../src/dpop.js';
 import { formatWwwAuthenticate, parseAcrValuesSupported } from '../src/protected-resource.js';
 
@@ -15,7 +16,7 @@ const RESOURCE_URL = '/.well-known/oauth-protected-resource';
 const FORBIDDEN = /[Ss]ecret|[Pp]rivate_|[Pp]assword|^d$|^k$/;
 const JWK_PRIVATE = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k'];
 
-async function setup(opts: { mtls?: boolean; acrValuesSupported?: readonly string[]; metrics?: boolean; protectedResources?: readonly { resource: string; scopesSupported?: readonly string[] }[] } = {}) {
+async function setup(opts: { mtls?: boolean; acrValuesSupported?: readonly string[]; metrics?: boolean; protectedResources?: readonly { resource: string; scopesSupported?: readonly string[]; allowedClients?: readonly string[] }[] } = {}) {
   const { privateKey } = await generateKeyPair('ES256', { extractable: true });
   const signer = await createJoseSigner(await exportPKCS8(privateKey), 'k1');
   const store = new SqliteStore(':memory:');
@@ -224,5 +225,37 @@ test('RFC 9728 §3.1 unknown, empty, encoded and traversal paths return a regist
   });
   await withServer({ protectedResources: [] }, async ({ server }) => {
     expectNotFound(await server.inject(`${RESOURCE_URL}/resource1`));
+  });
+});
+
+test('seeded allowed_clients gates registered RFC 8707 resources; unregistered stay open (B2)', async () => {
+  await withServer({ protectedResources: [
+    { resource: 'https://resource.example.com/resource1', scopesSupported: ['read'], allowedClients: ['allowed'] },
+    { resource: 'https://resource.example.com/nobody', allowedClients: [] },
+  ] }, async ({ server, store }) => {
+    for (const clientId of ['allowed', 'denied']) {
+      await store.saveClient({
+        clientId, clientSecretHash: await hashClientSecret('secret'), redirectUris: [],
+        grantTypes: ['client_credentials'], scopes: ['read'], enabled: true,
+      });
+    }
+    const token = async (clientId: string, resource: string) => server.inject({
+      method: 'POST', url: '/oauth/token',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: new URLSearchParams({ grant_type: 'client_credentials', client_id: clientId, client_secret: 'secret', resource }).toString(),
+    });
+    // Registered resource: only the seeded client gets a token (and an empty allow-list admits nobody).
+    assert.equal((await token('allowed', 'https://resource.example.com/resource1')).statusCode, 200);
+    const denied = await token('denied', 'https://resource.example.com/resource1');
+    assert.equal(denied.statusCode, 400);
+    assert.equal(denied.json().error, 'invalid_target');
+    for (const clientId of ['allowed', 'denied']) {
+      const empty = await token(clientId, 'https://resource.example.com/nobody');
+      assert.equal(empty.statusCode, 400);
+      assert.equal(empty.json().error, 'invalid_target');
+    }
+    // B2: no global registry allow-list — unregistered RFC 8707 resources keep the open-URI default.
+    const outside = await token('denied', 'https://api.example.com/');
+    assert.equal(outside.statusCode, 200);
   });
 });

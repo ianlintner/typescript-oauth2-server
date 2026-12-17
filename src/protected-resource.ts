@@ -9,6 +9,8 @@ import type { MtlsConfig } from './mtls.js';
 export interface ProtectedResourceConfig {
   readonly resource: string;
   readonly scopesSupported?: readonly string[] | undefined;
+  /** Seeded RFC 8707 client allow-list (contract §2b). `undefined` = open; `[]` admits nobody. */
+  readonly allowedClients?: readonly string[] | undefined;
 }
 
 /** Exact path-insertion key: the URL pathname after its leading slash, literally. */
