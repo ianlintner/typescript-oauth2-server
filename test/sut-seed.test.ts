@@ -321,6 +321,8 @@ test('protected_resources rejects malformed arrays, resources, scopes and client
   rejectsResource((pr) => { pr.resource = 'https://resource.example.com/r#f'; }, /fragment/);
   rejectsResource((pr) => { pr.resource = 'ftp://resource.example.com/r'; }, /http\(s\)/);
   rejectsResource((pr) => { pr.resource = 'not a url'; }, /valid URL/);
+  rejectsResource((pr) => { pr.resource = 'https://user:pass@resource.example.com/r'; }, /path/);
+  rejectsResource((pr) => { pr.resource = 'https://user@resource.example.com/r'; }, /path/);
   rejectsResource((pr) => { pr.resource = 'https://resource.example.com/a/../b'; }, /dot or empty segments/);
   rejectsResource((pr) => { pr.resource = 'https://resource.example.com/a//b'; }, /dot or empty segments/);
   rejectsResource((pr) => { pr.resource = 'https://resource.example.com/a/./b'; }, /dot or empty segments/);
