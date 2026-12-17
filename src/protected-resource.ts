@@ -5,6 +5,26 @@
 import { DPOP_SIGNING_ALGS } from './dpop.js';
 import type { MtlsConfig } from './mtls.js';
 
+/** A seeded RFC 9728 §3.1 resource advertised at the path-inserted well-known URL. */
+export interface ProtectedResourceConfig {
+  readonly resource: string;
+  readonly scopesSupported?: readonly string[] | undefined;
+}
+
+/** Exact path-insertion key: the URL pathname after its leading slash, literally. */
+export function protectedResourcePathKey(resource: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(resource);
+  } catch {
+    return null;
+  }
+  if (!/^https?:\/\//.test(resource) || url.hash !== '' || url.search !== '' || url.pathname === '/' || url.pathname === '') return null;
+  const path = url.pathname.slice(1);
+  if (path.split('/').some((s) => s === '' || s === '.' || s === '..' || /%2e|%2f|%5c/i.test(s))) return null;
+  return path;
+}
+
 export const DEFAULT_ACR_VALUES_SUPPORTED = ['urn:example:acr:basic', 'urn:mace:incommon:iap:silver'] as const;
 
 const FORBIDDEN = /[Ss]ecret|[Pp]rivate_|[Pp]assword|^d$|^k$/;
@@ -43,6 +63,18 @@ export function protectedResourceMetadata(issuer: string, mtls?: MtlsConfig): Re
     scopes_supported: ['openid', 'profile', 'email'],
     dpop_signing_alg_values_supported: [...DPOP_SIGNING_ALGS],
     ...(mtls ? { tls_client_certificate_bound_access_tokens: true } : {}),
+  };
+  const leaked = Object.keys(metadata).filter((key) => FORBIDDEN.test(key));
+  if (leaked.length > 0) throw new Error(`protected resource metadata contains a forbidden key: ${leaked.join(', ')}`);
+  return metadata;
+}
+
+/** RFC 9728 §3.1 metadata for one seeded resource, pinned to configured values only. */
+export function protectedResourceMetadataFor(config: ProtectedResourceConfig, issuer: string, mtls?: MtlsConfig): Record<string, unknown> {
+  const metadata: Record<string, unknown> = {
+    ...protectedResourceMetadata(issuer, mtls),
+    resource: config.resource,
+    scopes_supported: config.scopesSupported ? [...config.scopesSupported] : ['openid', 'profile', 'email'],
   };
   const leaked = Object.keys(metadata).filter((key) => FORBIDDEN.test(key));
   if (leaked.length > 0) throw new Error(`protected resource metadata contains a forbidden key: ${leaked.join(', ')}`);

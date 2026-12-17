@@ -6,7 +6,7 @@ export const ROUTES: Record<string, string> = {
   '/health': 'health', '/ready': 'ready', '/events/health': 'events', '/metrics': 'metrics',
   '/auth/login/:provider': 'social-login', '/auth/callback/:provider': 'social-login',
   '/.well-known/jwks.json': 'discovery', '/.well-known/oauth-authorization-server': 'discovery',
-  '/.well-known/oauth-protected-resource': 'discovery',
+  '/.well-known/oauth-protected-resource': 'discovery', '/.well-known/oauth-protected-resource/*': 'discovery',
   '/.well-known/openid-configuration': 'discovery',
 };
 const BUCKETS = [0.01, 0.05, 0.1, 0.5, 1, 5];

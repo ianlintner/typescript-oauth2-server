@@ -287,3 +287,49 @@ test('seed rejects malformed logout URIs, session flags and post-logout redirect
   rejectsLogout({ post_logout_redirect_uris: 'https://a.example/out' }, /array/);
   rejectsLogout({ post_logout_redirect_uris: ['https://a.example/out#f'] }, /fragment/);
 });
+
+const protectedResource = { resource: 'https://resource.example.com/resource1', scopes_supported: ['read'], allowed_clients: ['c'] };
+
+function rejectsResource(mutate: (pr: Record<string, unknown>) => void, needle: RegExp) {
+  const pr = structuredClone(protectedResource) as Record<string, unknown>;
+  mutate(pr);
+  rejects((s) => { s.protected_resources = [pr]; }, needle);
+}
+
+test('protected_resources defaults to empty and valid entries parse into Seed', () => {
+  assert.deepEqual(parseSeed(JSON.stringify(minimal)).protectedResources, []);
+  const seed = parseSeed(JSON.stringify({ ...structuredClone(minimal), protected_resources: [
+    protectedResource,
+    { resource: 'https://resource.example.com/api/v2', scopes: ['read', 'write'], allowed_clients: [] },
+    { resource: 'https://resource.example.com/plain' },
+  ] }));
+  assert.deepEqual(seed.protectedResources, [
+    { resource: protectedResource.resource, scopesSupported: ['read'], allowedClients: ['c'] },
+    { resource: 'https://resource.example.com/api/v2', scopesSupported: ['read', 'write'], allowedClients: [] },
+    { resource: 'https://resource.example.com/plain' },
+  ]);
+});
+
+test('protected_resources rejects malformed arrays, resources, scopes and clients', () => {
+  rejects((s) => { s.protected_resources = {}; }, /protected_resources.*array/);
+  rejects((s) => { s.protected_resources = [null]; }, /object/);
+  rejectsResource((pr) => { delete pr.resource; }, /resource/);
+  rejectsResource((pr) => { pr.resource = 'https://resource.example.com/'; }, /path/);
+  rejectsResource((pr) => { pr.resource = 'https://resource.example.com/r?x=1'; }, /query/);
+  rejectsResource((pr) => { pr.resource = 'https://resource.example.com/r#f'; }, /fragment/);
+  rejectsResource((pr) => { pr.resource = 'ftp://resource.example.com/r'; }, /http\(s\)/);
+  rejectsResource((pr) => { pr.resource = 'not a url'; }, /valid URL/);
+  rejectsResource((pr) => { pr.resource = 'https://resource.example.com/a/../b'; }, /dot or empty segments/);
+  rejectsResource((pr) => { pr.resource = 'https://resource.example.com/a//b'; }, /dot or empty segments/);
+  rejectsResource((pr) => { pr.resource = 'https://resource.example.com/a/./b'; }, /dot or empty segments/);
+  rejectsResource((pr) => { pr.nope = 1; }, /unknown property "nope"/);
+  rejectsResource((pr) => { pr.scopes_supported = []; }, /nonempty/);
+  rejectsResource((pr) => { pr.scopes_supported = ['a b']; }, /invalid scopes_supported entry/);
+  rejectsResource((pr) => { pr.scopes_supported = ['a', 'a']; }, /invalid scopes_supported entry/);
+  rejectsResource((pr) => { pr.scopes_supported = [1]; }, /strings/);
+  rejectsResource((pr) => { pr.allowed_clients = ['ghost']; }, /unknown client/);
+  rejectsResource((pr) => { pr.allowed_clients = ['c', 'c']; }, /invalid allowed_clients entry/);
+  rejectsResource((pr) => { pr.allowed_clients = ['a b']; }, /invalid allowed_clients entry/);
+  rejects((s) => { s.protected_resources = [structuredClone(protectedResource), structuredClone(protectedResource)]; }, /duplicate protected resource/);
+  rejects((s) => { s.protected_resources = [structuredClone(protectedResource), { resource: 'https://other.example.com/resource1' }]; }, /duplicate protected resource path/);
+});

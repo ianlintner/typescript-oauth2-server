@@ -16,7 +16,7 @@ import type { LogoutContext, SessionParticipation } from './session.js';
 import { TOKEN_EXCHANGE_GRANT_TYPE, tokenExchangeGrant } from './token-exchange.js';
 import type { ClientRecord, Clock, Jwks, Random, Signer, Store, TrustedIssuerRecord } from './ports.js';
 import { failureKey, resolveThrottle, tooManyRequests, type ThrottleConfig } from './throttle.js';
-import { formatWwwAuthenticate, parseAcrValuesSupported, protectedResourceMetadata } from './protected-resource.js';
+import { formatWwwAuthenticate, parseAcrValuesSupported, protectedResourceMetadata, protectedResourceMetadataFor, protectedResourcePathKey, type ProtectedResourceConfig } from './protected-resource.js';
 import { audienceFor, checkResources, extractResources, isSubset, normalizeStoredResources } from './resource-indicator.js';
 
 export const CODE_TTL_SECONDS = 60;
@@ -98,6 +98,8 @@ export interface OAuthDeps {
   refreshTokenTtl?: number | undefined;
   /** RFC 8705 trusted-proxy mTLS ingress; absent disables mTLS client auth and bound tokens. */
   mtls?: MtlsConfig | undefined;
+  /** RFC 9728 §3.1 path-insertion registry; absent outside conformance mode. */
+  protectedResources?: readonly ProtectedResourceConfig[] | undefined;
   /** Invalid-client rate limit; defaults to DEFAULT_CLIENT_AUTH_LIMIT. */
   clientAuthLimit?: { maxFailures: number; windowSeconds: number } | undefined;
   /**
@@ -633,6 +635,12 @@ export function registerOAuthRoutes(
 ): void {
   const acrValues = parseAcrValuesSupported(deps.acrValuesSupported);
   const refreshTtl = deps.refreshTokenTtl ?? DEFAULT_REFRESH_TOKEN_TTL_SECONDS;
+  // RFC 9728 §3.1: exact literal path-insertion keys only; never fuzzy-match.
+  const protectedByPath = new Map<string, ProtectedResourceConfig>();
+  for (const pr of deps.protectedResources ?? []) {
+    const key = protectedResourcePathKey(pr.resource);
+    if (key !== null && !protectedByPath.has(key)) protectedByPath.set(key, pr);
+  }
   // Per-source bounds are declared inline on the routed endpoints so static analysis can see them;
   // the @fastify/rate-limit plugin enforces them. `bounded: false` maps to an effectively unlimited max.
   const bounded = routeLimits.bounded === false
@@ -1564,6 +1572,27 @@ export function registerOAuthRoutes(
       .header('content-type', 'application/json; charset=utf-8')
       .header('cache-control', 'public, max-age=3600')
       .send(protectedResourceMetadata(deps.issuer, deps.mtls));
+  });
+
+  app.get('/.well-known/oauth-protected-resource/*', async (req, reply) => {
+    const notFound = () => reply
+      .status(404)
+      .header('content-type', 'application/json; charset=utf-8')
+      .header('cache-control', 'no-store')
+      .send({ error: 'not_found' });
+    // Inspect the raw path: Fastify decodes params, which would let an encoded
+    // dot/slash alias a registered path. The route itself stays registered even
+    // with an empty registry so discovery never falls through to a HTML 404.
+    const rawPath = req.raw.url?.split('?')[0] ?? '';
+    const prefix = '/.well-known/oauth-protected-resource/';
+    const suffix = rawPath.startsWith(prefix) ? rawPath.slice(prefix.length) : '';
+    if (suffix === '' || /%2e|%2f|%5c/i.test(suffix) || suffix.split('/').some((s) => s === '..' || s === '.')) return notFound();
+    const config = protectedByPath.get(suffix);
+    if (!config) return notFound();
+    return reply
+      .header('content-type', 'application/json; charset=utf-8')
+      .header('cache-control', 'public, max-age=3600')
+      .send(protectedResourceMetadataFor(config, deps.issuer, deps.mtls));
   });
 
   app.get('/.well-known/oauth-authorization-server', async (_req, reply) => {
