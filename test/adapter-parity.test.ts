@@ -175,6 +175,45 @@ for (const [name, make] of factories) {
 }
 
 for (const [name, make] of factories) {
+  test(`${name}: RFC 8707 resource state round-trips across all adapter factories`, async () => {
+    const a = make();
+    await a.init();
+    const id = `resources-${crypto.randomUUID()}`;
+    try {
+      const base = { clientId: id, clientSecretHash: null, redirectUris: [], grantTypes: [], scopes: [], enabled: true };
+      await a.saveClient(base);
+      await a.saveClient({ ...base, clientId: `${id}-deny`, resources: [] });
+      await a.saveClient({ ...base, clientId: `${id}-open`, resources: undefined });
+      assert.deepEqual((await a.getClient(`${id}-deny`))?.resources, []);
+      assert.equal((await a.getClient(`${id}-open`))?.resources, undefined);
+
+      await a.saveAuthorizationCode({
+        codeHash: `${id}-code`, clientId: id, redirectUri: 'https://example.test/cb', subject: 'user',
+        scope: 'read', codeChallenge: 'challenge', expiresAt: 2000, consumedAt: null, nonce: null, authTime: null,
+        resources: ['https://a.example/', 'https://b.example/'],
+      });
+      assert.deepEqual((await a.consumeAuthorizationCode(`${id}-code`, 1000))?.resources,
+        ['https://a.example/', 'https://b.example/']);
+
+      const rt = {
+        jti: `${id}-rt`, clientId: id, subject: 'user', scope: 'read', expiresAt: 2000,
+        family: `${id}-family`, parentJti: null, revokedAt: null, revokedByReplayAt: null,
+        resources: ['https://a.example/', 'https://b.example/'], resource: 'https://a.example/',
+      };
+      await a.saveRefreshToken(rt);
+      assert.deepEqual((await a.getRefreshToken(rt.jti, 1000))?.resources, rt.resources);
+      assert.equal((await a.getRefreshToken(rt.jti, 1000))?.resource, rt.resource);
+
+      // Legacy scalar write normalizes to a one-element resources array on read.
+      await a.saveRefreshToken({ ...rt, jti: `${id}-legacy`, resources: undefined, resource: 'https://legacy.example/' });
+      assert.deepEqual((await a.getRefreshToken(`${id}-legacy`, 1000))?.resources, ['https://legacy.example/']);
+    } finally {
+      await a.close();
+    }
+  });
+}
+
+for (const [name, make] of factories) {
   test(`${name}: per-client signing algs round-trip on the client record`, async () => {
     const a = make();
     await a.init();

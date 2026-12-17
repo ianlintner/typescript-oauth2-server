@@ -554,4 +554,70 @@ test('discovery advertises the token-exchange grant', async () => {
   const res = await c.server.inject({ method: 'GET', url: '/.well-known/oauth-authorization-server' });
   assert.equal(res.statusCode, 200);
   assert.ok(res.json().grant_types_supported.includes(GT));
+  await c.server.close();
+  await c.store.close();
+});
+
+// ---- RFC 8707 repeated resource and audience targets (D-T11-1) ----
+
+function rawExchange(server: Awaited<ReturnType<typeof setup>>['server'], subjectToken: string, targets: Array<[string, string]>) {
+  const form = new URLSearchParams({
+    grant_type: GT, subject_token: subjectToken, subject_token_type: AT,
+  });
+  for (const [k, v] of targets) form.append(k, v);
+  return server.inject({
+    method: 'POST', url: '/oauth/token',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basic('a') },
+    payload: form.toString(),
+  });
+}
+
+test('token exchange narrows to repeated resources and deduplicates combined targets', async () => {
+  const c = await setup();
+  try {
+    const subject = await c.mint({ aud: ['https://a.example/', 'https://b.example/'] });
+    const ok = await rawExchange(c.server, subject, [
+      ['resource', 'https://a.example/'], ['resource', 'https://b.example/'], ['resource', 'https://a.example/'],
+    ]);
+    assert.equal(ok.statusCode, 200, ok.body);
+    assert.deepEqual(decodeJwt(ok.json().access_token).aud, ['https://a.example/', 'https://b.example/']);
+
+    const combined = await rawExchange(c.server, subject, [
+      ['resource', 'https://a.example/'], ['audience', 'https://b.example/'],
+    ]);
+    assert.equal(combined.statusCode, 200, combined.body);
+    assert.deepEqual(decodeJwt(combined.json().access_token).aud, ['https://a.example/', 'https://b.example/']);
+
+    const overlap = await rawExchange(c.server, subject, [
+      ['resource', 'https://a.example/'], ['audience', 'https://a.example/'],
+    ]);
+    assert.equal(overlap.statusCode, 200, overlap.body);
+    assert.equal(decodeJwt(overlap.json().access_token).aud, 'https://a.example/');
+
+    const outside = await rawExchange(c.server, subject, [['resource', 'https://c.example/']]);
+    assert.equal(outside.statusCode, 400);
+    assert.equal(outside.json().error, 'invalid_target');
+  } finally {
+    await c.server.close();
+    await c.store.close();
+  }
+});
+
+test('token exchange rejects an empty or whitespace audience with invalid_target', async () => {
+  const c = await setup();
+  try {
+    const subject = await c.mint({ aud: ['https://a.example/', 'https://b.example/'] });
+    for (const value of ['', '   ']) {
+      const res = await rawExchange(c.server, subject, [['resource', 'https://a.example/'], ['audience', value]]);
+      assert.equal(res.statusCode, 400, value);
+      assert.equal(res.json().error, 'invalid_target');
+    }
+    const many = await rawExchange(c.server, subject,
+      Array.from({ length: 17 }, (_, i) => ['resource', `https://api${i}.example/`] as [string, string]));
+    assert.equal(many.statusCode, 400);
+    assert.equal(many.json().error, 'invalid_target');
+  } finally {
+    await c.server.close();
+    await c.store.close();
+  }
 });

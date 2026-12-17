@@ -255,3 +255,31 @@ test('a stale init lock is reclaimed within the deadline', async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('resource indicators round-trip: [] vs undefined, code/refresh arrays, legacy scalar', () =>
+  withStore(async (s) => {
+    await s.saveClient({ ...client, clientId: 'deny', resources: [] });
+    await s.saveClient({ ...client, clientId: 'open', resources: undefined });
+    assert.deepEqual((await s.getClient('deny'))?.resources, []);
+    assert.equal((await s.getClient('open'))?.resources, undefined);
+    assert.equal((await s.getClient('deny'))?.resources?.length, 0);
+
+    await s.saveAuthorizationCode({ ...code, codeHash: 'res-code', clientId: 'deny',
+      resources: ['https://a.example/', 'https://b.example/'] });
+    assert.deepEqual((await s.consumeAuthorizationCode('res-code', 1000))?.resources,
+      ['https://a.example/', 'https://b.example/']);
+
+    const rt = { jti: 'res-rt', clientId: 'deny', subject: 'u1', scope: 'openid', expiresAt: 2000,
+      family: 'g', parentJti: null, revokedAt: null, revokedByReplayAt: null,
+      resources: ['https://a.example/', 'https://b.example/'], resource: 'https://a.example/' };
+    await s.saveRefreshToken(rt);
+    const stored = await s.getRefreshToken('res-rt', 1000);
+    assert.deepEqual(stored?.resources, ['https://a.example/', 'https://b.example/']);
+    assert.equal(stored?.resource, 'https://a.example/');
+
+    const legacy = { ...rt, jti: 'legacy-rt', resources: undefined, resource: 'https://legacy.example/' };
+    await s.saveRefreshToken(legacy);
+    const normalized = await s.getRefreshToken('legacy-rt', 1000);
+    assert.deepEqual(normalized?.resources, ['https://legacy.example/']);
+    assert.equal(normalized?.resource, 'https://legacy.example/');
+  }));

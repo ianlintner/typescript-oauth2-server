@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS authorization_codes (
   nonce TEXT,
   auth_time INTEGER,
   authorization_details TEXT,
-  sid TEXT
+  sid TEXT,
+  resources TEXT
 );
 CREATE TABLE IF NOT EXISTS access_tokens (
   jti TEXT PRIMARY KEY,
@@ -226,6 +227,7 @@ interface CodeRow {
   auth_time: number | null;
   authorization_details: string | null;
   sid: string | null;
+  resources: string | null;
 }
 
 interface AccessTokenRow {
@@ -269,7 +271,14 @@ function rowToAccessToken(r: AccessTokenRow): AccessTokenRecord {
   };
 }
 
+function storedRefreshResource(t: RefreshTokenRecord): string | null {
+  if (Array.isArray(t.resources) && t.resources.length > 0) return JSON.stringify(t.resources);
+  return t.resource ?? null;
+}
+
 function rowToRefreshToken(r: RefreshTokenRow): RefreshTokenRecord {
+  const raw = r.resource;
+  const resources = raw !== null && raw.startsWith('[') ? JSON.parse(raw) as string[] : null;
   return {
     jti: r.jti,
     clientId: r.client_id,
@@ -281,7 +290,8 @@ function rowToRefreshToken(r: RefreshTokenRow): RefreshTokenRecord {
     revokedByReplayAt: r.revoked_by_replay_at,
     revokedAt: r.revoked_at,
     dpopJkt: r.dpop_jkt,
-    resource: r.resource,
+    resource: resources ? (resources[0] ?? null) : raw,
+    ...(resources ? { resources } : raw ? { resources: [raw] } : {}),
     authorizationDetails: r.authorization_details === null ? undefined : JSON.parse(r.authorization_details) as unknown[],
     sid: r.sid,
   };
@@ -312,7 +322,7 @@ const ops = {
       c.clientId, c.clientSecretHash, JSON.stringify(c.redirectUris), JSON.stringify(c.grantTypes), JSON.stringify(c.scopes),
       c.enabled ? 1 : 0, c.registration ? JSON.stringify(c.registration) : null,
       c.tokenEndpointAuthMethod ?? null, c.clientSecretKey ?? null, c.jwks ? JSON.stringify(c.jwks) : null, c.jwksUri ?? null,
-      c.resources && c.resources.length > 0 ? JSON.stringify(c.resources) : null,
+      c.resources !== undefined && c.resources !== null ? JSON.stringify(c.resources) : null,
       c.allowedActors ? JSON.stringify(c.allowedActors) : null,
       c.requireSignedRequestObject === undefined ? null : (c.requireSignedRequestObject ? 1 : 0),
       c.authorizationDetailsTypesSupported ? JSON.stringify(c.authorizationDetailsTypesSupported) : null,
@@ -412,7 +422,7 @@ const ops = {
       ...(r.client_secret_key ? { clientSecretKey: r.client_secret_key } : {}),
       ...(r.jwks ? { jwks: JSON.parse(r.jwks) as ClientRecord['jwks'] } : {}),
       ...(r.jwks_uri ? { jwksUri: r.jwks_uri } : {}),
-      ...(r.resources ? { resources: JSON.parse(r.resources) as string[] } : {}),
+      ...(r.resources !== null ? { resources: JSON.parse(r.resources) as string[] } : {}),
       ...(r.allowed_actors ? { allowedActors: JSON.parse(r.allowed_actors) as string[] } : {}),
       ...(r.require_signed_request_object === 1 ? { requireSignedRequestObject: true } : {}),
       ...(r.authorization_details_types ? { authorizationDetailsTypesSupported: JSON.parse(r.authorization_details_types) as string[] } : {}),
@@ -462,12 +472,13 @@ const ops = {
 
   saveCode(db: DatabaseSync, c: AuthorizationCodeRecord): void {
     db.prepare(
-      `INSERT INTO authorization_codes (code_hash, client_id, redirect_uri, subject, scope, code_challenge, expires_at, consumed_at, nonce, auth_time, authorization_details, sid)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO authorization_codes (code_hash, client_id, redirect_uri, subject, scope, code_challenge, expires_at, consumed_at, nonce, auth_time, authorization_details, sid, resources)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(c.codeHash, c.clientId, c.redirectUri, c.subject, c.scope, c.codeChallenge, c.expiresAt,
       c.consumedAt, c.nonce ?? null, c.authTime ?? null,
       c.authorizationDetails === undefined || c.authorizationDetails === null ? null : JSON.stringify(c.authorizationDetails),
-      c.sid ?? null);
+      c.sid ?? null,
+      c.resources && c.resources.length > 0 ? JSON.stringify(c.resources) : null);
   },
 
   // Single conditional UPDATE ... RETURNING: the database decides the winner of a race.
@@ -493,6 +504,7 @@ const ops = {
       authTime: r.auth_time,
       ...(r.authorization_details ? { authorizationDetails: JSON.parse(r.authorization_details) as unknown[] } : {}),
       sid: r.sid,
+      ...(r.resources !== null ? { resources: JSON.parse(r.resources) as string[] } : {}),
     };
   },
 
@@ -526,7 +538,7 @@ const ops = {
       `INSERT INTO refresh_tokens (jti, client_id, subject, scope, expires_at, family, parent_jti, consumed_at, revoked_at, revoked_by_replay_at, dpop_jkt, resource, authorization_details, sid)
        VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
     ).run(t.jti, t.clientId, t.subject, t.scope, t.expiresAt, t.family, t.parentJti, t.revokedAt, t.revokedByReplayAt, t.dpopJkt ?? null,
-      t.resource ?? null,
+      storedRefreshResource(t),
       t.authorizationDetails === undefined || t.authorizationDetails === null ? null : JSON.stringify(t.authorizationDetails),
       t.sid ?? null);
   },
@@ -896,6 +908,7 @@ export class SqliteStore implements Store {
     if (!codeCols.some((c) => c.name === 'authorization_details')) db.exec('ALTER TABLE authorization_codes ADD COLUMN authorization_details TEXT');
     // Databases created before T-LOGOUT lack the session-id columns.
     if (!codeCols.some((c) => c.name === 'sid')) db.exec('ALTER TABLE authorization_codes ADD COLUMN sid TEXT');
+    if (!codeCols.some((c) => c.name === 'resources')) db.exec('ALTER TABLE authorization_codes ADD COLUMN resources TEXT');
     // Databases created before DPoP (RFC 9449) support lack the refresh-token binding column.
     const rtCols = db.prepare('PRAGMA table_info(refresh_tokens)').all() as unknown as Array<{ name: string }>;
     if (!rtCols.some((c) => c.name === 'dpop_jkt')) db.exec('ALTER TABLE refresh_tokens ADD COLUMN dpop_jkt TEXT');

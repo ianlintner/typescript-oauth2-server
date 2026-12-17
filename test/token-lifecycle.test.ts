@@ -42,8 +42,8 @@ async function setup(opts: { user?: string | null; refreshTokenTtl?: number } = 
   };
   await store.saveClient({ ...base, clientId: 'pub', clientSecretHash: null });
   await store.saveClient({ ...base, clientId: 'conf', clientSecretHash: await hashClientSecret(SECRET), resources: ['https://api.example'] });
-  // Internal RS (resource server) for introspection
-  await store.saveClient({ ...base, clientId: 'norc', clientSecretHash: await hashClientSecret('norc-secret') });
+  // Internal RS (resource server) for introspection. Explicit [] = deny-all under D-T11-1 Option A.
+  await store.saveClient({ ...base, clientId: 'norc', clientSecretHash: await hashClientSecret('norc-secret'), resources: [] });
   await store.saveClient({ ...base, clientId: 'rs-1', clientSecretHash: await hashClientSecret('rs-secret'), grantTypes: [] });
   let now = 1_000_000;
   const clock: Clock = { now: () => now };
@@ -997,4 +997,256 @@ test('concurrent refresh rotation leaves no live token once the grant is revoked
     assert.equal(rot.statusCode, 400);
   }
   await done(s);
+});
+
+// -- RFC 8707 resource indicators (D-T11-1 Option A) --
+
+function authorizeWithResources(server: FastifyInstance, clientId: string, resources: string[], extra: Record<string, string> = {}) {
+  const q = new URLSearchParams({
+    response_type: 'code', client_id: clientId, redirect_uri: CB, scope: 'read',
+    code_challenge: CHALLENGE, code_challenge_method: 'S256', state: 'st-1', ...extra,
+  });
+  for (const r of resources) q.append('resource', r);
+  return server.inject({ method: 'GET', url: `/oauth/authorize?${q.toString()}` });
+}
+
+async function grantWithResources(
+  server: FastifyInstance,
+  clientId: string,
+  resources: string[],
+  extraToken: Record<string, string> = {},
+  secret: string | null = clientId === 'conf' || clientId === 'multi' ? SECRET : null,
+) {
+  const authz = await authorizeWithResources(server, clientId, resources);
+  assert.equal(authz.statusCode, 302);
+  const code = new URL(authz.headers.location as string).searchParams.get('code')!;
+  return token(server, {
+    grant_type: 'authorization_code', code, redirect_uri: CB, code_verifier: VERIFIER,
+    client_id: clientId, ...(secret ? { client_secret: secret } : {}), ...extraToken,
+  });
+}
+
+test('isValidResourceUri accepts RFC 8707 URIs and rejects malformed ones', async () => {
+  const { isValidResourceUri } = await import('../src/resource-indicator.js');
+  for (const v of ['https://api.example.com/', 'http://127.0.0.1:8080/api?v=1', 'urn:example:api', 'mailto:user@example.com']) {
+    assert.equal(isValidResourceUri(v), true, `accept ${v}`);
+  }
+  for (const v of ['', '/relative/path', 'not a uri', 'https://api.example/#frag', 'https:', 'https://',
+    'urn:', 'urn::', 'https://api.example/ with space', `https://api.example/${'x'.repeat(2031)}`]) {
+    assert.equal(isValidResourceUri(v), false, `reject ${v.slice(0, 30)}`);
+  }
+});
+
+test('authorization code binds multiple resources to one aud array, deduplicated in order', async () => {
+  const s = await setup();
+  await s.store.saveClient({
+    clientId: 'multi', clientSecretHash: await hashClientSecret(SECRET), redirectUris: [CB],
+    grantTypes: ['authorization_code', 'refresh_token'], scopes: ['read'], enabled: true,
+    resources: ['https://a.example/', 'https://b.example/'],
+  });
+  const granted = await grantWithResources(s.server, 'multi',
+    ['https://a.example/', 'https://b.example/', 'https://a.example/']);
+  assert.equal(granted.statusCode, 200);
+  assert.deepEqual(decodeJwt(granted.json().access_token).aud, ['https://a.example/', 'https://b.example/']);
+
+  const authz = await authorizeWithResources(s.server, 'multi', ['https://a.example/', 'https://b.example/']);
+  const code = new URL(authz.headers.location as string).searchParams.get('code')!;
+  const inherited = await token(s.server, {
+    grant_type: 'authorization_code', code, redirect_uri: CB, code_verifier: VERIFIER,
+    client_id: 'multi', client_secret: SECRET,
+  });
+  assert.equal(inherited.statusCode, 200);
+  assert.deepEqual(decodeJwt(inherited.json().access_token).aud, ['https://a.example/', 'https://b.example/']);
+
+  // Token-only resource narrows the authorization; a mismatch rolls back without burning the code.
+  const codeAuthz = await authorizeWithResources(s.server, 'multi', ['https://a.example/', 'https://b.example/']);
+  const code2 = new URL(codeAuthz.headers.location as string).searchParams.get('code')!;
+  const wrong = await token(s.server, {
+    grant_type: 'authorization_code', code: code2, redirect_uri: CB, code_verifier: VERIFIER,
+    client_id: 'multi', client_secret: SECRET, resource: 'https://c.example/',
+  });
+  assert.equal(wrong.statusCode, 400);
+  assert.equal(wrong.json().error, 'invalid_target');
+  const retry = await token(s.server, {
+    grant_type: 'authorization_code', code: code2, redirect_uri: CB, code_verifier: VERIFIER,
+    client_id: 'multi', client_secret: SECRET, resource: 'https://b.example/',
+  });
+  assert.equal(retry.statusCode, 200);
+  assert.equal(decodeJwt(retry.json().access_token).aud, 'https://b.example/');
+  await done(s);
+});
+
+test('client_credentials multi-resource: aud array, dedup, >16 rejected, undefined means open URI', async () => {
+  const s = await setup();
+  await s.store.saveClient({
+    clientId: 'open', clientSecretHash: await hashClientSecret(SECRET), redirectUris: [CB],
+    grantTypes: ['client_credentials'], scopes: ['read'], enabled: true,
+  });
+  const ok = await token(s.server, {
+    grant_type: 'client_credentials', client_id: 'open', client_secret: SECRET, scope: 'read',
+    resource: 'https://a.example/',
+  });
+  assert.equal(ok.statusCode, 200);
+  assert.equal(decodeJwt(ok.json().access_token).aud, 'https://a.example/');
+
+  const raw = new URLSearchParams({
+    grant_type: 'client_credentials', client_id: 'open', client_secret: SECRET, scope: 'read',
+  });
+  for (const r of ['https://a.example/', 'https://b.example/', 'https://a.example/']) raw.append('resource', r);
+  const dedup = await s.server.inject({
+    method: 'POST', url: '/oauth/token', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    payload: raw.toString(),
+  });
+  assert.equal(dedup.statusCode, 200);
+  assert.deepEqual(decodeJwt(dedup.json().access_token).aud, ['https://a.example/', 'https://b.example/']);
+
+  const many = new URLSearchParams({
+    grant_type: 'client_credentials', client_id: 'open', client_secret: SECRET, scope: 'read',
+  });
+  for (let i = 0; i < 17; i++) many.append('resource', `https://api${i}.example/`);
+  const over = await s.server.inject({
+    method: 'POST', url: '/oauth/token', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    payload: many.toString(),
+  });
+  assert.equal(over.statusCode, 400);
+  assert.equal(over.json().error, 'invalid_target');
+  await done(s);
+});
+
+test('malformed, empty and duplicated non-resource params are refused with the right error', async () => {
+  const s = await setup();
+  const base = { grant_type: 'client_credentials', client_id: 'open', client_secret: SECRET, scope: 'read' };
+  await s.store.saveClient({
+    clientId: 'open', clientSecretHash: await hashClientSecret(SECRET), redirectUris: [CB],
+    grantTypes: ['client_credentials'], scopes: ['read'], enabled: true,
+  });
+  for (const resource of ['', '/relative', 'https://x/#frag', 'urn:']) {
+    const res = await token(s.server, { ...base, resource });
+    assert.equal(res.statusCode, 400, resource);
+    assert.equal(res.json().error, 'invalid_target');
+  }
+  const dupScope = await s.server.inject({
+    method: 'POST', url: '/oauth/token', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    payload: 'grant_type=client_credentials&client_id=open&client_secret=x&scope=read&scope=write',
+  });
+  assert.equal(dupScope.statusCode, 400);
+  assert.equal(dupScope.json().error, 'invalid_request');
+
+  const q = new URLSearchParams({
+    response_type: 'code', client_id: 'conf', redirect_uri: CB, scope: 'read',
+    code_challenge: CHALLENGE, code_challenge_method: 'S256',
+  });
+  q.append('scope', 'write'); q.append('scope', 'read');
+  const authz = await s.server.inject({ method: 'GET', url: `/oauth/authorize?${q.toString()}` });
+  assert.equal(authz.statusCode, 400);
+  assert.equal(authz.json().error, 'invalid_request');
+
+  // Disallowed resource on authorize is delivered through the trusted redirect.
+  const disallowed = await authorizeWithResources(s.server, 'conf', ['https://other.example/']);
+  assert.equal(disallowed.statusCode, 302);
+  const err = new URL(disallowed.headers.location as string).searchParams;
+  assert.equal(err.get('error'), 'invalid_target');
+  assert.equal(err.get('state'), 'st-1');
+  assert.ok(err.get('iss'));
+  await done(s);
+});
+
+test('refresh narrows multi-resource grants without widening or burning the token on refusal', async () => {
+  const s = await setup();
+  await s.store.saveClient({
+    clientId: 'multi', clientSecretHash: await hashClientSecret(SECRET), redirectUris: [CB],
+    grantTypes: ['authorization_code', 'refresh_token'], scopes: ['read'], enabled: true,
+    resources: ['https://a.example/', 'https://b.example/'],
+  });
+  const first = (await grantWithResources(s.server, 'multi',
+    ['https://a.example/', 'https://b.example/'])).json();
+  const narrowed = await token(s.server, {
+    grant_type: 'refresh_token', client_id: 'multi', client_secret: SECRET,
+    refresh_token: first.refresh_token, resource: 'https://a.example/',
+  });
+  assert.equal(narrowed.statusCode, 200);
+  assert.equal(decodeJwt(narrowed.json().access_token).aud, 'https://a.example/');
+
+  // The rotated RT keeps the whole authorized set, so a later refresh may pick the other target.
+  const other = await token(s.server, {
+    grant_type: 'refresh_token', client_id: 'multi', client_secret: SECRET,
+    refresh_token: narrowed.json().refresh_token, resource: 'https://b.example/',
+  });
+  assert.equal(other.statusCode, 200);
+  assert.equal(decodeJwt(other.json().access_token).aud, 'https://b.example/');
+
+  const widening = await token(s.server, {
+    grant_type: 'refresh_token', client_id: 'multi', client_secret: SECRET,
+    refresh_token: other.json().refresh_token, resource: 'https://c.example/',
+  });
+  assert.equal(widening.statusCode, 400);
+  assert.equal(widening.json().error, 'invalid_target');
+  const again = await token(s.server, {
+    grant_type: 'refresh_token', client_id: 'multi', client_secret: SECRET,
+    refresh_token: other.json().refresh_token,
+  });
+  assert.equal(again.statusCode, 200);
+
+  // A client switched to resources: [] can no longer refresh its bound grant.
+  await s.store.saveClient({
+    clientId: 'multi', clientSecretHash: await hashClientSecret(SECRET), redirectUris: [CB],
+    grantTypes: ['authorization_code', 'refresh_token'], scopes: ['read'], enabled: true, resources: [],
+  });
+  const blocked = await token(s.server, {
+    grant_type: 'refresh_token', client_id: 'multi', client_secret: SECRET,
+    refresh_token: again.json().refresh_token,
+  });
+  assert.equal(blocked.statusCode, 400);
+  assert.equal(blocked.json().error, 'invalid_target');
+  await done(s);
+});
+
+test('resource-bound tokens are refused by userinfo and JWT introspection', async () => {
+  const s = await setup();
+  const body = (await grantWithResources(s.server, 'conf', ['https://api.example'])).json();
+  const ui = await s.server.inject({
+    method: 'GET', url: '/oauth/userinfo', headers: { authorization: `Bearer ${body.access_token}` },
+  });
+  assert.equal(ui.statusCode, 401);
+  const intro = await s.server.inject({
+    method: 'POST', url: '/oauth/introspect',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/token-introspection+jwt' },
+    payload: new URLSearchParams({ token: body.access_token, token_type_hint: 'access_token', ...confAuth }).toString(),
+  });
+  assert.equal(intro.statusCode, 200);
+  const ti = decodeJwt(intro.body).token_introspection as { active: boolean };
+  assert.equal(ti.active, false);
+  await done(s);
+});
+
+test('DCR clients (no resources metadata) use the RFC 8707 open-URI default', async () => {
+  const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+  const signer = await createJoseSigner(await exportPKCS8(privateKey), 'k1');
+  const store = new SqliteStore(':memory:');
+  await store.init();
+  const server = buildServer({
+    store, signer, clock: { now: () => 1_000_000 }, random: cryptoRandom, issuer: ISSUER,
+    authenticate: async () => 'user-1', consent: consentAll('user-1'), dynamicRegistration: true,
+    registrationPolicy: { allowedScopes: ['openid', 'read'] },
+  });
+  const reg = await server.inject({
+    method: 'POST', url: '/connect/register',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ redirect_uris: [CB], grant_types: ['authorization_code', 'refresh_token'], scope: 'openid read', token_endpoint_auth_method: 'client_secret_post' }),
+  });
+  assert.equal(reg.statusCode, 201, reg.body);
+  const { client_id: clientId, client_secret: clientSecret } = reg.json();
+  const record = await store.getClient(clientId);
+  assert.ok(record);
+  assert.equal(record!.resources, undefined);
+
+  const granted = await grantWithResources(server, clientId, ['https://dcr.example/'], {}, clientSecret);
+  assert.equal(granted.statusCode, 200, granted.body);
+  assert.equal(decodeJwt(granted.json().access_token).aud, 'https://dcr.example/');
+
+  const malformed = await authorizeWithResources(server, clientId, ['not a uri']);
+  assert.equal(malformed.statusCode, 302);
+  assert.equal(new URL(malformed.headers.location as string).searchParams.get('error'), 'invalid_target');
+  await server.close();
+  await store.close();
 });

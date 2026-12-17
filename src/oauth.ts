@@ -17,6 +17,7 @@ import { TOKEN_EXCHANGE_GRANT_TYPE, tokenExchangeGrant } from './token-exchange.
 import type { ClientRecord, Clock, Jwks, Random, Signer, Store, TrustedIssuerRecord } from './ports.js';
 import { failureKey, resolveThrottle, tooManyRequests, type ThrottleConfig } from './throttle.js';
 import { formatWwwAuthenticate, parseAcrValuesSupported, protectedResourceMetadata } from './protected-resource.js';
+import { audienceFor, checkResources, extractResources, isSubset, normalizeStoredResources } from './resource-indicator.js';
 
 export const CODE_TTL_SECONDS = 60;
 export const ACCESS_TOKEN_TTL_SECONDS = 3600;
@@ -183,10 +184,13 @@ export function single(params: URLSearchParams, name: string): string | undefine
   return all[0] === undefined || all[0] === '' ? undefined : all[0];
 }
 
-export function rejectDuplicates(params: URLSearchParams): void {
+export function rejectDuplicates(params: URLSearchParams, allowMultiple: ReadonlySet<string> = new Set()): void {
   const seen = new Set<string>();
   for (const key of params.keys()) {
-    if (seen.has(key)) throw new OAuthError('invalid_request', `duplicate parameter: ${key}`);
+    if (seen.has(key)) {
+      if (allowMultiple.has(key)) continue;
+      throw new OAuthError('invalid_request', `duplicate parameter: ${key}`);
+    }
     seen.add(key);
   }
 }
@@ -498,34 +502,24 @@ function boundJkt(payload: Record<string, unknown>): string | null {
 /** JOSE `typ` of JWT access tokens (RFC 9068 §2.1). ID tokens keep the default `JWT`. */
 export const ACCESS_TOKEN_TYP = 'at+jwt';
 
-/**
- * RFC 8707 §2: the optional `resource` parameter. Absent means no resource was requested; a value the
- * client is not registered for is refused with invalid_target before anything is issued or consumed.
- */
-function requestedResource(client: ClientRecord, form: URLSearchParams): string | undefined {
-  const resource = single(form, 'resource');
-  if (resource === undefined) return undefined;
-  if (!client.resources?.includes(resource)) throw new OAuthError('invalid_target', 'resource is not permitted for this client');
-  return resource;
-}
-
 /** Never substitute another algorithm for a stored choice, even if its key was removed. */
 export function clientFallbackAlg(client: ClientRecord, signer: Signer): string {
   return client.defaultSigningAlg ?? signer.legacyDefaultAlg;
 }
 
 /**
- * The single place access-token claims and header are decided. `aud` is the requested resource when one
- * was accepted (RFC 8707 §2, a single string), otherwise the client id.
+ * The single place access-token claims and header are decided. `aud` is the single resource when
+ * exactly one was accepted, an array for several (RFC 8707 §3), else the client id.
  */
 async function signAccessToken(deps: OAuthDeps, client: ClientRecord, t: {
-  subject: string; iat: number; jti: string; scope: string; jkt?: string | null | undefined; resource?: string | null | undefined;
+  subject: string; iat: number; jti: string; scope: string; jkt?: string | null | undefined;
+  resources?: readonly string[] | null | undefined;
   /** RFC 8705 §3 `x5t#S256` certificate binding; merged with the DPoP `jkt` into `cnf`. */
   x5t?: string | null | undefined;
   authorizationDetails?: unknown[] | null | undefined;
 }): Promise<string> {
   const claims: Record<string, unknown> = {
-    iss: deps.issuer, sub: t.subject, aud: t.resource ?? client.clientId, client_id: client.clientId,
+    iss: deps.issuer, sub: t.subject, aud: audienceFor(t.resources, client.clientId), client_id: client.clientId,
     iat: t.iat, exp: t.iat + ACCESS_TOKEN_TTL_SECONDS, jti: t.jti,
   };
   if (t.scope !== '') claims.scope = t.scope;
@@ -566,7 +560,7 @@ function boundX5t(payload: Record<string, unknown>): string | null {
  * Cache-Control: no-store (RFC 8628 §3.5). A poll faster than the device's
  * interval gets slow_down (+5s).
  */
-async function deviceCodeGrant(deps: OAuthDeps, client: ClientRecord, hash: string, resource: string | undefined, x5t: string | null): Promise<Record<string, unknown>> {
+async function deviceCodeGrant(deps: OAuthDeps, client: ClientRecord, hash: string, resources: readonly string[], x5t: string | null): Promise<Record<string, unknown>> {
   const now = deps.clock.now();
   const record = await deps.store.getDeviceCode(hash);
   if (!record || record.clientId !== client.clientId) throw new OAuthError('invalid_grant', 'device_code is invalid');
@@ -597,7 +591,7 @@ async function deviceCodeGrant(deps: OAuthDeps, client: ClientRecord, hash: stri
     const scopes = consumed.scope;
     const scopesList = scopes ? scopes.split(' ') : [];
     const atJti = deps.random.token(16);
-    const accessToken = await signAccessToken(deps, client, { subject, iat, jti: atJti, scope: scopes, resource, x5t });
+    const accessToken = await signAccessToken(deps, client, { subject, iat, jti: atJti, scope: scopes, resources, x5t });
     const body: Record<string, unknown> = {
       access_token: accessToken, token_type: 'Bearer', expires_in: ACCESS_TOKEN_TTL_SECONDS,
       ...(scopes !== '' ? { scope: scopes } : {}),
@@ -619,7 +613,8 @@ async function deviceCodeGrant(deps: OAuthDeps, client: ClientRecord, hash: stri
       const rtValue = deps.random.token(24);
       await tx.saveRefreshToken({
         jti: refreshTokenId(rtValue), clientId: client.clientId, subject, scope: scopes, expiresAt: iat + (deps.refreshTokenTtl ?? 86_400),
-        family: grant, parentJti: null, revokedByReplayAt: null, revokedAt: null, resource: resource ?? null,
+        family: grant, parentJti: null, revokedByReplayAt: null, revokedAt: null,
+        resources: resources.length > 0 ? [...resources] : null, resource: resources[0] ?? null,
       });
       body.refresh_token = rtValue;
     }
@@ -777,7 +772,8 @@ export function registerOAuthRoutes(
     // committing the assertion's replay entry: an unsupported scope must return
     // invalid_scope without burning the (issuer, jti) pair, so a retry with an
     // allowed scope still succeeds instead of failing as a replay.
-    const resource = requestedResource(client, form);
+    const resources = extractResources(form);
+    checkResources(client, resources);
 
     const jti = verifiedPayload.jti as string;
     const exp = verifiedPayload.exp as number;
@@ -790,7 +786,7 @@ export function registerOAuthRoutes(
       const iat = deps.clock.now();
       if (exp <= iat || !await tx.consumeDpopJti(replayKey, exp, iat)) throw invalid;
       const atJti = deps.random.token(16);
-      const accessToken = await signAccessToken(deps, client, { subject, iat, jti: atJti, scope, jkt, resource, x5t });
+      const accessToken = await signAccessToken(deps, client, { subject, iat, jti: atJti, scope, jkt, resources, x5t });
       await tx.saveAccessToken({
         jti: atJti, clientId: client.clientId, subject, scope,
         expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null, grant: atJti,
@@ -818,7 +814,8 @@ export function registerOAuthRoutes(
     if (requestUri !== undefined) {
       single(params, 'client_id');
     } else {
-      rejectDuplicates(params);
+      // RFC 8707 §2: `resource` is repeatable at the authorization endpoint only.
+      rejectDuplicates(params, new Set(['resource']));
     }
     let parClientId: string | undefined;
     let parRedirectUri: string | undefined;
@@ -889,6 +886,18 @@ export function registerOAuthRoutes(
     const responseMode = resolveResponseMode(params);
     const state = single(params, 'state');
     const fail = (error: string) => deliverAuth(reply, effectiveRedirectUri, { error, state }, responseMode, deps.issuer);
+
+    // RFC 8707: validate bound resources only after redirect_uri and response_mode
+    // are trusted, but before authentication or consent. The error is delivered
+    // through the trusted redirect with `state` and `iss`.
+    let requestedResources: string[] = [];
+    try {
+      requestedResources = extractResources(params);
+      checkResources(client, requestedResources);
+    } catch (err) {
+      if (err instanceof OAuthError && err.code === 'invalid_target') return fail('invalid_target');
+      throw err;
+    }
 
     // RFC 9396 §5: the client's redirect_uri is already validated above, so
     // report invalid authorization_details through the redirect rather than a
@@ -981,6 +990,7 @@ export function registerOAuthRoutes(
       // post-login replay where the numeric max_age has been stripped.
       authTime: maxAge !== null || maxAgeReplay ? authTime : null,
       authorizationDetails,
+      resources: requestedResources.length > 0 ? requestedResources : null,
       sid: deps.sessionId?.(req) ?? null,
     });
     return deliverAuth(reply, effectiveRedirectUri, { code, state }, responseMode, deps.issuer);
@@ -1019,7 +1029,7 @@ export function registerOAuthRoutes(
     if (!(form instanceof URLSearchParams)) {
       throw new OAuthError('invalid_request', 'content-type must be application/x-www-form-urlencoded');
     }
-    rejectDuplicates(form);
+    rejectDuplicates(form, new Set(['resource']));
     const grantType = single(form, 'grant_type');
     if (!grantType) throw new OAuthError('invalid_request', 'grant_type is required');
 
@@ -1030,7 +1040,8 @@ export function registerOAuthRoutes(
       if (!client.grantTypes.includes('authorization_code')) throw new OAuthError('unauthorized_client');
       // Validate the proof before consuming the code so a bad proof cannot burn it.
       const jkt = await tokenEndpointProof(req);
-      const resource = requestedResource(client, form);
+      const requested = extractResources(form);
+      checkResources(client, requested);
 
       const code = single(form, 'code');
       const redirectUri = single(form, 'redirect_uri');
@@ -1060,6 +1071,17 @@ export function registerOAuthRoutes(
           return { error: new OAuthError('invalid_grant', 'PKCE verification failed') };
         }
 
+        // RFC 8707 §2.2: the token request may narrow, never widen, the resources
+        // authorized at /oauth/authorize. Throwing (not returning an error outcome)
+        // rolls back the code consumption so a rejected target does not burn it.
+        const authzResources = normalizeStoredResources(record);
+        if (authzResources.length > 0 && requested.length > 0 && !isSubset(requested, authzResources)) {
+          throw new OAuthError('invalid_target', 'resource is not a subset of authorized resources');
+        }
+        const resources = requested.length > 0 ? requested : authzResources;
+        // The client's allow-list may have shrank since authorization.
+        checkResources(client, resources);
+
         const iat = deps.clock.now();
         const atJti = deps.random.token(16);
         const scopes = record.scope;
@@ -1067,7 +1089,7 @@ export function registerOAuthRoutes(
         const includesOpenid = scopesList.includes('openid');
 
         const accessToken = await signAccessToken(deps, client, {
-          subject: record.subject, iat, jti: atJti, scope: scopes, jkt, resource, x5t,
+          subject: record.subject, iat, jti: atJti, scope: scopes, jkt, resources, x5t,
           authorizationDetails: record.authorizationDetails,
         });
 
@@ -1109,7 +1131,8 @@ export function registerOAuthRoutes(
             jti: rtId, clientId: client.clientId, subject: record.subject,
             scope: scopes, expiresAt: iat + refreshTtl,
             family: record.codeHash, // each auth code starts a new family, which doubles as the grant id
-            parentJti: null, revokedByReplayAt: null, revokedAt: null, dpopJkt: jkt, resource: resource ?? null,
+            parentJti: null, revokedByReplayAt: null, revokedAt: null, dpopJkt: jkt,
+            resources: resources.length > 0 ? [...resources] : null, resource: resources[0] ?? null,
             authorizationDetails: record.authorizationDetails,
             sid: record.sid,
           });
@@ -1133,11 +1156,12 @@ export function registerOAuthRoutes(
       const scope = rawScope === '' ? client.scopes.filter(Boolean).join(' ') : rawScope;
       const scopesList = scope === '' ? [] : scope.split(' ');
       if (scopesList.some((s) => !client.scopes.includes(s))) throw new OAuthError('invalid_scope');
-      const resource = requestedResource(client, form);
+      const resources = extractResources(form);
+      checkResources(client, resources);
 
       const iat = deps.clock.now();
       const atJti = deps.random.token(16);
-      const accessToken = await signAccessToken(deps, client, { subject: client.clientId, iat, jti: atJti, scope, jkt, resource, x5t });
+      const accessToken = await signAccessToken(deps, client, { subject: client.clientId, iat, jti: atJti, scope, jkt, resources, x5t });
 
       await deps.store.saveAccessToken({
         jti: atJti, clientId: client.clientId, subject: client.clientId,
@@ -1173,16 +1197,21 @@ export function registerOAuthRoutes(
         throw new OAuthError('invalid_dpop_proof', 'refresh token is bound to a different DPoP key');
       }
       const jkt = proofJkt;
-      // RFC 8707 §2.2: a refreshed token keeps its resource; a request may repeat it but never change it.
-      const resource = lookedUp.resource ?? undefined;
-      const requestedRes = single(form, 'resource');
-      if (requestedRes !== undefined && requestedRes !== resource) {
-        throw new OAuthError('invalid_target', 'resource does not match the original grant');
+      // RFC 8707 §2.2: a refresh may narrow the grant's resources (or repeat them),
+      // never widen. All checks happen before the token is consumed.
+      const grantResources = normalizeStoredResources(lookedUp);
+      const requested = extractResources(form);
+      let resources: string[];
+      if (requested.length === 0) {
+        resources = grantResources;
+      } else {
+        if (grantResources.length === 0 || !isSubset(requested, grantResources)) {
+          throw new OAuthError('invalid_target', 'resource is not a subset of the original grant');
+        }
+        resources = requested;
       }
       // The client's current allow-list still applies: a resource removed from it stops being issuable.
-      if (resource !== undefined && !client.resources?.includes(resource)) {
-        throw new OAuthError('invalid_target', 'resource is not permitted for this client');
-      }
+      checkResources(client, resources);
 
       // Rotation (consume + new tokens) is one transaction, so a concurrent replay's grant
       // revocation is ordered before the token is spent or after its successors exist.
@@ -1219,7 +1248,8 @@ export function registerOAuthRoutes(
           family: consumed.family,
           parentJti: consumed.jti,
           revokedByReplayAt: null, revokedAt: null, dpopJkt: jkt,
-          resource: resource ?? null,
+          // Keep the whole authorized set so a later refresh can pick another subset.
+          resources: grantResources.length > 0 ? [...grantResources] : null, resource: grantResources[0] ?? null,
           authorizationDetails: consumed.authorizationDetails,
           sid: consumed.sid,
         });
@@ -1235,7 +1265,7 @@ export function registerOAuthRoutes(
 
         const atJti = deps.random.token(16);
         const accessToken = await signAccessToken(deps, client, {
-          subject: consumed.subject, iat, jti: atJti, scope: allowedScope, jkt, resource, x5t,
+          subject: consumed.subject, iat, jti: atJti, scope: allowedScope, jkt, resources, x5t,
           authorizationDetails: consumed.authorizationDetails,
         });
 
@@ -1276,11 +1306,12 @@ export function registerOAuthRoutes(
           !client.grantTypes.includes('device_code')) {
         throw new OAuthError('unauthorized_client', 'client is not allowed to use device_code grant');
       }
-      const resource = requestedResource(client, form);
+      const resources = extractResources(form);
+      checkResources(client, resources);
       const deviceCode = single(form, 'device_code');
       if (!deviceCode) throw new OAuthError('invalid_request', 'device_code is required');
       const hash = sha256Hex(deviceCode);
-      return deviceCodeGrant(deps, client, hash, resource, x5t);
+      return deviceCodeGrant(deps, client, hash, resources, x5t);
     }
 
     // -- jwt-bearer (RFC 7523 §2.1) --
