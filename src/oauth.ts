@@ -636,29 +636,19 @@ export function registerOAuthRoutes(
   const acrValues = parseAcrValuesSupported(deps.acrValuesSupported);
   const refreshTtl = deps.refreshTokenTtl ?? DEFAULT_REFRESH_TOKEN_TTL_SECONDS;
   // RFC 9728 §3.1: exact literal path-insertion keys only; never fuzzy-match.
+  // This slice serves metadata only (sut-interface §7.11:210-211): it does NOT
+  // apply the §7.11:212 invalid_target registry (neither `allowed_clients`
+  // gating nor unregistered-resource rejection), because B2 forbids advertising
+  // the `protected-resource-registry` capability this slice, and §2b:32 makes a
+  // SUT that does not implement the capability "leave it absent and be
+  // unaffected" (RFC 8707 §2.2 open-URI default). The seed still validates
+  // `allowed_clients` fail-closed (§5) and retains it for the serialized T-11.6
+  // capability; only its runtime enforcement is deferred, not the data.
   const protectedByPath = new Map<string, ProtectedResourceConfig>();
-  const protectedByResource = new Map<string, ProtectedResourceConfig>();
   for (const pr of deps.protectedResources ?? []) {
-    protectedByResource.set(pr.resource, pr);
     const key = protectedResourcePathKey(pr.resource);
     if (key !== null && !protectedByPath.has(key)) protectedByPath.set(key, pr);
   }
-  // Contract §2b: a seeded resource's `allowed_clients` must be enforced —
-  // accepting the field and dropping it is the one fail-closed-forbidden
-  // outcome (sut-interface §2b:37, §7.11:212, §2d:54). Only *registered*
-  // resources carry an allow-list here: B2 forbids advertising the
-  // `protected-resource-registry` capability and a global unregistered-resource
-  // reject, so an unregistered RFC 8707 resource keeps the open-URI default
-  // (RFC 8707 §2.2), while a seeded resource is gated by its own list.
-  const gateResources = (client: ClientRecord, resources: readonly string[]): void => {
-    checkResources(client, resources);
-    for (const resource of resources) {
-      const entry = protectedByResource.get(resource);
-      if (entry && entry.allowedClients !== undefined && !entry.allowedClients.includes(client.clientId)) {
-        throw new OAuthError('invalid_target', 'resource is not permitted for this client');
-      }
-    }
-  };
   // Per-source bounds are declared inline on the routed endpoints so static analysis can see them;
   // the @fastify/rate-limit plugin enforces them. `bounded: false` maps to an effectively unlimited max.
   const bounded = routeLimits.bounded === false
@@ -799,7 +789,7 @@ export function registerOAuthRoutes(
     // invalid_scope without burning the (issuer, jti) pair, so a retry with an
     // allowed scope still succeeds instead of failing as a replay.
     const resources = extractResources(form);
-    gateResources(client, resources);
+    checkResources(client, resources);
 
     const jti = verifiedPayload.jti as string;
     const exp = verifiedPayload.exp as number;
@@ -919,7 +909,7 @@ export function registerOAuthRoutes(
     let requestedResources: string[] = [];
     try {
       requestedResources = extractResources(params);
-      gateResources(client, requestedResources);
+      checkResources(client, requestedResources);
     } catch (err) {
       if (err instanceof OAuthError && err.code === 'invalid_target') return fail('invalid_target');
       throw err;
@@ -1067,7 +1057,7 @@ export function registerOAuthRoutes(
       // Validate the proof before consuming the code so a bad proof cannot burn it.
       const jkt = await tokenEndpointProof(req);
       const requested = extractResources(form);
-      gateResources(client, requested);
+      checkResources(client, requested);
 
       const code = single(form, 'code');
       const redirectUri = single(form, 'redirect_uri');
@@ -1109,7 +1099,7 @@ export function registerOAuthRoutes(
         }
         const resources = requested.length > 0 ? requested : authzResources;
         // The client's allow-list may have shrank since authorization.
-        gateResources(client, resources);
+        checkResources(client, resources);
 
         const iat = deps.clock.now();
         const atJti = deps.random.token(16);
@@ -1186,7 +1176,7 @@ export function registerOAuthRoutes(
       const scopesList = scope === '' ? [] : scope.split(' ');
       if (scopesList.some((s) => !client.scopes.includes(s))) throw new OAuthError('invalid_scope');
       const resources = extractResources(form);
-      gateResources(client, resources);
+      checkResources(client, resources);
 
       const iat = deps.clock.now();
       const atJti = deps.random.token(16);
@@ -1240,7 +1230,7 @@ export function registerOAuthRoutes(
         resources = requested;
       }
       // The client's current allow-list still applies: a resource removed from it stops being issuable.
-      gateResources(client, resources);
+      checkResources(client, resources);
 
       // Rotation (consume + new tokens) is one transaction, so a concurrent replay's grant
       // revocation is ordered before the token is spent or after its successors exist.
@@ -1336,7 +1326,7 @@ export function registerOAuthRoutes(
         throw new OAuthError('unauthorized_client', 'client is not allowed to use device_code grant');
       }
       const resources = extractResources(form);
-      gateResources(client, resources);
+      checkResources(client, resources);
       const deviceCode = single(form, 'device_code');
       if (!deviceCode) throw new OAuthError('invalid_request', 'device_code is required');
       const hash = sha256Hex(deviceCode);

@@ -44,6 +44,14 @@ export interface SeedSigningKey {
 export interface SeedProtectedResource {
   resource: string;
   scopesSupported?: string[] | undefined;
+  /**
+   * Seeded RFC 8707 client allow-list (contract §2b). Validated fail-closed
+   * here (§5: unknown/duplicate/whitespace entries throw SeedError; `[]` is the
+   * explicit empty allow-list) and retained for the serialized T-11.6
+   * `protected-resource-registry` capability. Not enforced at runtime this
+   * slice: B2 forbids advertising the capability, so §2b:32 leaves the field
+   * semantically inert (RFC 8707 §2.2 open-URI default).
+   */
   allowedClients?: string[] | undefined;
 }
 export interface Seed {
