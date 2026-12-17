@@ -24,8 +24,23 @@ export abstract class DocumentStore implements Store {
   abstract init(): Promise<void>;
   abstract close(): Promise<void>;
   healthcheck(): Promise<void> { return this.run(db => db.health()); }
-  saveClient(c: ClientRecord): Promise<void> { return this.run(db => db.put('client', c.clientId, c)); }
-  getClient(id: string): Promise<ClientRecord | null> { return this.run(db => db.get('client', id)); }
+  saveClient(c: ClientRecord): Promise<void> {
+    // Omit absent/null resources so Mongo BSON never persists an explicit
+    // `undefined` as null; an explicit [] is kept verbatim as deny-all.
+    const doc: ClientRecord = { ...c };
+    if (c.resources === undefined || c.resources === null) delete doc.resources;
+    return this.run(db => db.put('client', c.clientId, doc));
+  }
+  getClient(id: string): Promise<ClientRecord | null> { return this.run(async db => {
+    const doc = await db.get<ClientRecord>('client', id);
+    if (!doc) return null;
+    if (doc.resources === undefined || doc.resources === null) {
+      const normalized: ClientRecord = { ...doc };
+      delete normalized.resources;
+      return normalized;
+    }
+    return doc;
+  }); }
   deleteClient(id: string): Promise<boolean> { return this.run(async db => {
     if (!await db.get('client', id)) return false;
     for (const kind of ['code', 'access', 'refresh', 'device', 'par']) {
@@ -81,7 +96,7 @@ export abstract class DocumentStore implements Store {
   }); }
   saveAuthorizationCode(c: AuthorizationCodeRecord): Promise<void> { return this.run(async db => {
     if (!await db.get('client', c.clientId)) throw new Error('unknown client');
-    await db.insert('code', c.codeHash, c);
+    await db.insert('code', c.codeHash, { ...c, resources: c.resources ?? null });
   }); }
   consumeAuthorizationCode(h: string, now: number): Promise<AuthorizationCodeRecord | null> { return this.run(async db => {
     const r = await db.get<AuthorizationCodeRecord>('code', h);
@@ -101,10 +116,24 @@ export abstract class DocumentStore implements Store {
     await db.put('access', id, { ...r, revokedAt: now });
     return true;
   }); }
-  saveRefreshToken(t: RefreshTokenRecord): Promise<void> { return this.run(db => db.insert('refresh', t.jti, { ...t, dpopJkt: t.dpopJkt ?? null, resource: t.resource ?? null, consumedAt: null })); }
+  private normalizeRefresh(doc: RefreshTokenRecord): RefreshTokenRecord {
+    if (Array.isArray(doc.resources)) return doc;
+    if (typeof doc.resource === 'string' && doc.resource !== '') return { ...doc, resources: [doc.resource] };
+    return doc;
+  }
+  saveRefreshToken(t: RefreshTokenRecord): Promise<void> { return this.run(db => {
+    // `resources` takes write precedence over the legacy scalar `resource`.
+    const canon = Array.isArray(t.resources) ? t.resources : (t.resource ? [t.resource] : []);
+    const base: RefreshTokenRecord = { ...t };
+    delete base.resources;
+    return db.insert('refresh', t.jti, {
+      ...base, dpopJkt: t.dpopJkt ?? null, resource: canon[0] ?? null, consumedAt: null,
+      ...(canon.length > 0 ? { resources: [...canon] } : {}),
+    });
+  }); }
   getRefreshToken(id: string, now: number): Promise<RefreshTokenRecord | null> { return this.run(async db => {
     const r = await db.get<RefreshTokenRecord>('refresh', id);
-    return r && r.expiresAt > now && r.revokedAt === null && r.revokedByReplayAt === null ? r : null;
+    return r && r.expiresAt > now && r.revokedAt === null && r.revokedByReplayAt === null ? this.normalizeRefresh(r) : null;
   }); }
   consumeRefreshToken(id: string, now: number): Promise<RefreshTokenRecord | null> { return this.run(async db => {
     const r = await db.get<RefreshTokenRecord & { consumedAt: number | null }>('refresh', id);
@@ -113,7 +142,7 @@ export abstract class DocumentStore implements Store {
     const revoke = async () => { for (const item of family) if (item.revokedAt === null && item.revokedByReplayAt === null) await db.put('refresh', item.jti, { ...item, revokedByReplayAt: now }); };
     if (r.consumedAt !== null) { await revoke(); return null; }
     await db.put('refresh', id, { ...r, consumedAt: now });
-    return r;
+    return this.normalizeRefresh(r);
   }); }
   revokeRefreshToken(id: string, now: number): Promise<boolean> { return this.run(async db => {
     const r = await db.get<RefreshTokenRecord>('refresh', id);

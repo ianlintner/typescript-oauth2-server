@@ -64,7 +64,11 @@ export interface ClientRecord {
   jwks?: Jwks | null | undefined;
   /** Registered jwks_uri; stored only. Remote JWKS fetching is not implemented, so it is never used to verify. */
   jwksUri?: string | null | undefined;
-  /** Resource indicators (RFC 8707) this client may request. Absent or empty means `resource` is refused. */
+  /**
+   * RFC 8707 resource indicators (D-T11-1 Option A). `undefined`/`null` grants the
+   * RFC 8707 §2 open-URI default; an explicit array (including `[]`) is a strict
+   * allow-list, so `[]` denies every `resource` request.
+   */
   resources?: string[] | null | undefined;
   /**
    * RFC 8693 delegation allow-list: client_ids permitted to exchange tokens issued to this client
@@ -177,6 +181,8 @@ export interface AuthorizationCodeRecord {
   sid?: string | null | undefined;
   /** RFC 9396 authorization_details granted at authorization time (JSON value). */
   authorizationDetails?: unknown[] | null | undefined;
+  /** RFC 8707 resource indicators bound at authorization time (D-T11-1). */
+  resources?: string[] | null | undefined;
 }
 
 export interface AccessTokenRecord {
@@ -207,8 +213,10 @@ export interface RefreshTokenRecord {
   revokedAt: number | null;
   /** RFC 9449 JWK thumbprint the token is bound to; absent/null when unbound. */
   dpopJkt?: string | null;
-  /** RFC 8707 resource the access tokens issued from this token are addressed to; absent/null when none. */
+  /** RFC 8707 resource the access tokens issued from this token are addressed to; legacy scalar form. */
   resource?: string | null;
+  /** RFC 8707 resource indicators bound to this grant; canonical array form. */
+  resources?: string[] | null | undefined;
   /** OP session identifier inherited from the authorization code (T-LOGOUT D5). */
   sid?: string | null | undefined;
   /** RFC 9396 authorization_details granted at authorization time (JSON value). */

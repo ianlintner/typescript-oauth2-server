@@ -1,6 +1,7 @@
 import { verifyOwnJwt } from './own-jwt.js';
 import { OAuthError } from './errors.js';
 import { ACCESS_TOKEN_TYP, clientFallbackAlg } from './oauth.js';
+import { extractTargets } from './resource-indicator.js';
 import type { ClientRecord } from './ports.js';
 import type { OAuthDeps } from './oauth.js';
 
@@ -136,17 +137,6 @@ function mayActAllows(mayAct: unknown, actorSub: string, issuer: string): boolea
 
 const allowsActor = (c: ClientRecord | null, requestingClientId: string): boolean => c?.allowedActors?.includes(requestingClientId) === true;
 
-/** Target resources/audiences must be absolute URIs without a fragment (RFC 8707 §2). */
-function validTarget(value: string): boolean {
-  if (value.includes('#')) return false;
-  try {
-    new URL(value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export interface TokenExchangeResult {
   body: Record<string, unknown>;
 }
@@ -224,7 +214,10 @@ export async function tokenExchangeGrant(
   }
 
   // -- target audience: may only narrow what the subject token already carries --
-  const requestedTargets = [...new Set([get('resource'), get('audience')].filter((v): v is string => v !== undefined))];
+  // RFC 8707 §2 / RFC 8693 §2.1: `resource` and `audience` are both repeatable
+  // targets. Read raw getAll values so empty/whitespace entries are not collapsed
+  // into "absent" by the helper above, then combine with first-seen deduplication.
+  const requestedTargets = extractTargets(form, 'resource', 'audience');
   const subjectUnrestricted = subject.aud.length === 1 && subject.aud[0] === subject.clientId;
   let aud: string[];
   if (requestedTargets.length === 0) {
@@ -232,7 +225,6 @@ export async function tokenExchangeGrant(
   } else {
     // No protected-resource registry exists in this port, so an unrestricted subject has no
     // registered target to narrow to: fail closed rather than let a caller name any audience.
-    if (!requestedTargets.every(validTarget)) throw new OAuthError('invalid_target', 'resource and audience must be absolute URIs without a fragment');
     if (subjectUnrestricted || !requestedTargets.every((t) => subject.aud.includes(t))) {
       throw new OAuthError('invalid_target', "requested target is not within the subject token's audience");
     }

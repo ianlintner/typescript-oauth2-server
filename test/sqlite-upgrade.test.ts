@@ -86,3 +86,76 @@ test('init() upgrades a pre-logout clients table with the five metadata columns 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('init() adds authorization_codes.resources idempotently and normalizes legacy refresh resources', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sqlite-resource-upgrade-'));
+  const path = join(dir, 'legacy.db');
+  const legacy = new DatabaseSync(path);
+  legacy.exec(`
+    CREATE TABLE clients (
+      client_id TEXT PRIMARY KEY, client_secret_hash TEXT,
+      redirect_uris TEXT NOT NULL, grant_types TEXT NOT NULL, scopes TEXT NOT NULL,
+      enabled INTEGER NOT NULL, registration TEXT, token_endpoint_auth_method TEXT,
+      client_secret_key TEXT, jwks TEXT, jwks_uri TEXT, resources TEXT
+    );
+    CREATE TABLE authorization_codes (
+      code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL REFERENCES clients(client_id),
+      redirect_uri TEXT NOT NULL, subject TEXT NOT NULL, scope TEXT NOT NULL,
+      code_challenge TEXT NOT NULL, expires_at INTEGER NOT NULL, consumed_at INTEGER,
+      nonce TEXT, auth_time INTEGER, authorization_details TEXT, sid TEXT
+    );
+    CREATE TABLE access_tokens (
+      jti TEXT PRIMARY KEY, client_id TEXT NOT NULL, subject TEXT NOT NULL,
+      scope TEXT NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, token_hash TEXT
+    );
+    CREATE TABLE refresh_tokens (
+      jti TEXT PRIMARY KEY, client_id TEXT NOT NULL, subject TEXT NOT NULL,
+      scope TEXT NOT NULL, expires_at INTEGER NOT NULL, family TEXT NOT NULL,
+      parent_jti TEXT, consumed_at INTEGER, revoked_at INTEGER, revoked_by_replay_at INTEGER,
+      dpop_jkt TEXT, resource TEXT, authorization_details TEXT, sid TEXT
+    );
+    INSERT INTO clients (client_id, client_secret_hash, redirect_uris, grant_types, scopes, enabled)
+      VALUES ('legacy', NULL, '[]', '[]', '[]', 1);
+    INSERT INTO refresh_tokens (jti, client_id, subject, scope, expires_at, family, resource)
+      VALUES ('legacy-rt', 'legacy', 'u', 'read', 2000, 'g', 'https://legacy.example/');
+  `);
+  legacy.close();
+  const store = new SqliteStore(path);
+  try {
+    await store.init();
+    await store.init(); // idempotent: no duplicate column
+    const db = new DatabaseSync(path);
+    const cols = db.prepare('PRAGMA table_info(authorization_codes)').all() as Array<{ name: string }>;
+    assert.equal(cols.filter((c) => c.name === 'resources').length, 1);
+    db.close();
+
+    const old = await store.getRefreshToken('legacy-rt', 1000);
+    assert.equal(old?.resource, 'https://legacy.example/');
+    assert.deepEqual(old?.resources, ['https://legacy.example/']);
+
+    const base = { clientId: 'legacy', clientSecretHash: null, redirectUris: [], grantTypes: [], scopes: [], enabled: true };
+    await store.saveClient({ ...base, clientId: 'deny', resources: [] });
+    assert.deepEqual((await store.getClient('deny'))?.resources, []);
+    await store.saveClient({ ...base, clientId: 'open', resources: undefined });
+    assert.equal((await store.getClient('open'))?.resources, undefined);
+
+    await store.saveAuthorizationCode({
+      codeHash: 'h', clientId: 'legacy', redirectUri: 'https://app.example/cb', subject: 'u', scope: 'read',
+      codeChallenge: 'c', expiresAt: 2000, consumedAt: null, nonce: null, authTime: null,
+      resources: ['https://a.example/', 'https://b.example/'],
+    });
+    assert.deepEqual((await store.consumeAuthorizationCode('h', 1000))?.resources, ['https://a.example/', 'https://b.example/']);
+
+    await store.saveRefreshToken({
+      jti: 'rt-json', clientId: 'legacy', subject: 'u', scope: 'read', expiresAt: 2000,
+      family: 'g', parentJti: null, revokedAt: null, revokedByReplayAt: null,
+      resources: ['https://a.example/', 'https://b.example/'], resource: 'https://a.example/',
+    });
+    const stored = await store.getRefreshToken('rt-json', 1000);
+    assert.deepEqual(stored?.resources, ['https://a.example/', 'https://b.example/']);
+    assert.equal(stored?.resource, 'https://a.example/');
+  } finally {
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
