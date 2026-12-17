@@ -1075,6 +1075,9 @@ export function registerOAuthRoutes(
         // authorized at /oauth/authorize. Throwing (not returning an error outcome)
         // rolls back the code consumption so a rejected target does not burn it.
         const authzResources = normalizeStoredResources(record);
+        // A code that did not bind resources at authorize is treated as a
+        // client with no bound set: token-only resource naming is permitted
+        // (subject to the allow-list) per D-T11-1 Option A.
         if (authzResources.length > 0 && requested.length > 0 && !isSubset(requested, authzResources)) {
           throw new OAuthError('invalid_target', 'resource is not a subset of authorized resources');
         }
