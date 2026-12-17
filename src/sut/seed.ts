@@ -327,9 +327,10 @@ function parseProtectedResources(raw: unknown, clientIds: ReadonlySet<string>): 
     pathKeys.add(pathKey);
     let scopesSupported: string[] | undefined;
     if (pr.scopes !== undefined || pr.scopes_supported !== undefined) {
-      const key = pr.scopes_supported !== undefined ? 'scopes_supported' : 'scopes';
+      // `scopes` is the contract spelling; `scopes_supported` is tolerated
+      // because the card spec names the metadata spelling in seeds.
+      const key = pr.scopes !== undefined ? 'scopes' : 'scopes_supported';
       scopesSupported = uniqueStrings(strArray(pr, key, at), at, key);
-      if (scopesSupported.length === 0) fail(`${at}: ${key} must be nonempty`);
     }
     const allowedClients = pr.allowed_clients === undefined ? undefined : uniqueStrings(strArray(pr, 'allowed_clients', at), at, 'allowed_clients', clientIds);
     return { resource, ...(scopesSupported ? { scopesSupported } : {}), ...(allowedClients ? { allowedClients } : {}) };

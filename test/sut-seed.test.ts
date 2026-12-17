@@ -302,11 +302,13 @@ test('protected_resources defaults to empty and valid entries parse into Seed', 
     protectedResource,
     { resource: 'https://resource.example.com/api/v2', scopes: ['read', 'write'], allowed_clients: [] },
     { resource: 'https://resource.example.com/plain' },
+    { resource: 'https://resource.example.com/empty-scopes', scopes_supported: [], allowed_clients: [] },
   ] }));
   assert.deepEqual(seed.protectedResources, [
     { resource: protectedResource.resource, scopesSupported: ['read'], allowedClients: ['c'] },
     { resource: 'https://resource.example.com/api/v2', scopesSupported: ['read', 'write'], allowedClients: [] },
     { resource: 'https://resource.example.com/plain' },
+    { resource: 'https://resource.example.com/empty-scopes', scopesSupported: [], allowedClients: [] },
   ]);
 });
 
@@ -323,7 +325,6 @@ test('protected_resources rejects malformed arrays, resources, scopes and client
   rejectsResource((pr) => { pr.resource = 'https://resource.example.com/a//b'; }, /dot or empty segments/);
   rejectsResource((pr) => { pr.resource = 'https://resource.example.com/a/./b'; }, /dot or empty segments/);
   rejectsResource((pr) => { pr.nope = 1; }, /unknown property "nope"/);
-  rejectsResource((pr) => { pr.scopes_supported = []; }, /nonempty/);
   rejectsResource((pr) => { pr.scopes_supported = ['a b']; }, /invalid scopes_supported entry/);
   rejectsResource((pr) => { pr.scopes_supported = ['a', 'a']; }, /invalid scopes_supported entry/);
   rejectsResource((pr) => { pr.scopes_supported = [1]; }, /strings/);
