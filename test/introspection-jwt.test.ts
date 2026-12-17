@@ -288,3 +288,78 @@ test('JWT introspection returns active:false for a same-owner token aimed at ano
     await h.close();
   }
 });
+
+// RFC 9701 §5 / RFC 6749 §4.4.2: a client_credentials grant that omits scope
+// defaults the effective scope to the client's registered scopes.
+test('client_credentials without scope defaults to the client scopes and introspects with token_introspection.scope', async () => {
+  const h = await setup({
+    entries: [{ kid: 'ec', alg: 'ES256', privateKeyPem: pemFor('ES256') }],
+    defaultAlg: 'ES256',
+  });
+  try {
+    const tok = await h.post('/oauth/token', { grant_type: 'client_credentials', client_id: 'client-es', client_secret: SECRET });
+    assert.equal(tok.statusCode, 200, tok.body);
+    assert.equal(tok.json().scope, 'read');
+    const at = tok.json().access_token;
+    assert.equal(decodeJwt(at).scope, 'read');
+
+    const res = await h.post('/oauth/introspect', { token: at }, { ...ACCEPT_JWT, authorization: basic('client-es') });
+    assert.equal(res.statusCode, 200, res.body);
+    assert.match(res.headers['content-type'] ?? '', /^application\/token-introspection\+jwt/);
+    const { payload } = await verifyAgainstJwks(h, res.body, ['ES256']);
+    const ti = payload.token_introspection as Record<string, unknown>;
+    assert.equal(ti.active, true);
+    assert.equal(ti.scope, 'read');
+    assert.equal(ti.client_id, 'client-es');
+    const top = decodeJwt(res.body);
+    assert.equal(top.client_id, undefined);
+  } finally {
+    await h.close();
+  }
+});
+
+// RFC 6749 §4.4.2: a client_credentials grant with an explicit subset narrows scope.
+test('client_credentials with an explicit allowed scope subset narrows the effective scope', async () => {
+  const h = await setup({
+    entries: [{ kid: 'ec', alg: 'ES256', privateKeyPem: pemFor('ES256') }],
+    defaultAlg: 'ES256',
+  });
+  try {
+    const caller = await h.store.getClient('client-es');
+    assert.ok(caller);
+    await h.store.saveClient({ ...caller, scopes: ['read', 'write'] });
+    const tok = await h.post('/oauth/token', { grant_type: 'client_credentials', client_id: 'client-es', client_secret: SECRET, scope: 'read' });
+    assert.equal(tok.statusCode, 200, tok.body);
+    assert.equal(tok.json().scope, 'read');
+    assert.equal(decodeJwt(tok.json().access_token).scope, 'read');
+  } finally {
+    await h.close();
+  }
+});
+
+// RFC 6749 §4.4.2: a client with empty registered scopes omits scope cleanly.
+test('client_credentials for an empty-scopes client omits token_introspection.scope', async () => {
+  const h = await setup({
+    entries: [{ kid: 'ec', alg: 'ES256', privateKeyPem: pemFor('ES256') }],
+    defaultAlg: 'ES256',
+  });
+  try {
+    const caller = await h.store.getClient('client-es');
+    assert.ok(caller);
+    await h.store.saveClient({ ...caller, scopes: [] });
+    const tok = await h.post('/oauth/token', { grant_type: 'client_credentials', client_id: 'client-es', client_secret: SECRET });
+    assert.equal(tok.statusCode, 200, tok.body);
+    assert.equal(tok.json().scope, undefined);
+    const at = tok.json().access_token;
+    assert.equal(decodeJwt(at).scope, undefined);
+
+    const res = await h.post('/oauth/introspect', { token: at }, { ...ACCEPT_JWT, authorization: basic('client-es') });
+    assert.equal(res.statusCode, 200, res.body);
+    const { payload } = await verifyAgainstJwks(h, res.body, ['ES256']);
+    const ti = payload.token_introspection as Record<string, unknown>;
+    assert.equal(ti.active, true);
+    assert.equal(ti.scope, undefined);
+  } finally {
+    await h.close();
+  }
+});

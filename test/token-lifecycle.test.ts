@@ -122,6 +122,47 @@ test('client_credentials issues no refresh token', async () => {
   await done(s);
 });
 
+// RFC 6749 §4.4.2 / RFC 9701 §5: omitting scope defaults to the client's registered scopes.
+test('client_credentials without scope defaults to the client scopes', async () => {
+  const s = await setup();
+  const res = await token(s.server, { grant_type: 'client_credentials', client_id: 'conf', client_secret: SECRET });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  assert.equal(body.scope, 'openid read write');
+  const { payload } = await verifyJwt(body.access_token, s.signer, ISSUER, 'conf');
+  assert.equal(payload.scope, 'openid read write');
+  await done(s);
+});
+
+// RFC 6749 §4.4.2: an explicit allowed subset is honored verbatim.
+test('client_credentials with an explicit allowed scope subset narrows scope', async () => {
+  const s = await setup();
+  const res = await token(s.server, { grant_type: 'client_credentials', client_id: 'conf', client_secret: SECRET, scope: 'read write' });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.json().scope, 'read write');
+  assert.equal(decodeJwt(res.json().access_token).scope, 'read write');
+  await done(s);
+});
+
+// RFC 6749 §4.4.2: a client with no registered scopes omits scope cleanly.
+test('client_credentials for a client with empty scopes omits scope without error', async () => {
+  const s = await setup();
+  await s.store.saveClient({
+    clientId: 'empty-scopes',
+    clientSecretHash: await hashClientSecret('empty-secret'),
+    redirectUris: [CB],
+    grantTypes: ['client_credentials'],
+    scopes: [],
+    enabled: true,
+  });
+  const res = await token(s.server, { grant_type: 'client_credentials', client_id: 'empty-scopes', client_secret: 'empty-secret' });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(res.json().scope, undefined);
+  const at = res.json().access_token;
+  assert.equal(decodeJwt(at).scope, undefined);
+  await done(s);
+});
+
 // -- Authorization Code + Refresh Token --
 
 async function exchangeCode(server: FastifyInstance, params: Record<string, string> = {}, extraToken: Record<string, string> = {}) {

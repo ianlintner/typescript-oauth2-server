@@ -1129,8 +1129,9 @@ export function registerOAuthRoutes(
       if (!client.grantTypes.includes('client_credentials')) throw new OAuthError('unauthorized_client');
       const jkt = await tokenEndpointProof(req);
 
-      const scope = (single(form, 'scope') ?? '').trim();
-      const scopesList = scope ? scope.split(' ') : [];
+      const rawScope = (single(form, 'scope') ?? '').trim();
+      const scope = rawScope === '' ? client.scopes.filter(Boolean).join(' ') : rawScope;
+      const scopesList = scope === '' ? [] : scope.split(' ');
       if (scopesList.some((s) => !client.scopes.includes(s))) throw new OAuthError('invalid_scope');
       const resource = requestedResource(client, form);
 
