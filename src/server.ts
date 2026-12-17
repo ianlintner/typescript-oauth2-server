@@ -12,6 +12,7 @@ import type { ConformanceControls } from './sut/capabilities.js';
 import { registerConformanceRoutes } from './sut/capabilities.js';
 import { registerSocialLoginRoutes } from './social-login.js';
 import type { SocialProviders } from './config.js';
+import { parseAcrValuesSupported } from './protected-resource.js';
 
 export interface ConformanceReadiness {
   seedApplied: boolean;
@@ -97,6 +98,8 @@ export interface Deps {
   trustProxy?: boolean | string | undefined;
   /** RFC 8705 trusted-proxy mTLS; absent means mTLS auth and bound tokens are disabled. */
   mtls?: MtlsConfig | undefined;
+  /** ACR values advertised in discovery; invalid values fail closed at startup. */
+  acrValuesSupported?: readonly string[] | undefined;
   /** Span boundary with fixed, secret-free names; caller controls exporter and sampling. */
   trace?: ((name: string) => () => void) | undefined;
   /** Known social providers and the secret used to sign their one-time state cookie. */
@@ -115,6 +118,9 @@ export interface Deps {
 const DEFAULT_BODY_LIMIT = 64 * 1024;
 
 export function buildServer(deps: Deps): FastifyInstance {
+  // Fail closed before any listener or route is created: invalid ACR values
+  // are a configuration error, not a runtime discovery surprise.
+  parseAcrValuesSupported(deps.acrValuesSupported);
   // Forwarding headers are only honored when the operator names the trusted proxy hop(s).
   const app = Fastify({
     http: { maxHeaderSize: 32768 },

@@ -111,6 +111,7 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     clock: systemClock,
     random: cryptoRandom,
     issuer: config.issuer,
+    acrValuesSupported: config.acrValuesSupported,
     // The operations conformance profile scrapes /metrics; conformance mode is
     // guarded and loopback-only, so it never exposes this on a public interface.
     metrics: mode.enabled || config.metricsEnabled ? new Metrics() : undefined,
