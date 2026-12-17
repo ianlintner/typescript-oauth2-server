@@ -7,7 +7,7 @@ import { Metrics } from '../src/metrics.js';
 import { buildServer } from '../src/server.js';
 import { cryptoRandom } from '../src/runtime.js';
 import { DPOP_SIGNING_ALGS } from '../src/dpop.js';
-import { DEFAULT_ACR_VALUES_SUPPORTED, formatWwwAuthenticate, parseAcrValuesSupported } from '../src/protected-resource.js';
+import { formatWwwAuthenticate, parseAcrValuesSupported } from '../src/protected-resource.js';
 
 const ISSUER = 'https://auth.example.test';
 const RESOURCE_URL = '/.well-known/oauth-protected-resource';
@@ -55,7 +55,6 @@ test('RFC 9728 metadata: headers, issuer-pinned fields and no request-derived ho
     assert.ok(body.bearer_methods_supported.every((m: unknown) => ['header', 'body', 'query'].includes(String(m))));
     assert.ok(Array.isArray(body.scopes_supported) && body.scopes_supported.length > 0);
     assert.deepEqual(body.dpop_signing_alg_values_supported, [...DPOP_SIGNING_ALGS]);
-    assert.deepEqual(body.acr_values_supported, [...DEFAULT_ACR_VALUES_SUPPORTED]);
     for (const key of Object.keys(body)) {
       assert.doesNotMatch(key, FORBIDDEN, `secret-like metadata key: ${key}`);
       assert.ok(!JWK_PRIVATE.includes(key), `private JWK field in metadata: ${key}`);
@@ -81,15 +80,15 @@ test('HEAD is supported and the app 404 handler applies to the discovery route',
   });
 });
 
-test('userinfo 401 challenges: Bearer carries resource_metadata, DPoP never does', async () => {
+test('userinfo 401 challenges: Bearer is exact per RFC 6750, DPoP never adds resource_metadata', async () => {
   await withServer({}, async ({ server }) => {
     const missing = await server.inject('/oauth/userinfo');
     assert.equal(missing.statusCode, 401);
-    assert.match(String(missing.headers['www-authenticate']), /^Bearer\b.*resource_metadata="[^"]*\/[\w.-]*\.well-known\/oauth-protected-resource"/);
+    assert.equal(missing.headers['www-authenticate'], 'Bearer');
 
     const badBearer = await server.inject({ method: 'GET', url: '/oauth/userinfo', headers: { authorization: 'Bearer not-a-jwt' } });
     assert.equal(badBearer.statusCode, 401);
-    assert.match(String(badBearer.headers['www-authenticate']), /^Bearer\b.*error="invalid_token".*resource_metadata="[^"]*\/[\w.-]*\.well-known\/oauth-protected-resource"/);
+    assert.equal(badBearer.headers['www-authenticate'], 'Bearer error="invalid_token"');
 
     const badDpop = await server.inject({ method: 'GET', url: '/oauth/userinfo', headers: { authorization: 'DPoP not-a-jwt' } });
     assert.equal(badDpop.statusCode, 401);
@@ -98,14 +97,14 @@ test('userinfo 401 challenges: Bearer carries resource_metadata, DPoP never does
   });
 });
 
-test('expired/possibly revoked token challenge keeps DPoP and adds resource_metadata for Bearer', async () => {
+test('expired/possibly revoked token challenge keeps DPoP and exact Bearer error', async () => {
   await withServer({}, async ({ server, privateKey }) => {
     const token = await new SignJWT({ sub: 'u1', client_id: 'c1', aud: 'c1', scope: 'openid', jti: 'unknown-jti' })
       .setProtectedHeader({ alg: 'ES256', kid: 'k1', typ: 'JWT' })
       .setIssuer(ISSUER).setIssuedAt(1_000_000).setExpirationTime(2_000_000).sign(privateKey);
     const bearer = await server.inject({ method: 'GET', url: '/oauth/userinfo', headers: { authorization: `Bearer ${token}` } });
     assert.equal(bearer.statusCode, 401);
-    assert.match(String(bearer.headers['www-authenticate']), /^Bearer\b.*error="invalid_token".*resource_metadata=/);
+    assert.equal(bearer.headers['www-authenticate'], 'Bearer error="invalid_token"');
     const dpop = await server.inject({ method: 'GET', url: '/oauth/userinfo', headers: { authorization: `DPoP ${token}` } });
     assert.equal(dpop.statusCode, 401);
     assert.equal(dpop.headers['www-authenticate'], 'DPoP error="invalid_token"');
@@ -113,15 +112,15 @@ test('expired/possibly revoked token challenge keeps DPoP and adds resource_meta
 });
 
 test('formatWwwAuthenticate helper preserves the documented shapes', () => {
-  assert.equal(formatWwwAuthenticate('Bearer', ISSUER), `Bearer resource_metadata="${ISSUER}/.well-known/oauth-protected-resource"`);
-  assert.equal(formatWwwAuthenticate('Bearer', ISSUER, 'invalid_token'), `Bearer error="invalid_token", resource_metadata="${ISSUER}/.well-known/oauth-protected-resource"`);
+  assert.equal(formatWwwAuthenticate('Bearer', ISSUER), 'Bearer');
+  assert.equal(formatWwwAuthenticate('Bearer', ISSUER, 'invalid_token'), 'Bearer error="invalid_token"');
   assert.equal(formatWwwAuthenticate('DPoP', ISSUER), 'DPoP');
   assert.equal(formatWwwAuthenticate('DPoP', ISSUER, 'invalid_token'), 'DPoP error="invalid_token"');
 });
 
 test('acr_values_supported is published by both discovery documents and validated at startup', async () => {
   await withServer({ acrValuesSupported: ['urn:example:acr:high'] }, async ({ server }) => {
-    for (const url of ['/.well-known/oauth-authorization-server', '/.well-known/openid-configuration', RESOURCE_URL]) {
+    for (const url of ['/.well-known/oauth-authorization-server', '/.well-known/openid-configuration']) {
       const body = (await server.inject(url)).json();
       assert.ok(Array.isArray(body.acr_values_supported));
       assert.ok(body.acr_values_supported.length > 0);

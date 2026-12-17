@@ -1528,7 +1528,7 @@ export function registerOAuthRoutes(
     return reply
       .header('content-type', 'application/json; charset=utf-8')
       .header('cache-control', 'public, max-age=3600')
-      .send(protectedResourceMetadata(deps.issuer, acrValues, deps.mtls));
+      .send(protectedResourceMetadata(deps.issuer, deps.mtls));
   });
 
   app.get('/.well-known/oauth-authorization-server', async (_req, reply) => {

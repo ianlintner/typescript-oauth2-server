@@ -34,8 +34,7 @@ export function validateAcrValuesSupported(raw: string | undefined): readonly st
 }
 
 /** RFC 9728 §3 protected resource metadata. `issuer` is the configured value, never request-derived. */
-export function protectedResourceMetadata(issuer: string, acrValuesSupported?: readonly string[], mtls?: MtlsConfig): Record<string, unknown> {
-  const acrValues = parseAcrValuesSupported(acrValuesSupported);
+export function protectedResourceMetadata(issuer: string, mtls?: MtlsConfig): Record<string, unknown> {
   const metadata: Record<string, unknown> = {
     resource: issuer,
     authorization_servers: [issuer],
@@ -43,7 +42,6 @@ export function protectedResourceMetadata(issuer: string, acrValuesSupported?: r
     bearer_methods_supported: ['header'],
     scopes_supported: ['openid', 'profile', 'email'],
     dpop_signing_alg_values_supported: [...DPOP_SIGNING_ALGS],
-    acr_values_supported: [...acrValues],
     ...(mtls ? { tls_client_certificate_bound_access_tokens: true } : {}),
   };
   const leaked = Object.keys(metadata).filter((key) => FORBIDDEN.test(key));
@@ -51,9 +49,17 @@ export function protectedResourceMetadata(issuer: string, acrValuesSupported?: r
   return metadata;
 }
 
-/** RFC 9728 §5.1: Bearer challenges carry `resource_metadata`; DPoP challenges never do. */
-export function formatWwwAuthenticate(scheme: 'Bearer' | 'DPoP', issuer: string, error?: string): string {
+/**
+ * RFC 6750 §3 / §3.1 Bearer challenge and RFC 9449 §7 DPoP challenge.
+ * `issuer` is accepted for signature stability but the RFC 9728 §5.1
+ * `resource_metadata` parameter is deliberately NOT emitted: it is a MAY-level
+ * advertisement that the stable RFC 6750 exact-match scenarios
+ * (`RFC6750-3-missing-token-challenge`, `RFC6750-3.1-invalid-token-error-attribute`)
+ * forbid on `/oauth/userinfo` (they pin the challenge to exactly `Bearer` /
+ * `Bearer error="invalid_token"`). Emitting it regresses the token-lifecycle
+ * and oidc-basic profiles; the RFC 9728 §5.1 defer is owned by the R-10 epic.
+ */
+export function formatWwwAuthenticate(scheme: 'Bearer' | 'DPoP', _issuer: string, error?: string): string {
   if (scheme === 'DPoP') return error ? `DPoP error="${error}"` : 'DPoP';
-  const resourceMetadata = `resource_metadata="${issuer}/.well-known/oauth-protected-resource"`;
-  return error ? `Bearer error="${error}", ${resourceMetadata}` : `Bearer ${resourceMetadata}`;
+  return error ? `Bearer error="${error}"` : 'Bearer';
 }
