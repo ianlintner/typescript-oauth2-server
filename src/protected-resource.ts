@@ -1,0 +1,59 @@
+/**
+ * RFC 9728 Protected Resource Metadata and RFC 6750 §3 Bearer challenges.
+ * Pure helpers only: no Fastify, no store, no request-derived values.
+ */
+import { DPOP_SIGNING_ALGS } from './dpop.js';
+import type { MtlsConfig } from './mtls.js';
+
+export const DEFAULT_ACR_VALUES_SUPPORTED = ['urn:example:acr:basic', 'urn:mace:incommon:iap:silver'] as const;
+
+const FORBIDDEN = /[Ss]ecret|[Pp]rivate_|[Pp]assword|^d$|^k$/;
+const MAX_ACR_VALUES = 32;
+const MAX_ACR_LENGTH = 256;
+
+/** Resolve and validate the advertised ACR values; invalid input fails closed at startup. */
+export function parseAcrValuesSupported(values: readonly string[] | undefined): readonly string[] {
+  if (values === undefined) return DEFAULT_ACR_VALUES_SUPPORTED;
+  if (!Array.isArray(values) || values.length === 0 || values.length > MAX_ACR_VALUES) {
+    throw new Error(`acrValuesSupported must contain 1 to ${MAX_ACR_VALUES} entries`);
+  }
+  const seen = new Set<string>();
+  for (const value of values) {
+    if (typeof value !== 'string' || value.length === 0 || value.length > MAX_ACR_LENGTH || /\s/.test(value) || seen.has(value)) {
+      throw new Error('acrValuesSupported entries must be unique, nonempty and without internal whitespace');
+    }
+    seen.add(value);
+  }
+  return [...values];
+}
+
+/** Environment form: comma-separated, trimmed, with the same bounds as the programmatic form. */
+export function validateAcrValuesSupported(raw: string | undefined): readonly string[] {
+  if (raw === undefined) return DEFAULT_ACR_VALUES_SUPPORTED;
+  return parseAcrValuesSupported(raw.split(',').map((entry) => entry.trim()));
+}
+
+/** RFC 9728 §3 protected resource metadata. `issuer` is the configured value, never request-derived. */
+export function protectedResourceMetadata(issuer: string, acrValuesSupported?: readonly string[], mtls?: MtlsConfig): Record<string, unknown> {
+  const acrValues = parseAcrValuesSupported(acrValuesSupported);
+  const metadata: Record<string, unknown> = {
+    resource: issuer,
+    authorization_servers: [issuer],
+    jwks_uri: `${issuer}/.well-known/jwks.json`,
+    bearer_methods_supported: ['header'],
+    scopes_supported: ['openid', 'profile', 'email'],
+    dpop_signing_alg_values_supported: [...DPOP_SIGNING_ALGS],
+    acr_values_supported: [...acrValues],
+    ...(mtls ? { tls_client_certificate_bound_access_tokens: true } : {}),
+  };
+  const leaked = Object.keys(metadata).filter((key) => FORBIDDEN.test(key));
+  if (leaked.length > 0) throw new Error(`protected resource metadata contains a forbidden key: ${leaked.join(', ')}`);
+  return metadata;
+}
+
+/** RFC 9728 §5.1: Bearer challenges carry `resource_metadata`; DPoP challenges never do. */
+export function formatWwwAuthenticate(scheme: 'Bearer' | 'DPoP', issuer: string, error?: string): string {
+  if (scheme === 'DPoP') return error ? `DPoP error="${error}"` : 'DPoP';
+  const resourceMetadata = `resource_metadata="${issuer}/.well-known/oauth-protected-resource"`;
+  return error ? `Bearer error="${error}", ${resourceMetadata}` : `Bearer ${resourceMetadata}`;
+}

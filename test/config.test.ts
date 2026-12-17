@@ -318,6 +318,17 @@ test('legacy config keeps its ES256 default with no keyring entries', () => {
   assert.equal(c.signingKeyId, 'k1');
 });
 
+test('OAUTH2_ACR_VALUES_SUPPORTED defaults, parses comma-separated values and fails closed', () => {
+  assert.deepEqual(loadConfig(dev).acrValuesSupported, ['urn:example:acr:basic', 'urn:mace:incommon:iap:silver']);
+  assert.deepEqual(loadConfig(prod).acrValuesSupported, ['urn:example:acr:basic', 'urn:mace:incommon:iap:silver']);
+  assert.deepEqual(loadConfig({ ...dev, OAUTH2_ACR_VALUES_SUPPORTED: ' urn:example:low , urn:example:high ' }).acrValuesSupported,
+    ['urn:example:low', 'urn:example:high']);
+  for (const bad of ['', '  ', 'a,,b', 'urn:a b', 'a,a', 'x'.repeat(257),
+    Array.from({ length: 33 }, (_, i) => `acr-${i}`).join(',')]) {
+    rejects({ ...dev, OAUTH2_ACR_VALUES_SUPPORTED: bad }, /OAUTH2_ACR_VALUES_SUPPORTED/);
+  }
+});
+
 test('keyring config errors name the offending kid/alg and never echo PEM material', () => {
   const dir = mkdtempSync(join(tmpdir(), 'oauth2-keyring-'));
   try {

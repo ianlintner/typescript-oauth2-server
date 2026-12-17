@@ -16,6 +16,7 @@ import type { LogoutContext, SessionParticipation } from './session.js';
 import { TOKEN_EXCHANGE_GRANT_TYPE, tokenExchangeGrant } from './token-exchange.js';
 import type { ClientRecord, Clock, Jwks, Random, Signer, Store, TrustedIssuerRecord } from './ports.js';
 import { failureKey, resolveThrottle, tooManyRequests, type ThrottleConfig } from './throttle.js';
+import { formatWwwAuthenticate, parseAcrValuesSupported, protectedResourceMetadata } from './protected-resource.js';
 
 export const CODE_TTL_SECONDS = 60;
 export const ACCESS_TOKEN_TTL_SECONDS = 3600;
@@ -150,6 +151,8 @@ export interface OAuthDeps {
   sessionParticipation?: SessionParticipation | undefined;
   /** Single internal hook for back-/front-channel notification (tickets 4/5 consume it). */
   onLogout?: ((ctx: LogoutContext) => void | Promise<void>) | undefined;
+  /** ACR values advertised in discovery; invalid values fail closed at startup. */
+  acrValuesSupported?: readonly string[] | undefined;
 }
 
 export interface UserClaims {
@@ -633,6 +636,7 @@ export function registerOAuthRoutes(
     bounded: { rateLimit: { max: number; timeWindow: number } } | false;
   },
 ): void {
+  const acrValues = parseAcrValuesSupported(deps.acrValuesSupported);
   const refreshTtl = deps.refreshTokenTtl ?? DEFAULT_REFRESH_TOKEN_TTL_SECONDS;
   // Per-source bounds are declared inline on the routed endpoints so static analysis can see them;
   // the @fastify/rate-limit plugin enforces them. `bounded: false` maps to an effectively unlimited max.
@@ -1474,7 +1478,7 @@ export function registerOAuthRoutes(
   // and the supports() API. External verification is independent of our keyring.
   const canVerify = (alg: string) => !alg.startsWith('ML-DSA-') ||
     (SubtleCrypto.supports?.('verify', alg) && SubtleCrypto.supports('importKey', alg, 'jwk'));
-  const serverMetadata = {
+  const serverMetadata: Record<string, unknown> = {
     issuer: deps.issuer,
     authorization_endpoint: `${deps.issuer}/oauth/authorize`,
     token_endpoint: `${deps.issuer}/oauth/token`,
@@ -1517,7 +1521,15 @@ export function registerOAuthRoutes(
     // RFC 9701 §7: advertise the algorithms used for JWT introspection responses.
     introspection_signing_alg_values_supported: [...deps.signer.algs()],
     dpop_signing_alg_values_supported: [...DPOP_SIGNING_ALGS],
-  } as const;
+    acr_values_supported: [...acrValues],
+  };
+
+  app.get('/.well-known/oauth-protected-resource', async (_req, reply) => {
+    return reply
+      .header('content-type', 'application/json; charset=utf-8')
+      .header('cache-control', 'public, max-age=3600')
+      .send(protectedResourceMetadata(deps.issuer, acrValues, deps.mtls));
+  });
 
   app.get('/.well-known/oauth-authorization-server', async (_req, reply) => {
     return reply.header('content-type', 'application/json').send(serverMetadata);
@@ -1533,21 +1545,21 @@ export function registerOAuthRoutes(
   app.get('/oauth/userinfo', { config: { rateLimit: { max: bounded.rateLimit.max, timeWindow: bounded.rateLimit.timeWindow } } }, async (req, reply) => {
     const presented = presentedToken(req);
     if (!presented) {
-      return reply.status(401).header('www-authenticate', 'Bearer').send({ error: 'invalid_token' });
+      return reply.status(401).header('www-authenticate', formatWwwAuthenticate('Bearer', deps.issuer)).send({ error: 'invalid_token' });
     }
     const { token, scheme } = presented;
 
     // Verify the JWT
     const payload = await verifyAccessJwt(deps, token);
     if (!payload) {
-      return reply.status(401).header('www-authenticate', `${scheme} error="invalid_token"`).send({ error: 'invalid_token' });
+      return reply.status(401).header('www-authenticate', formatWwwAuthenticate(scheme, deps.issuer, 'invalid_token')).send({ error: 'invalid_token' });
     }
 
     // RFC 9449 §7: a sender-constrained token needs the DPoP scheme plus a fresh proof (ath) from the bound key,
     // and the DPoP scheme is not valid for an unbound token. Never downgrade to Bearer.
     const bound = boundJkt(payload);
     if ((bound !== null) !== (scheme === 'DPoP')) {
-      return reply.status(401).header('www-authenticate', `${bound !== null ? 'DPoP' : 'Bearer'} error="invalid_token"`).send({ error: 'invalid_token' });
+      return reply.status(401).header('www-authenticate', formatWwwAuthenticate(bound !== null ? 'DPoP' : 'Bearer', deps.issuer, 'invalid_token')).send({ error: 'invalid_token' });
     }
     if (bound !== null) {
       try {
@@ -1568,7 +1580,7 @@ export function registerOAuthRoutes(
     if (boundCert !== null) {
       const cert = presentedCertificate(deps.mtls, req.headers, req.raw.rawHeaders);
       if (!cert || !safeEqual(certThumbprint(cert), boundCert)) {
-        return reply.status(401).header('www-authenticate', `${scheme} error="invalid_token"`).send({ error: 'invalid_token' });
+        return reply.status(401).header('www-authenticate', formatWwwAuthenticate(scheme, deps.issuer, 'invalid_token')).send({ error: 'invalid_token' });
       }
     }
 
@@ -1576,7 +1588,7 @@ export function registerOAuthRoutes(
     // is another API is not usable here.
     const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
     if (typeof payload.client_id !== 'string' || audiences.length !== 1 || audiences[0] !== payload.client_id) {
-      return reply.status(401).header('www-authenticate', `${scheme} error="invalid_token"`).send({ error: 'invalid_token' });
+      return reply.status(401).header('www-authenticate', formatWwwAuthenticate(scheme, deps.issuer, 'invalid_token')).send({ error: 'invalid_token' });
     }
 
     // Verify token is still alive in store (not revoked)
@@ -1584,7 +1596,7 @@ export function registerOAuthRoutes(
     const stored = jti ? await deps.store.getAccessToken(jti, deps.clock.now()) : null;
     // A client_credentials token represents an application, not an end-user (sub === client_id).
     if (!stored || payload.sub === payload.client_id || !(await clientEnabled(deps, stored.clientId))) {
-      return reply.status(401).header('www-authenticate', 'Bearer error="invalid_token"').send({ error: 'invalid_token' });
+      return reply.status(401).header('www-authenticate', formatWwwAuthenticate(scheme, deps.issuer, 'invalid_token')).send({ error: 'invalid_token' });
     }
     const claims = claimsForScope(stored.scope, deps.userClaims?.(stored.subject) ?? null);
     return reply.header('content-type', 'application/json').send({ ...claims, sub: payload.sub });

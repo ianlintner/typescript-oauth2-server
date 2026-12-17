@@ -4,6 +4,7 @@ import { DEFAULT_SWEEP_INTERVAL_SECONDS } from './sweep.js';
 import { X509Certificate } from 'node:crypto';
 import { DEFAULT_CERT_HEADER, type MtlsConfig } from './mtls.js';
 import { SUPPORTING_ALGS, resolveLegacyDefaultAlg, validateSigningKeyMaterial, type KeyringEntry, type KeyringMaterial } from './signer.js';
+import { validateAcrValuesSupported } from './protected-resource.js';
 
 export class ConfigError extends Error {
   constructor(message: string) {
@@ -174,6 +175,8 @@ export interface Config {
   maxDelegationDepth: number;
   /** Comma-separated proxy IPs/CIDRs whose X-Forwarded-For is trusted; undefined = trust none. */
   trustedProxies: string | undefined;
+  /** ACR values advertised in discovery. Defaults when OAUTH2_ACR_VALUES_SUPPORTED is unset. */
+  acrValuesSupported: readonly string[];
   /** RFC 9449 §8 DPoP nonces: 'off' (default) or 'required' (every proof must carry a server nonce). */
   dpopNonce: 'off' | 'required';
   /** Social providers known to this server; configured only with both credentials. */
@@ -419,6 +422,13 @@ export function loadConfig(env: Env): Config {
     trustedProxies = entries.join(',');
   }
 
+  let acrValuesSupported: readonly string[];
+  try {
+    acrValuesSupported = validateAcrValuesSupported(env.OAUTH2_ACR_VALUES_SUPPORTED);
+  } catch (err) {
+    throw new ConfigError(`OAUTH2_ACR_VALUES_SUPPORTED ${err instanceof Error ? err.message : 'is invalid'}`);
+  }
+
   const dpopNonce = env.OAUTH2_DPOP_NONCE ?? 'off';
   if (dpopNonce !== 'off' && dpopNonce !== 'required') throw new ConfigError('OAUTH2_DPOP_NONCE must be off or required');
 
@@ -489,6 +499,7 @@ export function loadConfig(env: Env): Config {
     sweepIntervalSeconds,
     maxDelegationDepth,
     trustedProxies,
+    acrValuesSupported,
     dpopNonce,
     socialProviders: parseSocialProviders(env, conformance),
     rateLimit,
