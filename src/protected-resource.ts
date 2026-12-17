@@ -9,8 +9,6 @@ import type { MtlsConfig } from './mtls.js';
 export interface ProtectedResourceConfig {
   readonly resource: string;
   readonly scopesSupported?: readonly string[] | undefined;
-  /** Seeded RFC 8707 client allow-list; empty means no client may request this resource. */
-  readonly allowedClients?: readonly string[] | undefined;
 }
 
 /** Exact path-insertion key: the URL pathname after its leading slash, literally. */
@@ -21,7 +19,8 @@ export function protectedResourcePathKey(resource: string): string | null {
   } catch {
     return null;
   }
-  if (!/^https?:\/\//.test(resource) || url.hash !== '' || url.search !== '' || url.pathname === '/' || url.pathname === '') return null;
+  if (!/^https?:\/\//.test(resource) || url.hash !== '' || url.search !== '' || url.username !== '' || url.password !== ''
+    || url.pathname === '/' || url.pathname === '') return null;
   const path = url.pathname.slice(1);
   if (path.split('/').some((s) => s === '' || s === '.' || s === '..' || /%2e|%2f|%5c/i.test(s))) return null;
   return path;
