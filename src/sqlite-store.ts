@@ -5,130 +5,7 @@ import type {
   TrustedIssuerRecord, WindowCount,
 } from './ports.js';
 import { REFRESH_ID_PREFIX } from './token-digest.js';
-
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS clients (
-  client_id TEXT PRIMARY KEY,
-  client_secret_hash TEXT,
-  redirect_uris TEXT NOT NULL,
-  grant_types TEXT NOT NULL,
-  scopes TEXT NOT NULL,
-  enabled INTEGER NOT NULL,
-  registration TEXT,
-  token_endpoint_auth_method TEXT,
-  client_secret_key TEXT,
-  jwks TEXT,
-  jwks_uri TEXT,
-  resources TEXT,
-  allowed_actors TEXT,
-  require_signed_request_object INTEGER,
-  authorization_details_types TEXT,
-  post_logout_redirect_uris TEXT,
-  backchannel_logout_uri TEXT,
-  backchannel_logout_session_required INTEGER,
-  frontchannel_logout_uri TEXT,
-  frontchannel_logout_session_required INTEGER,
-  id_token_signed_response_alg TEXT,
-  introspection_signed_response_alg TEXT,
-  default_signing_alg TEXT,
-  mtls TEXT
-);
-CREATE TABLE IF NOT EXISTS authorization_codes (
-  code_hash TEXT PRIMARY KEY,
-  client_id TEXT NOT NULL REFERENCES clients(client_id),
-  redirect_uri TEXT NOT NULL,
-  subject TEXT NOT NULL,
-  scope TEXT NOT NULL,
-  code_challenge TEXT NOT NULL,
-  expires_at INTEGER NOT NULL,
-  consumed_at INTEGER,
-  nonce TEXT,
-  auth_time INTEGER,
-  auth_time_required INTEGER,
-  acr TEXT,
-  authorization_details TEXT,
-  sid TEXT,
-  resources TEXT
-);
-CREATE TABLE IF NOT EXISTS access_tokens (
-  jti TEXT PRIMARY KEY,
-  client_id TEXT NOT NULL,
-  subject TEXT NOT NULL,
-  scope TEXT NOT NULL,
-  expires_at INTEGER NOT NULL,
-  revoked_at INTEGER,
-  token_hash TEXT,
-  acr TEXT,
-  auth_time INTEGER,
-  grant_id TEXT
-);
-CREATE TABLE IF NOT EXISTS refresh_tokens (
-  jti TEXT PRIMARY KEY,
-  client_id TEXT NOT NULL,
-  subject TEXT NOT NULL,
-  scope TEXT NOT NULL,
-  expires_at INTEGER NOT NULL,
-  family TEXT NOT NULL,
-  parent_jti TEXT,
-  consumed_at INTEGER,
-  revoked_at INTEGER,
-  revoked_by_replay_at INTEGER,
-  acr TEXT,
-  auth_time INTEGER,
-  dpop_jkt TEXT,
-  resource TEXT,
-  authorization_details TEXT,
-  sid TEXT
-);
-CREATE TABLE IF NOT EXISTS device_codes (
-  device_code_hash TEXT PRIMARY KEY,
-  user_code_hash TEXT NOT NULL UNIQUE,
-  client_id TEXT NOT NULL,
-  scope TEXT NOT NULL,
-  expires_at INTEGER NOT NULL,
-  interval INTEGER NOT NULL,
-  last_polled_at INTEGER,
-  status TEXT NOT NULL,
-  subject TEXT
-);
-CREATE TABLE IF NOT EXISTS par_requests (
-  request_uri_hash TEXT PRIMARY KEY,
-  client_id TEXT NOT NULL,
-  params TEXT NOT NULL,
-  expires_at INTEGER NOT NULL,
-  consumed_at INTEGER
-);
-CREATE TABLE IF NOT EXISTS dpop_proofs (
-  key TEXT PRIMARY KEY,
-  expires_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS rate_windows (
-  key TEXT PRIMARY KEY,
-  count INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_authorization_codes_expires ON authorization_codes(expires_at);
-CREATE INDEX IF NOT EXISTS idx_access_tokens_expires ON access_tokens(expires_at);
-CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires ON refresh_tokens(expires_at);
-CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family ON refresh_tokens(family);
-CREATE INDEX IF NOT EXISTS idx_device_codes_expires ON device_codes(expires_at);
-CREATE INDEX IF NOT EXISTS idx_device_codes_client ON device_codes(client_id);
-CREATE INDEX IF NOT EXISTS idx_par_requests_expires ON par_requests(expires_at);
-CREATE INDEX IF NOT EXISTS idx_par_requests_client ON par_requests(client_id);
-CREATE INDEX IF NOT EXISTS idx_dpop_proofs_expires ON dpop_proofs(expires_at);
-CREATE INDEX IF NOT EXISTS idx_rate_windows_expires ON rate_windows(expires_at);
-CREATE TABLE IF NOT EXISTS trusted_issuers (
-  id TEXT PRIMARY KEY,
-  issuer TEXT NOT NULL UNIQUE,
-  jwks TEXT,
-  jwks_uri TEXT,
-  allowed_audiences TEXT NOT NULL,
-  subject_mapping TEXT NOT NULL,
-  allowed_client_ids TEXT NOT NULL,
-  enabled INTEGER NOT NULL,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);`;
+import { migrateSqlite } from './migrations/sqlite.js';
 
 interface ClientRow {
   client_id: string;
@@ -888,62 +765,14 @@ export class SqliteStore implements Store {
 
   async #initialize(): Promise<void> {
     const db = new DatabaseSync(this.#path);
-    // busy_timeout must be set before journal_mode: node:sqlite's PRAGMA
-    // journal_mode does not honour a global timeout if the DB is freshly
-    // created and another process still holds the schema lock.
-    db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;');
-    db.exec(SCHEMA);
-    // Databases created before dynamic registration lack the column.
-    const cols = db.prepare('PRAGMA table_info(clients)').all() as unknown as Array<{ name: string }>;
-    if (!cols.some((c) => c.name === 'registration')) db.exec('ALTER TABLE clients ADD COLUMN registration TEXT');
-    // Databases created before private_key_jwt (RFC 7523 §2.2) lack the client key columns.
-    for (const col of ['token_endpoint_auth_method', 'jwks', 'jwks_uri', 'resources', 'mtls']) {
-      if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE clients ADD COLUMN ${col} TEXT`);
+    try {
+      await migrateSqlite(db);
+    } catch (err) {
+      // No leaked handle on failure: a partial migration must never outlive the
+      // attempt, and the caller must be able to retry from a clean state.
+      db.close();
+      throw err;
     }
-    // Databases created before client_secret_jwt lack the sealed client key column.
-    if (!cols.some((c) => c.name === 'client_secret_key')) db.exec('ALTER TABLE clients ADD COLUMN client_secret_key TEXT');
-    // Databases created before RFC 8693 token exchange lack the delegation allow-list column.
-    if (!cols.some((c) => c.name === 'allowed_actors')) db.exec('ALTER TABLE clients ADD COLUMN allowed_actors TEXT');
-    // Databases created before RFC 9101/9396 lack the JAR/RAR client columns.
-    if (!cols.some((c) => c.name === 'require_signed_request_object')) db.exec('ALTER TABLE clients ADD COLUMN require_signed_request_object INTEGER');
-    if (!cols.some((c) => c.name === 'authorization_details_types')) db.exec('ALTER TABLE clients ADD COLUMN authorization_details_types TEXT');
-    // Databases created before OIDC logout client registration lack the five metadata columns.
-    for (const [col, type] of [
-      ['post_logout_redirect_uris', 'TEXT'],
-      ['backchannel_logout_uri', 'TEXT'],
-      ['backchannel_logout_session_required', 'INTEGER'],
-      ['frontchannel_logout_uri', 'TEXT'],
-      ['frontchannel_logout_session_required', 'INTEGER'],
-    ] as const) {
-      if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE clients ADD COLUMN ${col} ${type}`);
-    }
-    // Leave existing rows NULL so they continue using the legacy signing algorithm.
-    for (const col of ['id_token_signed_response_alg', 'introspection_signed_response_alg', 'default_signing_alg']) {
-      if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE clients ADD COLUMN ${col} TEXT`);
-    }
-    const codeCols = db.prepare('PRAGMA table_info(authorization_codes)').all() as unknown as Array<{ name: string }>;
-    if (!codeCols.some(c => c.name === 'auth_time_required')) db.exec('ALTER TABLE authorization_codes ADD COLUMN auth_time_required INTEGER');
-    if (!codeCols.some(c => c.name === 'acr')) db.exec('ALTER TABLE authorization_codes ADD COLUMN acr TEXT');
-    if (!codeCols.some((c) => c.name === 'authorization_details')) db.exec('ALTER TABLE authorization_codes ADD COLUMN authorization_details TEXT');
-    // Databases created before T-LOGOUT lack the session-id columns.
-    if (!codeCols.some((c) => c.name === 'sid')) db.exec('ALTER TABLE authorization_codes ADD COLUMN sid TEXT');
-    if (!codeCols.some((c) => c.name === 'resources')) db.exec('ALTER TABLE authorization_codes ADD COLUMN resources TEXT');
-    // Databases created before DPoP (RFC 9449) support lack the refresh-token binding column.
-    const rtCols = db.prepare('PRAGMA table_info(refresh_tokens)').all() as unknown as Array<{ name: string }>;
-    if (!rtCols.some(c => c.name === 'acr')) db.exec('ALTER TABLE refresh_tokens ADD COLUMN acr TEXT');
-    if (!rtCols.some(c => c.name === 'auth_time')) db.exec('ALTER TABLE refresh_tokens ADD COLUMN auth_time INTEGER');
-    if (!rtCols.some((c) => c.name === 'dpop_jkt')) db.exec('ALTER TABLE refresh_tokens ADD COLUMN dpop_jkt TEXT');
-    if (!rtCols.some((c) => c.name === 'resource')) db.exec('ALTER TABLE refresh_tokens ADD COLUMN resource TEXT');
-    // Databases created before RFC 9396 support lack the RAR refresh-token column.
-    if (!rtCols.some((c) => c.name === 'authorization_details')) db.exec('ALTER TABLE refresh_tokens ADD COLUMN authorization_details TEXT');
-    if (!rtCols.some((c) => c.name === 'sid')) db.exec('ALTER TABLE refresh_tokens ADD COLUMN sid TEXT');
-    // Databases created before grant linking lack the access-token grant column.
-    const atCols = db.prepare('PRAGMA table_info(access_tokens)').all() as unknown as Array<{ name: string }>;
-    if (!atCols.some(c => c.name === 'acr')) db.exec('ALTER TABLE access_tokens ADD COLUMN acr TEXT');
-    if (!atCols.some(c => c.name === 'auth_time')) db.exec('ALTER TABLE access_tokens ADD COLUMN auth_time INTEGER');
-    if (!atCols.some((c) => c.name === 'grant_id')) db.exec('ALTER TABLE access_tokens ADD COLUMN grant_id TEXT');
-    // Indexed after the migration: an older database has no grant_id when SCHEMA runs.
-    db.exec('CREATE INDEX IF NOT EXISTS idx_access_tokens_grant ON access_tokens(grant_id);');
     this.#db = db;
   }
 
