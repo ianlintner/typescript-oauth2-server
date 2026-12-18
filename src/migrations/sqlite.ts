@@ -226,6 +226,8 @@ function applyColumnUpgrades(db: DatabaseSync): void {
 
 function buildStatus(applied: AppliedMigration[], storage: 'sqlite'): MigrationStatus {
   const validation = validateLedger(applied, new Map([[1, EXPECTED_CHECKSUM_1]]));
+  // Surface drift/tampering instead of silently reporting a clean status.
+  if (!validation.ok) throw new Error(validation.error);
   return {
     storage,
     currentVersion: validation.currentVersion,
@@ -235,22 +237,26 @@ function buildStatus(applied: AppliedMigration[], storage: 'sqlite'): MigrationS
   };
 }
 
+/** Fail closed on any foreign (non-OAuth2) user table in an unversioned DB. */
+function assertRecognizedSchema(db: DatabaseSync): void {
+  const foreign = userTables(db).filter((t) => !OAUTH2_TABLES.has(t));
+  if (foreign.length > 0) throw new Error(`unrecognized SQLite schema: foreign tables ${foreign.join(', ')}`);
+}
+
 /** Apply the v1 migration inside one `BEGIN IMMEDIATE` transaction. */
 function applyPending(db: DatabaseSync): MigrationStatus {
   if (!hasTable(db, LEDGER_TABLE_NAME)) {
     // Unversioned-layout predicate: preserve partial legacy fixtures.
-    const foreign = userTables(db).filter((t) => !OAUTH2_TABLES.has(t));
-    if (foreign.length > 0) throw new Error(`unrecognized SQLite schema: foreign tables ${foreign.join(', ')}`);
+    assertRecognizedSchema(db);
     runBaseline(db);
     insertV1(db);
     return buildStatus(readApplied(db), 'sqlite');
   }
 
-  // Existing ledger: validate before applying any DDL.
+  // Existing ledger: validate before applying any DDL, then re-run the idempotent
+  // baseline (restores an out-of-band-dropped legacy column); ledger row inserts once.
   const validation = validateLedger(readApplied(db), new Map([[1, EXPECTED_CHECKSUM_1]]));
   if (!validation.ok) throw new Error(validation.error);
-  // Run the idempotent baseline DDL on every open so a legacy column dropped
-  // out-of-band is restored; the ledger row itself is inserted only once.
   runBaseline(db);
   if (validation.pending.includes(1)) insertV1(db);
   return buildStatus(readApplied(db), 'sqlite');
@@ -288,9 +294,8 @@ function isBusyError(err: unknown): boolean {
   return err instanceof Error && /SQLITE_BUSY|database is locked/i.test(err.message);
 }
 
-// Migrate an open handle: set production pragmas, then serialize schema
-// adoption through an atomic `BEGIN IMMEDIATE` (SQLITE_BUSY retry). On error
-// the transaction is rolled back and the error rethrown (caller closes handle).
+// Serialize schema adoption via `BEGIN IMMEDIATE` (SQLITE_BUSY retry); roll back
+// and rethrow on error (caller closes the handle).
 export async function migrateSqlite(db: DatabaseSync): Promise<MigrationStatus> {
   // busy_timeout must precede journal_mode so a fresh DB honours the timeout.
   await withBusyRetry(() => {
@@ -304,19 +309,16 @@ export async function migrateSqlite(db: DatabaseSync): Promise<MigrationStatus> 
       db.exec('COMMIT');
       return status;
     } catch (err) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // Preserve the original failure.
-      }
+      try { db.exec('ROLLBACK'); } catch { /* Preserve the original failure. */ }
       throw err;
     }
   });
 }
 
-// Read-only, non-creating status. A missing path returns the empty-ledger
-// status WITHOUT creating the file; an existing path is opened readOnly and
-// never mutated (closed in finally).
+// Read-only, non-creating status. A missing path returns the empty-ledger status
+// WITHOUT creating the file; an existing path is opened readOnly and never mutated
+// (closed in finally). A tampered/drifted ledger, unknown/newer applied version, or
+// foreign-table unversioned layout throws (fail closed) instead of a clean status.
 export async function statusSqlite(dbOrPath: DatabaseSync | string): Promise<MigrationStatus> {
   if (typeof dbOrPath === 'string') {
     if (!existsSync(dbOrPath)) {
@@ -326,12 +328,19 @@ export async function statusSqlite(dbOrPath: DatabaseSync | string): Promise<Mig
     }
     const db = new DatabaseSync(dbOrPath, { readOnly: true });
     try {
-      return buildStatus(readApplied(db), 'sqlite');
+      return statusHandle(db);
     } finally {
       db.close();
     }
   }
-  return buildStatus(readApplied(dbOrPath), 'sqlite');
+  return statusHandle(dbOrPath);
+}
+
+function statusHandle(db: DatabaseSync): MigrationStatus {
+  const applied = readApplied(db);
+  // Unversioned + foreign tables can never adopt v1: fail closed (an existing-but-empty ledger is valid).
+  if (applied.length === 0 && !hasTable(db, LEDGER_TABLE_NAME)) assertRecognizedSchema(db);
+  return buildStatus(applied, 'sqlite');
 }
 
 export const sqliteMigrationModule: StorageMigrationModule<DatabaseSync | string> = {

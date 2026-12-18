@@ -213,6 +213,7 @@ test('an unversioned database with a foreign table is rejected fail-closed', asy
     legacy.close();
     const store = new SqliteStore(path);
     await assert.rejects(store.init(), /foreign tables alientable/);
+    await assert.rejects(statusSqlite(path), /foreign tables alientable/);
     const db = new DatabaseSync(path);
     assert.deepEqual((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((t) => t.name).sort(), ['alientable', 'clients']);
     db.close();
@@ -226,28 +227,26 @@ test('statusSqlite never creates a file or WAL artifacts', async () => {
     assert.deepEqual(await statusSqlite(missing), EMPTY);
     assert.equal(existsSync(missing), false);
     const existing = join(dir, 'existing.db');
-    const db = new DatabaseSync(existing);
-    db.exec('CREATE TABLE clients (client_id TEXT PRIMARY KEY);');
-    db.close();
+    { const db = new DatabaseSync(existing); db.exec('CREATE TABLE clients (client_id TEXT PRIMARY KEY);'); db.close(); }
     const before = readdirSync(dir);
     assert.deepEqual(await statusSqlite(existing), EMPTY);
-    assert.deepEqual(readdirSync(dir), before);
+    assert.deepEqual(readdirSync(dir), before); // read-only: no WAL/-wal/-shm artifacts
   });
 });
 
 test('a tampered checksum or version 2 in schema_migrations fails closed', async () => {
   await withTmp('sqlite-tamper-', async (dir) => {
+    const ddl = 'CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL)';
     const cases: Array<[string, string]> = [
-      ["CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL); INSERT INTO schema_migrations VALUES (1,'0001_v1_baseline','deadbeef',1)", 'checksum drift'],
-      [`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL); INSERT INTO schema_migrations VALUES (2,'0002_future','${EXPECTED_CHECKSUM}',1)`, 'newer than the latest declared version'],
+      [`${ddl}; INSERT INTO schema_migrations VALUES (1,'0001_v1_baseline','deadbeef',1)`, 'checksum drift'],
+      [`${ddl}; INSERT INTO schema_migrations VALUES (2,'0002_future','${EXPECTED_CHECKSUM}',1)`, 'newer than the latest declared version'],
     ];
     for (const [sql, err] of cases) {
       const path = join(dir, `${Math.random().toString(36).slice(2)}.db`);
-      const db = new DatabaseSync(path);
-      db.exec(sql);
-      db.close();
+      { const db = new DatabaseSync(path); db.exec(sql); db.close(); }
       const store = new SqliteStore(path);
       await assert.rejects(store.init(), new RegExp(err));
+      await assert.rejects(statusSqlite(path), new RegExp(err));
       await store.close();
     }
   });

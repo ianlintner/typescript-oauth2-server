@@ -62,7 +62,7 @@ export interface LedgerValidation {
  * - a version gap (a declared version with no applied record while a later one
  *   is applied),
  * - an applied version greater than the latest declared version (unknown/newer),
- * - duplicate or out-of-order applied records,
+ * - duplicate applied records,
  * - `name` drift from the declaration,
  * - `checksum` drift from the backend's expected checksum (when supplied).
  *
@@ -82,16 +82,19 @@ export function validateLedger(
 
   const sorted = [...applied].sort((a, b) => a.version - b.version);
   const seen = new Set<number>();
-  let prev = 0;
+  const fail = (error: string): LedgerValidation => ({
+    ok: false,
+    error,
+    currentVersion: 0,
+    latestVersion,
+    applied: [],
+    pending: [],
+  });
   for (const record of sorted) {
     if (seen.has(record.version)) {
       return fail(`duplicate applied migration version ${record.version}`);
     }
     seen.add(record.version);
-    if (record.version <= prev) {
-      return fail(`applied migration versions out of order at ${record.version}`);
-    }
-    prev = record.version;
 
     if (record.version > latestVersion) {
       return fail(
@@ -123,8 +126,4 @@ export function validateLedger(
   const pending = DECLARED_MIGRATIONS.filter((m) => !seen.has(m.version)).map((m) => m.version);
 
   return { ok: true, currentVersion, latestVersion, applied: sorted, pending };
-}
-
-function fail(error: string): LedgerValidation {
-  return { ok: false, error, currentVersion: 0, latestVersion: 0, applied: [], pending: [] };
 }
