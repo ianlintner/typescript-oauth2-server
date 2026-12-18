@@ -1,11 +1,9 @@
 /** End-to-end container smoke: non-root, migrations, fail-closed secrets, HTTP, restart, PQ keyring. */
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, chmodSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, statSync, chmodSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { generateKeyPairSync } from 'node:crypto';
-import { createServer } from 'node:http';
-import { generateKeyPair, exportJWK } from 'jose';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 
 const check = (ok, message) => { if (!ok) throw new Error(`FAIL: ${message}`); console.log(`ok - ${message}`); };
 /** Run a command without shell interpolation; exported for static contract tests. */
@@ -16,23 +14,22 @@ export function run(argv, opts = {}) {
 }
 const docker = (args, opts) => {
   const r = run(['docker', ...args], opts);
-  if (r.status !== 0) throw new Error(`docker ${args.join(' ')} exited ${r.status}: ${r.stdout}${r.stderr}`);
+  if (r.status !== 0) throw new Error(`docker ${args[0]} exited ${r.status}: ${r.stderr}`);
   return r.stdout.trim();
 };
-/** Include both streams so real exec/OOM failures are diagnosable. */
-const execIn = (name, args) => {
-  const r = run(['docker', 'exec', name, ...args], { timeout: 60000 });
-  if (r.status !== 0) throw new Error(`docker exec ${args.join(' ')} exited ${r.status}: ${r.stdout}${r.stderr}`);
-  return r.stdout.trim();
-};
+export function expectMissing(key, attempt) {
+  const { status, stderr } = attempt();
+  check(status === 1 && stderr.includes(`startup failed: ${key} is required`), `startup rejects missing ${key}`);
+}
 /** Bind mounts must be traversable/writable by image UID 1000 even when the CI runner is UID 1001. */
 export function mountableDir(parent, name) {
   const path = join(parent, name);
-  mkdirSync(path, { mode: 0o777 });
-  chmodSync(path, 0o777); chmodSync(parent, 0o777);
+  mkdirSync(path);
+  // Docker mounts the child directly; keep the host parent private (0700).
+  chmodSync(path, name === 'data' ? 0o777 : 0o755);
   return path;
 }
-const status = (name) => JSON.parse(execIn(name, ['node', 'dist/migrate.js', '--status', '--json']));
+const status = (...args) => JSON.parse(docker([...args, 'node', 'dist/migrate.js', '--status', '--json']));
 async function httpJson(port, path) {
   const res = await fetch(`http://127.0.0.1:${port}${path}`);
   check(res.status === 200, `${path} returns HTTP 200`);
@@ -48,18 +45,13 @@ async function waitHttp(port) {
   }
   throw new Error('container did not become healthy');
 }
-function freePort() {
-  const s = createServer();
-  s.listen(0, '127.0.0.1');
-  const port = s.address()?.port; s.close();
-  return port ?? 20000 + Math.floor(Math.random() * 20000);
-}
+const publishedPort = (name) => Number(docker(['port', name, '8080/tcp']).split(':').at(-1));
 const pemFor = (curve) => generateKeyPairSync('ec', { namedCurve: curve }).privateKey.export({ type: 'pkcs8', format: 'pem' });
 
 async function pqKeyring(dir) {
   writeFileSync(join(dir, 'es384.pem'), pemFor('secp384r1'));
-  const { privateKey } = await generateKeyPair('ML-DSA-65', { extractable: true });
-  writeFileSync(join(dir, 'mldsa65.json'), JSON.stringify({ ...await exportJWK(privateKey), alg: 'ML-DSA-65' }));
+  const { privateKey } = await crypto.subtle.generateKey('ML-DSA-65', true, ['sign', 'verify']);
+  writeFileSync(join(dir, 'mldsa65.json'), JSON.stringify(await crypto.subtle.exportKey('jwk', privateKey)));
   writeFileSync(join(dir, 'keyring.json'), JSON.stringify({
     default_alg: 'ES384', legacy_default_alg: 'ES384',
     keys: [
@@ -71,58 +63,55 @@ async function pqKeyring(dir) {
 export async function smoke(image) {
   check(!!image, 'image reference supplied as argv[2]');
   const dir = mkdtempSync(join(tmpdir(), 'ts-oauth2-smoke-'));
-  chmodSync(dir, 0o777);
   const data = mountableDir(dir, 'data');
-  const port = freePort();
-  const issuer = `https://oauth.example.test:${port}`;
-  const secret = `smoke-${Array.from({ length: 8 }, () => Math.floor(Math.random() * 256).toString(16).padStart(2, '0')).join('')}-9c4b7e21a6d8`;
-  const pem = pemFor('prime256v1');
-  const name = `ts-oauth2-smoke-${process.pid}`;
+  const issuer = 'https://oauth.example.test';
+  const env = { ...process.env, OAUTH2_SESSION_SECRET: randomBytes(32).toString('hex'), OAUTH2_SIGNING_KEY_PEM: pemFor('prime256v1') };
+  const name = `ts-oauth2-smoke-${randomBytes(8).toString('hex')}`;
   const volume = ['-v', `${data}:/app/data`];
-  const positive = [...volume, '-e', `OAUTH2_ISSUER=${issuer}`, '-e', `OAUTH2_SESSION_SECRET=${secret}`,
-    '-e', 'OAUTH2_SIGNING_KEY_ID=smoke-es256', '-e', `OAUTH2_SIGNING_KEY_PEM=${pem}`,
-    '-p', `127.0.0.1:${port}:8080`];
-  const start = () => docker(['run', '-d', '--name', name, ...positive, image], { timeout: 120000 });
+  const signing = ['-e', 'OAUTH2_SIGNING_KEY_ID=smoke-es256', '-e', 'OAUTH2_SIGNING_KEY_PEM'];
+  const session = ['-e', 'OAUTH2_SESSION_SECRET'];
+  const start = (url, keys) => {
+    docker(['run', '-d', '--name', name, ...volume, '-p', '127.0.0.1::8080',
+      '-e', `OAUTH2_ISSUER=${url}`, ...session, ...keys, image], { env, timeout: 120000 });
+    return publishedPort(name);
+  };
   const stop = () => { docker(['stop', name]); docker(['rm', name]); };
   try {
-    start();
-    check(docker(['exec', name, 'id', '-u']) === '1000', 'runtime user is non-root UID 1000');
-    const listing = docker(['exec', name, 'ls', '-A', '/app']);
-    for (const bad of ['tsx', 'typescript', 'eslint', '.git', '.env']) check(!listing.includes(bad), `/app contains no ${bad}`);
-    check(status(name).storage === 'sqlite', 'migration --status --json works before startup');
-    stop();
+    const before = status('run', '--rm', ...volume, image);
+    check(before.storage === 'sqlite' && before.currentVersion === 0, 'empty migration ledger before startup');
+    const attempt = (args) => run(['docker', 'run', '--rm', '--name', name, ...volume,
+      '-e', `OAUTH2_ISSUER=${issuer}`, ...args, image], { env, timeout: 60000 });
+    expectMissing('OAUTH2_SESSION_SECRET', () => attempt(signing));
+    expectMissing('OAUTH2_SIGNING_KEY_PEM', () => attempt(session));
 
-    const noSecret = run(['docker', 'run', '--rm', ...volume, '-e', `OAUTH2_ISSUER=${issuer}`,
-      '-e', 'OAUTH2_SIGNING_KEY_ID=smoke-es256', '-e', `OAUTH2_SIGNING_KEY_PEM=${pem}`, image], { timeout: 60000 });
-    check(noSecret.status !== 0, 'startup fails non-zero without OAUTH2_SESSION_SECRET');
-    check(/SESSION_SECRET|startup failed/.test(noSecret.stderr), 'failure names the missing session secret');
-
-    start();
+    let port = start(issuer, signing);
     await waitHttp(port);
+    check(docker(['exec', name, 'id', '-u']) === '1000', 'runtime user is non-root UID 1000');
+    const names = docker(['exec', name, 'find', '/app', '-printf', '%f\\n']).split('\n');
+    for (const bad of ['tsx', 'typescript', 'eslint', '.git']) check(!names.includes(bad), `/app contains no ${bad}`);
+    check(!names.some((n) => /^\.env|\.(pem|key|jwk|p12)$/i.test(n)), '/app contains no env or key files');
     check((await httpJson(port, '/health')).status === 'ok', '/health body reports status ok');
     check((await httpJson(port, '/ready')).status === 'ready', '/ready body reports status ready');
     check((await httpJson(port, '/.well-known/oauth-authorization-server')).issuer === issuer, 'discovery issuer is the https issuer');
     const jwks = await httpJson(port, '/.well-known/jwks.json');
     check(jwks.keys.some((k) => k.kid === 'smoke-es256'), 'JWKS publishes the signing key');
-    check(status(name).currentVersion >= 1, 'migration ledger present after startup');
-    check(existsSync(join(data, 'oauth2.db')) && readFileSync(join(data, 'oauth2.db')).length > 0, 'SQLite database persisted to mounted volume');
+    const ledger = status('exec', name);
+    check(ledger.currentVersion >= 1 && ledger.pending.length === 0, 'migration ledger current after startup');
+    const db = join(data, 'oauth2.db'), file = statSync(db);
+    check(file.size > 0, 'SQLite database persisted to mounted volume');
     stop();
 
-    start();
+    port = start(issuer, signing);
     await waitHttp(port);
     check(JSON.stringify(await httpJson(port, '/.well-known/jwks.json')) === JSON.stringify(jwks), 'JWKS unchanged across restart');
-    const ledger = status(name);
-    check(ledger.currentVersion >= 1 && ledger.pending.length === 0, 'migration ledger persists with no pending migrations');
+    check(statSync(db).ino === file.ino && JSON.stringify(status('exec', name)) === JSON.stringify(ledger), 'same database and ledger across restart');
     stop();
 
+    if (!SubtleCrypto.supports?.('generateKey', 'ML-DSA-65')) return console.log('baseline passed; ML-DSA-65 unavailable');
     const keys = mountableDir(dir, 'keys');
     await pqKeyring(keys);
-    const pqPort = freePort();
-    const pqIssuer = `https://pq.example.test:${pqPort}`;
-    docker(['run', '-d', '--name', name, ...volume, '-v', `${keys}:/keys:ro`,
-      '-e', `OAUTH2_ISSUER=${pqIssuer}`, '-e', `OAUTH2_SESSION_SECRET=${secret}`,
-      '-e', 'OAUTH2_SIGNING_KEYS_FILE=/keys/keyring.json',
-      '-p', `127.0.0.1:${pqPort}:8080`, image], { timeout: 120000 });
+    const pqIssuer = 'https://pq.example.test';
+    const pqPort = start(pqIssuer, ['-v', `${keys}:/keys:ro`, '-e', 'OAUTH2_SIGNING_KEYS_FILE=/keys/keyring.json']);
     await waitHttp(pqPort);
     check((await httpJson(pqPort, '/ready')).status === 'ready', 'PQ keyring /ready returns 200 JSON');
     check((await httpJson(pqPort, '/.well-known/oauth-authorization-server')).issuer === pqIssuer, 'PQ keyring discovery returns 200 JSON');
@@ -131,6 +120,7 @@ export async function smoke(image) {
     console.log('container smoke: all checks passed');
   } finally {
     run(['docker', 'rm', '-f', name]);
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 

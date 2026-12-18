@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
 /** Static contract checks: no Docker, no built dist, no network. */
 const file = (name: string): string => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
-const pkg = (): Record<string, unknown> => JSON.parse(file('package.json')) as Record<string, unknown>;
-const scripts = (): Record<string, string> => (pkg().scripts ?? {}) as Record<string, string>;
+const meta = JSON.parse(file('package.json')) as Record<string, unknown>;
 const smoke = new URL('../scripts/container-smoke.mjs', import.meta.url).href;
 
 test('Dockerfile: multi-stage, digest-pinned node:24 with amd64+arm64 index digest', () => {
@@ -38,11 +38,11 @@ test('Dockerfile: no dev dependencies in final stage and OCI labels present', ()
 });
 
 test('.dockerignore: deny-by-default allowlist excludes secrets, tests, dist and node_modules', () => {
-  const text = file('.dockerignore');
-  assert.match(text, /^\*\s*$/m);
-  const lines = text.split(/\r?\n/);
-  for (const allowed of ['package.json', 'pnpm-lock.yaml', 'tsconfig.json', 'tsconfig.build.json', 'LICENSE', 'src/**']) assert.ok(lines.includes(`!${allowed}`), `missing ${allowed}`);
-  for (const denied of ['.git', '.env', '*.db', 'test', 'dist', 'node_modules']) assert.ok(text.includes(denied), `must deny ${denied}`);
+  const lines = file('.dockerignore').split(/\r?\n/).filter((s) => s && !s.startsWith('#'));
+  assert.equal(lines[0], '*');
+  assert.deepEqual(lines.filter((s) => s.startsWith('!')), ['!package.json', '!pnpm-lock.yaml', '!tsconfig.json', '!tsconfig.build.json', '!LICENSE', '!src/', '!src/**']);
+  for (const deny of ['.git', '.env*', '*.pem', '*.key', '*.db*', 'test', '*.test.ts', '.contract', 'dist', 'node_modules'])
+    assert.ok(lines.indexOf(`**/${deny}`) > lines.indexOf('!src/**'), `must exclude nested ${deny}`);
 });
 
 test('tsconfig.build.json: emits dist from src only', () => {
@@ -56,8 +56,7 @@ test('tsconfig.build.json: emits dist from src only', () => {
 });
 
 test('package.json: build/start:dist/migrate scripts added without disturbing baseline', () => {
-  const s = scripts();
-  const meta = pkg();
+  const s = meta.scripts as Record<string, string>;
   for (const [key, value] of Object.entries({
     build: 'tsc -p tsconfig.build.json', 'start:dist': 'node dist/main.js',
     migrate: 'tsx src/migrate.ts', 'migrate:dist': 'node dist/migrate.js',
@@ -72,32 +71,35 @@ test('package.json: build/start:dist/migrate scripts added without disturbing ba
   for (const key of ['description', 'repository', 'homepage', 'bugs', 'author']) assert.ok(meta[key] !== undefined, `missing ${key}`);
 });
 
-test('smoke harness: arguments, negative paths and importable helpers', async () => {
+test('smoke harness: standalone CLI uses cryptographic randomness', () => {
   const source = file('scripts/container-smoke.mjs');
-  for (const pattern of [/process\.argv\[2\]/, /mkdtemp|tmpdir/, /'id', '-u'/, /--status/,
-    /--json/, /dist\/migrate\.js/, /\/health/, /\/ready/, /\.well-known\/oauth-authorization-server/,
-    /ML-DSA-65/, /ES384/, /OAUTH2_SIGNING_KEYS_FILE/]) assert.match(source, pattern);
-  const mod = await import(smoke) as Record<string, unknown>;
-  assert.equal(typeof mod.run, 'function');
-  const run = mod.run as (args: string[]) => { status: number };
-  assert.notEqual(run(['/bin/false']).status, 0, 'mocked runner reports non-zero exit');
-  assert.equal(run(['/bin/true']).status, 0, 'mocked runner reports zero exit');
+  assert.equal(source.includes('Math.random'), false, 'no weak randomness, including port selection');
+  assert.match(source, /randomBytes\(32\)\.toString\('hex'\)/);
+  const dir = mkdtempSync(join(tmpdir(), 'clean-runner-'));
+  try {
+    const cli = join(dir, 'container-smoke.mjs');
+    copyFileSync(new URL(smoke), cli);
+    const result = spawnSync(process.execPath, [cli], { encoding: 'utf8' });
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, /usage: .*<image-ref>/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('smoke harness: bind mounts are traversable/writable by non-root UID 1000', async () => {
+test('smoke harness: only a specific missing credential error counts as rejection', async () => {
+  const { expectMissing } = await import(smoke);
+  const key = 'OAUTH2_SIGNING_KEY_PEM', stderr = `startup failed: ${key} is required`;
+  expectMissing(key, () => ({ status: 1, stderr }));
+  assert.throws(() => expectMissing(key, () => ({ status: 0, stderr })));
+  assert.throws(() => expectMissing(key, () => ({ status: 1, stderr: 'startup failed: unrelated' })));
+});
+test('smoke harness: bind mounts stay under a private temporary parent', async () => {
   const parent = mkdtempSync(join(tmpdir(), 'mountable-'));
   try {
-    const mod = await import(smoke) as Record<string, unknown>;
-    const mountableDir = mod.mountableDir as (p: string, n: string) => string;
-    assert.equal(typeof mountableDir, 'function');
-    for (const name of ['data', 'keys']) {
-      assert.equal(statSync(mountableDir(parent, name)).mode & 0o777, 0o777, `${name} mount dir is world writable`);
-      assert.equal(statSync(parent).mode & 0o777, 0o777, 'parent tree is traversable');
-    }
+    const { mountableDir } = await import(smoke);
+    assert.equal(statSync(mountableDir(parent, 'data')).mode & 0o007, 0o007);
+    assert.equal(statSync(mountableDir(parent, 'keys')).mode & 0o007, 0o005);
+    assert.equal(statSync(parent).mode & 0o077, 0);
   } finally { rmSync(parent, { recursive: true, force: true }); }
-  const source = file('scripts/container-smoke.mjs');
-  assert.match(source, /mountableDir\(dir, 'data'\)/);
-  assert.match(source, /mountableDir\(dir, 'keys'\)/);
 });
 
 test('CI: container job is separate and required job names preserved', () => {
