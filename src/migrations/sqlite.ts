@@ -166,62 +166,56 @@ function userTables(db: DatabaseSync): string[] {
   return (db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`).all() as Array<{ name: string }>).map((r) => r.name);
 }
 
-type Column = { name: string; type: string };
-function tableColumns(db: DatabaseSync, table: string): Set<string> {
-  return new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name));
-}
-function addMissing(db: DatabaseSync, table: string, cols: Set<string>, column: Column): void {
-  if (!cols.has(column.name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column.name} ${column.type}`);
+interface ColumnSpec { name: string; type: string; notnull: boolean; pk: boolean; }
+// Canonical v1 shape, parsed from the immutable SCHEMA so the DDL and the
+// post-baseline shape check share a single source of truth.
+const EXPECTED_TABLES: ReadonlyMap<string, readonly ColumnSpec[]> = parseTables(SCHEMA);
+
+function parseTables(ddl: string): Map<string, ColumnSpec[]> {
+  const tables = new Map<string, ColumnSpec[]>();
+  let current: string | null = null;
+  for (const line of ddl.split('\n')) {
+    const t = /CREATE TABLE IF NOT EXISTS (\w+)/.exec(line);
+    if (t) { current = t[1]!; tables.set(current, []); continue; }
+    const c = /^  (\w+)\s+(.+?),?$/.exec(line);
+    if (c && current) {
+      const spec = c[2]!;
+      tables.get(current)!.push({ name: c[1]!, type: spec.split(/\s/)[0]!, notnull: /\bNOT NULL\b/.test(spec), pk: /\bPRIMARY KEY\b/.test(spec) });
+    }
+  }
+  return tables;
 }
 
-function applyColumnUpgrades(db: DatabaseSync): void {
-  // Legacy column upgrades normalize pre-baseline databases to the v1 shape.
-  const clientCols = tableColumns(db, 'clients');
-  for (const c of [
-    { name: 'registration', type: 'TEXT' },
-    { name: 'token_endpoint_auth_method', type: 'TEXT' },
-    { name: 'jwks', type: 'TEXT' },
-    { name: 'jwks_uri', type: 'TEXT' },
-    { name: 'resources', type: 'TEXT' },
-    { name: 'mtls', type: 'TEXT' },
-    { name: 'client_secret_key', type: 'TEXT' },
-    { name: 'allowed_actors', type: 'TEXT' },
-    { name: 'require_signed_request_object', type: 'INTEGER' },
-    { name: 'authorization_details_types', type: 'TEXT' },
-    { name: 'post_logout_redirect_uris', type: 'TEXT' },
-    { name: 'backchannel_logout_uri', type: 'TEXT' },
-    { name: 'backchannel_logout_session_required', type: 'INTEGER' },
-    { name: 'frontchannel_logout_uri', type: 'TEXT' },
-    { name: 'frontchannel_logout_session_required', type: 'INTEGER' },
-    { name: 'id_token_signed_response_alg', type: 'TEXT' },
-    { name: 'introspection_signed_response_alg', type: 'TEXT' },
-    { name: 'default_signing_alg', type: 'TEXT' },
-  ]) addMissing(db, 'clients', clientCols, c);
-  const codeCols = tableColumns(db, 'authorization_codes');
-  for (const c of [
-    { name: 'auth_time_required', type: 'INTEGER' },
-    { name: 'acr', type: 'TEXT' },
-    { name: 'authorization_details', type: 'TEXT' },
-    { name: 'sid', type: 'TEXT' },
-    { name: 'resources', type: 'TEXT' },
-  ]) addMissing(db, 'authorization_codes', codeCols, c);
-  const rtCols = tableColumns(db, 'refresh_tokens');
-  for (const c of [
-    { name: 'acr', type: 'TEXT' },
-    { name: 'auth_time', type: 'INTEGER' },
-    { name: 'dpop_jkt', type: 'TEXT' },
-    { name: 'resource', type: 'TEXT' },
-    { name: 'authorization_details', type: 'TEXT' },
-    { name: 'sid', type: 'TEXT' },
-  ]) addMissing(db, 'refresh_tokens', rtCols, c);
-  const atCols = tableColumns(db, 'access_tokens');
-  for (const c of [
-    { name: 'acr', type: 'TEXT' },
-    { name: 'auth_time', type: 'INTEGER' },
-    { name: 'grant_id', type: 'TEXT' },
-  ]) addMissing(db, 'access_tokens', atCols, c);
-  // Indexed after the migration: an older database has no grant_id when SCHEMA runs.
+function tableColumns(db: DatabaseSync, table: string): Map<string, { notnull: number; pk: number }> {
+  return new Map((db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string; notnull: number; pk: number }>)
+    .map((c) => [c.name, { notnull: c.notnull, pk: c.pk }]));
+}
+
+/** Add missing nullable columns (legacy upgrade); NOT NULL/PK are verified not ADDed. */
+function ensureColumns(db: DatabaseSync): void {
+  for (const [table, expected] of EXPECTED_TABLES) {
+    const actual = tableColumns(db, table);
+    for (const col of expected) {
+      if (!actual.has(col.name) && !col.notnull && !col.pk) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.type}`);
+      }
+    }
+  }
+  // Dependent index: an older database has no grant_id when SCHEMA runs first.
   db.exec('CREATE INDEX IF NOT EXISTS idx_access_tokens_grant ON access_tokens(grant_id);');
+}
+
+/** Fail closed on drift: every SCHEMA column exists and keeps NOT NULL / PRIMARY KEY. */
+function verifyShape(db: DatabaseSync): void {
+  for (const [table, expected] of EXPECTED_TABLES) {
+    const actual = tableColumns(db, table);
+    for (const col of expected) {
+      const have = actual.get(col.name);
+      if (!have) throw new Error(`schema drift: ${table} is missing column ${col.name}`);
+      if (col.pk && have.pk === 0) throw new Error(`schema drift: ${table}.${col.name} lost its PRIMARY KEY`);
+      if (col.notnull && !col.pk && have.notnull === 0) throw new Error(`schema drift: ${table}.${col.name} must be NOT NULL`);
+    }
+  }
 }
 
 function buildStatus(applied: AppliedMigration[], storage: 'sqlite'): MigrationStatus {
@@ -237,35 +231,40 @@ function buildStatus(applied: AppliedMigration[], storage: 'sqlite'): MigrationS
   };
 }
 
-/** Fail closed on any foreign (non-OAuth2) user table in an unversioned DB. */
+/** Fail closed on any foreign (non-OAuth2, non-ledger) user table in an unversioned DB. */
 function assertRecognizedSchema(db: DatabaseSync): void {
-  const foreign = userTables(db).filter((t) => !OAUTH2_TABLES.has(t));
+  const foreign = userTables(db).filter((t) => !OAUTH2_TABLES.has(t) && t !== LEDGER_TABLE_NAME);
   if (foreign.length > 0) throw new Error(`unrecognized SQLite schema: foreign tables ${foreign.join(', ')}`);
 }
 
 /** Apply the v1 migration inside one `BEGIN IMMEDIATE` transaction. */
 function applyPending(db: DatabaseSync): MigrationStatus {
+  const applied = readApplied(db);
+  // Fail closed BEFORE any DDL: an empty ledger (unversioned OR a drifted
+  // zero-row `schema_migrations` table) with a foreign user table can never be
+  // adopted into the closed OAuth2 set.
+  if (applied.length === 0) assertRecognizedSchema(db);
+
   if (!hasTable(db, LEDGER_TABLE_NAME)) {
-    // Unversioned-layout predicate: preserve partial legacy fixtures.
-    assertRecognizedSchema(db);
     runBaseline(db);
     insertV1(db);
     return buildStatus(readApplied(db), 'sqlite');
   }
 
-  // Existing ledger: validate before applying any DDL, then re-run the idempotent
-  // baseline (restores an out-of-band-dropped legacy column); ledger row inserts once.
-  const validation = validateLedger(readApplied(db), new Map([[1, EXPECTED_CHECKSUM_1]]));
+  // Existing ledger: validate first, then re-run the idempotent baseline
+  // (restores an out-of-band-dropped legacy column); the ledger row inserts once.
+  const validation = validateLedger(applied, new Map([[1, EXPECTED_CHECKSUM_1]]));
   if (!validation.ok) throw new Error(validation.error);
   runBaseline(db);
   if (validation.pending.includes(1)) insertV1(db);
   return buildStatus(readApplied(db), 'sqlite');
 }
 
-/** Idempotent baseline: SCHEMA, legacy column upgrades, dependent indexes. */
+/** Idempotent baseline: SCHEMA + column upgrades + indexes, then a shape check. */
 function runBaseline(db: DatabaseSync): void {
   db.exec(SCHEMA);
-  applyColumnUpgrades(db);
+  ensureColumns(db);
+  verifyShape(db);
 }
 
 function insertV1(db: DatabaseSync): void {
@@ -295,30 +294,31 @@ function isBusyError(err: unknown): boolean {
 }
 
 // Serialize schema adoption via `BEGIN IMMEDIATE` (SQLITE_BUSY retry); roll back
-// and rethrow on error (caller closes the handle).
+// and rethrow on error (caller closes the handle). Only the write-lock
+// *acquisition* is retried: once BEGIN IMMEDIATE succeeds we own the lock, so a
+// SQLITE_BUSY from the DDL body must propagate, not be replayed under backoff.
 export async function migrateSqlite(db: DatabaseSync): Promise<MigrationStatus> {
   // busy_timeout must precede journal_mode so a fresh DB honours the timeout.
   await withBusyRetry(() => {
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;');
   });
 
-  return withBusyRetry(() => {
+  await withBusyRetry(() => {
     db.exec('BEGIN IMMEDIATE');
-    try {
-      const status = applyPending(db);
-      db.exec('COMMIT');
-      return status;
-    } catch (err) {
-      try { db.exec('ROLLBACK'); } catch { /* Preserve the original failure. */ }
-      throw err;
-    }
   });
+  try {
+    const status = applyPending(db);
+    db.exec('COMMIT');
+    return status;
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* Preserve the original failure. */ }
+    throw err;
+  }
 }
 
-// Read-only, non-creating status. A missing path returns the empty-ledger status
-// WITHOUT creating the file; an existing path is opened readOnly and never mutated
-// (closed in finally). A tampered/drifted ledger, unknown/newer applied version, or
-// foreign-table unversioned layout throws (fail closed) instead of a clean status.
+// Read-only, non-creating status: missing path -> empty-ledger status WITHOUT
+// creating the file; existing path -> opened readOnly and closed in finally.
+// Tampered/drifted ledger or foreign-table empty layout throws (fail closed).
 export async function statusSqlite(dbOrPath: DatabaseSync | string): Promise<MigrationStatus> {
   if (typeof dbOrPath === 'string') {
     if (!existsSync(dbOrPath)) {
@@ -338,8 +338,8 @@ export async function statusSqlite(dbOrPath: DatabaseSync | string): Promise<Mig
 
 function statusHandle(db: DatabaseSync): MigrationStatus {
   const applied = readApplied(db);
-  // Unversioned + foreign tables can never adopt v1: fail closed (an existing-but-empty ledger is valid).
-  if (applied.length === 0 && !hasTable(db, LEDGER_TABLE_NAME)) assertRecognizedSchema(db);
+  // Fail closed: empty ledger (unversioned or drifted zero-row table) + foreign tables.
+  if (applied.length === 0) assertRecognizedSchema(db);
   return buildStatus(applied, 'sqlite');
 }
 
