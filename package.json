@@ -1,6 +1,7 @@
 {
   "name": "@ianlintner/typescript-oauth2-server",
   "version": "0.1.0",
+  "description": "TypeScript OAuth 2.0 / OpenID Connect authorization server with parity conformance fixtures",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -8,6 +9,15 @@
   "engines": {
     "node": ">=24"
   },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ianlintner/typescript-oauth2-server.git"
+  },
+  "homepage": "https://github.com/ianlintner/typescript-oauth2-server#readme",
+  "bugs": {
+    "url": "https://github.com/ianlintner/typescript-oauth2-server/issues"
+  },
+  "author": "Ian Lintner",
   "scripts": {
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
@@ -15,7 +25,11 @@
     "check": "pnpm typecheck && pnpm lint && pnpm test",
     "conformance": "tsx src/conformance/cli.ts",
     "refresh-cutover": "tsx src/refresh-cutover.ts",
-    "start": "tsx src/main.ts"
+    "start": "tsx src/main.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "start:dist": "node dist/main.js",
+    "migrate": "tsx src/migrate.ts",
+    "migrate:dist": "node dist/migrate.js"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
