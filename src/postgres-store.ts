@@ -1,6 +1,7 @@
 import pg from 'pg';
 import type { Store } from './ports.js';
 import { DocumentStore, TransactionDocuments, type Documents } from './document-store.js';
+import { migratePostgres } from './migrations/postgres.js';
 
 /** Namespace separates independent test/tenant databases; identifiers never enter SQL text. */
 export class PostgresStore extends DocumentStore {
@@ -10,13 +11,7 @@ export class PostgresStore extends DocumentStore {
     super(); this.pool = new pg.Pool({ connectionString: url });
   }
   async init(): Promise<void> {
-    await this.pool.query(`CREATE TABLE IF NOT EXISTS oauth2_documents (
-      namespace TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, data JSONB NOT NULL,
-      PRIMARY KEY (namespace, kind, id))`);
-    // Indexes for the filtered lookups; the per-request paths never read a whole kind.
-    for (const field of ['clientId', 'userCodeHash', 'family', 'grant']) {
-      await this.pool.query(`CREATE INDEX IF NOT EXISTS oauth2_documents_${field.toLowerCase()}_idx ON oauth2_documents (namespace, kind, (data->>'${field}'))`);
-    }
+    await migratePostgres(this.pool);
     this.open = true;
   }
   async close(): Promise<void> { this.open = false; await this.pool.end(); }

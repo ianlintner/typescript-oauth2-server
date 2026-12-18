@@ -1,6 +1,7 @@
 import { MongoClient, type ClientSession, type Collection } from 'mongodb';
 import type { Store } from './ports.js';
 import { DocumentStore, TransactionDocuments, type Documents } from './document-store.js';
+import { migrateMongo } from './migrations/mongo.js';
 
 type Row = { _id: string; namespace: string; kind: string; id: string; data: unknown };
 /** Requires a replica set: standalone MongoDB cannot provide multi-document rollback. */
@@ -23,11 +24,7 @@ export class MongoStore extends DocumentStore {
     const hello = await this.client.db('admin').command({ hello: 1 });
     if (!hello.setName) { await this.client.close(); throw new Error('MongoDB replica set required for atomic transactions'); }
     this.collection = this.client.db(this.database).collection<Row>('oauth2_documents');
-    await this.collection.createIndex({ namespace: 1, kind: 1, id: 1 }, { unique: true });
-    // Filtered lookups (client cascade, user-code, refresh-family and access-grant) use these instead of scanning a kind.
-    for (const field of ['clientId', 'userCodeHash', 'family', 'grant']) {
-      await this.collection.createIndex({ namespace: 1, kind: 1, [`data.${field}`]: 1 });
-    }
+    await migrateMongo(this.client.db(this.database));
   }
   async close(): Promise<void> { this.collection = null; await this.client.close(); }
   protected run<T>(fn: (db: Documents) => Promise<T>): Promise<T> { return this.transaction(tx => fn((tx as TransactionDocuments).documents())); }
