@@ -50,6 +50,54 @@ test('a profile-scoped deviation does not excuse a failure in another profile', 
   assert.match(r.stderr, /tl\.bad/);
 });
 
+test('--drafts-only rejects a stable pass alongside entirely deferred drafts', () => {
+  const report = passing('resource');
+  report.results.push({ id: 'resource.step-up', status: 'draft', outcome: 'deferred', requirements: [] });
+  const r = gate(manifest(''), report, ['--drafts-only']);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /no passing draft/);
+});
+
+const required = [
+  'resource.metadata.path-insertion', 'resource.metadata.unknown-resource-not-found',
+  'resource.step-up.jwt-at-auth-time', 'resource.step-up.introspection-acr-auth-time',
+  'resource.step-up.unmet-acr-values-error', 'resource.step-up.new-token-old-auth-time-unchanged',
+  'resource.step-up.insufficient-user-authentication-challenge',
+];
+
+test('--require-pass-ids accepts all seven passes, repeated lists in either order, and stable mode', () => {
+  const report = { ...passing('resource'), results: required.map(id => ({ id, status: 'draft', outcome: 'pass' })) };
+  for (const flags of [
+    ['--drafts-only', '--require-pass-ids', required.join(',')],
+    ['--require-pass-ids', required.slice(0, 2).join(','), '--drafts-only', '--require-pass-ids', required.slice(2).join(',')],
+  ]) {
+    const r = gate(manifest(''), report, flags);
+    assert.equal(r.status, 0, r.stderr);
+  }
+  assert.equal(gate(manifest(''), passing('core'), ['--require-pass-ids', 'core.ok']).status, 0);
+});
+
+test('--require-pass-ids rejects a deferred, failed or missing ID despite other draft passes', () => {
+  for (const outcome of ['deferred', 'fail', 'missing']) {
+    const results = required.slice(1).map(id => ({ id, status: 'draft', outcome: 'pass', requirements: ['RFC6749-1-core-only'] }));
+    if (outcome !== 'missing') results.push({ ...results[0]!, id: required[0]!, outcome });
+    const r = gate(manifest(coreDeviation), { ...passing('core'), results }, [
+      '--require-pass-ids', required[0]!, '--drafts-only', '--require-pass-ids', required.slice(1).join(','),
+    ]);
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stderr, /resource\.metadata\.path-insertion/);
+  }
+});
+
+test('invalid flags, empty IDs and wrong argument counts are usage errors', () => {
+  for (const flags of [['--typo'], ['--require-pass-ids'], ['--require-pass-ids', '--drafts-only'],
+    ['--require-pass-ids', ''], ['--require-pass-ids', 'a, ,b'], ['extra'], ['extra', '--drafts-only']]) {
+    const r = gate(manifest(''), passing('core'), flags);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /usage:/);
+  }
+});
+
 test('--drafts-only accepts a report whose only passing results are drafts', () => {
   const report = {
     contract: SHA, implementation: 'impl', profile: 'core',

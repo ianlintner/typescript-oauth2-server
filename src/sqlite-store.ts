@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS authorization_codes (
   consumed_at INTEGER,
   nonce TEXT,
   auth_time INTEGER,
+  auth_time_required INTEGER,
+  acr TEXT,
   authorization_details TEXT,
   sid TEXT,
   resources TEXT
@@ -56,6 +58,8 @@ CREATE TABLE IF NOT EXISTS access_tokens (
   expires_at INTEGER NOT NULL,
   revoked_at INTEGER,
   token_hash TEXT,
+  acr TEXT,
+  auth_time INTEGER,
   grant_id TEXT
 );
 CREATE TABLE IF NOT EXISTS refresh_tokens (
@@ -69,6 +73,8 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
   consumed_at INTEGER,
   revoked_at INTEGER,
   revoked_by_replay_at INTEGER,
+  acr TEXT,
+  auth_time INTEGER,
   dpop_jkt TEXT,
   resource TEXT,
   authorization_details TEXT,
@@ -225,12 +231,16 @@ interface CodeRow {
   consumed_at: number | null;
   nonce: string | null;
   auth_time: number | null;
+  auth_time_required: number | null;
+  acr: string | null;
   authorization_details: string | null;
   sid: string | null;
   resources: string | null;
 }
 
 interface AccessTokenRow {
+  acr: string | null;
+  auth_time: number | null;
   jti: string;
   client_id: string;
   subject: string;
@@ -242,6 +252,8 @@ interface AccessTokenRow {
 }
 
 interface RefreshTokenRow {
+  acr: string | null;
+  auth_time: number | null;
   jti: string;
   client_id: string;
   subject: string;
@@ -268,6 +280,7 @@ function rowToAccessToken(r: AccessTokenRow): AccessTokenRecord {
     revokedAt: r.revoked_at,
     tokenHash: r.token_hash,
     grant: r.grant_id,
+    acr: r.acr, authTime: r.auth_time,
   };
 }
 
@@ -287,6 +300,7 @@ function rowToRefreshToken(r: RefreshTokenRow): RefreshTokenRecord {
     expiresAt: r.expires_at,
     family: r.family,
     parentJti: r.parent_jti,
+    acr: r.acr, authTime: r.auth_time,
     revokedByReplayAt: r.revoked_by_replay_at,
     revokedAt: r.revoked_at,
     dpopJkt: r.dpop_jkt,
@@ -472,10 +486,10 @@ const ops = {
 
   saveCode(db: DatabaseSync, c: AuthorizationCodeRecord): void {
     db.prepare(
-      `INSERT INTO authorization_codes (code_hash, client_id, redirect_uri, subject, scope, code_challenge, expires_at, consumed_at, nonce, auth_time, authorization_details, sid, resources)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO authorization_codes (code_hash, client_id, redirect_uri, subject, scope, code_challenge, expires_at, consumed_at, nonce, auth_time, auth_time_required, acr, authorization_details, sid, resources)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(c.codeHash, c.clientId, c.redirectUri, c.subject, c.scope, c.codeChallenge, c.expiresAt,
-      c.consumedAt, c.nonce ?? null, c.authTime ?? null,
+      c.consumedAt, c.nonce ?? null, c.authTime ?? null, c.authTimeRequired ? 1 : 0, c.acr ?? null,
       c.authorizationDetails === undefined || c.authorizationDetails === null ? null : JSON.stringify(c.authorizationDetails),
       c.sid ?? null,
       c.resources && c.resources.length > 0 ? JSON.stringify(c.resources) : null);
@@ -502,6 +516,9 @@ const ops = {
       consumedAt: r.consumed_at,
       nonce: r.nonce,
       authTime: r.auth_time,
+      // Before the flag existed, only max_age requests stored an authentication time.
+      authTimeRequired: r.auth_time_required === null ? r.auth_time !== null : r.auth_time_required === 1,
+      acr: r.acr,
       ...(r.authorization_details ? { authorizationDetails: JSON.parse(r.authorization_details) as unknown[] } : {}),
       sid: r.sid,
       ...(r.resources !== null ? { resources: JSON.parse(r.resources) as string[] } : {}),
@@ -512,9 +529,9 @@ const ops = {
 
   saveAccessToken(db: DatabaseSync, t: AccessTokenRecord): void {
     db.prepare(
-      `INSERT INTO access_tokens (jti, client_id, subject, scope, expires_at, revoked_at, token_hash, grant_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(t.jti, t.clientId, t.subject, t.scope, t.expiresAt, t.revokedAt, t.tokenHash, t.grant ?? null);
+      `INSERT INTO access_tokens (jti, client_id, subject, scope, expires_at, revoked_at, token_hash, grant_id, acr, auth_time)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(t.jti, t.clientId, t.subject, t.scope, t.expiresAt, t.revokedAt, t.tokenHash, t.grant ?? null, t.acr ?? null, t.authTime ?? null);
   },
 
   getAccessToken(db: DatabaseSync, jti: string, now: number): AccessTokenRecord | null {
@@ -535,12 +552,12 @@ const ops = {
 
   saveRefreshToken(db: DatabaseSync, t: RefreshTokenRecord): void {
     db.prepare(
-      `INSERT INTO refresh_tokens (jti, client_id, subject, scope, expires_at, family, parent_jti, consumed_at, revoked_at, revoked_by_replay_at, dpop_jkt, resource, authorization_details, sid)
-       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO refresh_tokens (jti, client_id, subject, scope, expires_at, family, parent_jti, consumed_at, revoked_at, revoked_by_replay_at, dpop_jkt, resource, authorization_details, sid, acr, auth_time)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(t.jti, t.clientId, t.subject, t.scope, t.expiresAt, t.family, t.parentJti, t.revokedAt, t.revokedByReplayAt, t.dpopJkt ?? null,
       storedRefreshResource(t),
       t.authorizationDetails === undefined || t.authorizationDetails === null ? null : JSON.stringify(t.authorizationDetails),
-      t.sid ?? null);
+      t.sid ?? null, t.acr ?? null, t.authTime ?? null);
   },
 
   // INSERT OR IGNORE on the primary key: the database decides the winner across connections and processes.
@@ -905,12 +922,16 @@ export class SqliteStore implements Store {
       if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE clients ADD COLUMN ${col} TEXT`);
     }
     const codeCols = db.prepare('PRAGMA table_info(authorization_codes)').all() as unknown as Array<{ name: string }>;
+    if (!codeCols.some(c => c.name === 'auth_time_required')) db.exec('ALTER TABLE authorization_codes ADD COLUMN auth_time_required INTEGER');
+    if (!codeCols.some(c => c.name === 'acr')) db.exec('ALTER TABLE authorization_codes ADD COLUMN acr TEXT');
     if (!codeCols.some((c) => c.name === 'authorization_details')) db.exec('ALTER TABLE authorization_codes ADD COLUMN authorization_details TEXT');
     // Databases created before T-LOGOUT lack the session-id columns.
     if (!codeCols.some((c) => c.name === 'sid')) db.exec('ALTER TABLE authorization_codes ADD COLUMN sid TEXT');
     if (!codeCols.some((c) => c.name === 'resources')) db.exec('ALTER TABLE authorization_codes ADD COLUMN resources TEXT');
     // Databases created before DPoP (RFC 9449) support lack the refresh-token binding column.
     const rtCols = db.prepare('PRAGMA table_info(refresh_tokens)').all() as unknown as Array<{ name: string }>;
+    if (!rtCols.some(c => c.name === 'acr')) db.exec('ALTER TABLE refresh_tokens ADD COLUMN acr TEXT');
+    if (!rtCols.some(c => c.name === 'auth_time')) db.exec('ALTER TABLE refresh_tokens ADD COLUMN auth_time INTEGER');
     if (!rtCols.some((c) => c.name === 'dpop_jkt')) db.exec('ALTER TABLE refresh_tokens ADD COLUMN dpop_jkt TEXT');
     if (!rtCols.some((c) => c.name === 'resource')) db.exec('ALTER TABLE refresh_tokens ADD COLUMN resource TEXT');
     // Databases created before RFC 9396 support lack the RAR refresh-token column.
@@ -918,6 +939,8 @@ export class SqliteStore implements Store {
     if (!rtCols.some((c) => c.name === 'sid')) db.exec('ALTER TABLE refresh_tokens ADD COLUMN sid TEXT');
     // Databases created before grant linking lack the access-token grant column.
     const atCols = db.prepare('PRAGMA table_info(access_tokens)').all() as unknown as Array<{ name: string }>;
+    if (!atCols.some(c => c.name === 'acr')) db.exec('ALTER TABLE access_tokens ADD COLUMN acr TEXT');
+    if (!atCols.some(c => c.name === 'auth_time')) db.exec('ALTER TABLE access_tokens ADD COLUMN auth_time INTEGER');
     if (!atCols.some((c) => c.name === 'grant_id')) db.exec('ALTER TABLE access_tokens ADD COLUMN grant_id TEXT');
     // Indexed after the migration: an older database has no grant_id when SCHEMA runs.
     db.exec('CREATE INDEX IF NOT EXISTS idx_access_tokens_grant ON access_tokens(grant_id);');

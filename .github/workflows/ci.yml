@@ -116,6 +116,11 @@ jobs:
           CONFORMANCE_PROFILE=resource scripts/conformance-run.sh build/conformance-report-resource.json .contract
           node scripts/check-conformance-report.mjs conformance.yaml build/conformance-report-resource.json
 
+      - name: Run the resource step-up & path-insertion drafts (evidence)
+        run: |
+          CONFORMANCE_PROFILE=resource CONFORMANCE_SUT_CONFIG=conformance/sut-config.resource.yaml scripts/conformance-run.sh build/conformance-report-resource-drafts.json .contract
+          node scripts/check-conformance-report.mjs --drafts-only --require-pass-ids resource.metadata.path-insertion,resource.metadata.unknown-resource-not-found,resource.step-up.jwt-at-auth-time,resource.step-up.introspection-acr-auth-time,resource.step-up.unmet-acr-values-error,resource.step-up.new-token-old-auth-time-unchanged,resource.step-up.insufficient-user-authentication-challenge conformance.yaml build/conformance-report-resource-drafts.json
+
       # Drafts-only evidence (D-TALG-7): alg-agility has no stable scenarios
       # contract-side, so it is deliberately not in conformance.yaml `profiles:`.
       # The check fails an empty run, so at least one draft must actually pass.

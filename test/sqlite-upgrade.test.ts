@@ -116,6 +116,11 @@ test('init() adds authorization_codes.resources idempotently and normalizes lega
     );
     INSERT INTO clients (client_id, client_secret_hash, redirect_uris, grant_types, scopes, enabled)
       VALUES ('legacy', NULL, '[]', '[]', '[]', 1);
+    INSERT INTO authorization_codes (code_hash, client_id, redirect_uri, subject, scope, code_challenge, expires_at, auth_time)
+      VALUES ('aged', 'legacy', 'https://app.example/cb', 'u', 'read', 'c', 2000, 0),
+             ('plain', 'legacy', 'https://app.example/cb', 'u', 'read', 'c', 2000, NULL);
+    INSERT INTO access_tokens (jti, client_id, subject, scope, expires_at)
+      VALUES ('legacy-at', 'legacy', 'u', 'read', 2000);
     INSERT INTO refresh_tokens (jti, client_id, subject, scope, expires_at, family, resource)
       VALUES ('legacy-rt', 'legacy', 'u', 'read', 2000, 'g', 'https://legacy.example/');
   `);
@@ -127,9 +132,24 @@ test('init() adds authorization_codes.resources idempotently and normalizes lega
     const db = new DatabaseSync(path);
     const cols = db.prepare('PRAGMA table_info(authorization_codes)').all() as Array<{ name: string }>;
     assert.equal(cols.filter((c) => c.name === 'resources').length, 1);
+    for (const table of ['authorization_codes', 'access_tokens', 'refresh_tokens']) {
+      const names = db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name);
+      assert.ok(names.includes('acr'));
+      assert.ok(names.includes(table === 'authorization_codes' ? 'auth_time_required' : 'auth_time'));
+    }
     db.close();
 
     const old = await store.getRefreshToken('legacy-rt', 1000);
+    for (const key of ['aged', 'plain']) {
+      const code = await store.consumeAuthorizationCode(key, 1000);
+      assert.equal(code?.authTimeRequired, key === 'aged');
+      assert.equal(code?.authTime, key === 'aged' ? 0 : null);
+      assert.equal(code?.acr, null);
+    }
+    for (const token of [old, await store.getAccessToken('legacy-at', 1000), await store.consumeRefreshToken('legacy-rt', 1000)]) {
+      assert.equal(token?.authTime, null);
+      assert.equal(token?.acr, null);
+    }
     assert.equal(old?.resource, 'https://legacy.example/');
     assert.deepEqual(old?.resources, ['https://legacy.example/']);
 

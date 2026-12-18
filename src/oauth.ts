@@ -14,7 +14,7 @@ import { logoutUriError, redirectUriMatches } from './redirect-uri.js';
 import { deliverAuthorizationResponse, resolveResponseMode, RESPONSE_MODES, type ResponseMode } from './response-mode.js';
 import type { LogoutContext, SessionParticipation } from './session.js';
 import { TOKEN_EXCHANGE_GRANT_TYPE, tokenExchangeGrant } from './token-exchange.js';
-import type { ClientRecord, Clock, Jwks, Random, Signer, Store, TrustedIssuerRecord } from './ports.js';
+import type { AccessTokenRecord, ClientRecord, Clock, Jwks, Random, Signer, Store, TrustedIssuerRecord } from './ports.js';
 import { failureKey, resolveThrottle, tooManyRequests, type ThrottleConfig } from './throttle.js';
 import { formatWwwAuthenticate, parseAcrValuesSupported, protectedResourceMetadata, protectedResourceMetadataFor, protectedResourcePathKey, type ProtectedResourceConfig } from './protected-resource.js';
 import { audienceFor, checkResources, extractResources, isSubset, normalizeStoredResources } from './resource-indicator.js';
@@ -144,6 +144,7 @@ export interface OAuthDeps {
   consent?: ConsentHook | undefined;
   /** Epoch seconds at which the request's session authenticated; null when unknown. Feeds auth_time / max_age. */
   authTime?: ((req: FastifyRequest) => number | null) | undefined;
+  acr?: ((req: FastifyRequest) => string | null) | undefined;
   /** End-user claims for a subject (OIDC Core 5.1). Absent or null means only `sub` is disclosed. */
   userClaims?: ((subject: string) => UserClaims | null) | undefined;
   /** Terminates the request's session (RP-initiated logout). */
@@ -513,7 +514,7 @@ export function clientFallbackAlg(client: ClientRecord, signer: Signer): string 
  * The single place access-token claims and header are decided. `aud` is the single resource when
  * exactly one was accepted, an array for several (RFC 8707 §3), else the client id.
  */
-async function signAccessToken(deps: OAuthDeps, client: ClientRecord, t: {
+async function signAccessToken(deps: OAuthDeps, client: ClientRecord, t: Pick<AccessTokenRecord, 'acr' | 'authTime'> & {
   subject: string; iat: number; jti: string; scope: string; jkt?: string | null | undefined;
   resources?: readonly string[] | null | undefined;
   /** RFC 8705 §3 `x5t#S256` certificate binding; merged with the DPoP `jkt` into `cnf`. */
@@ -523,6 +524,7 @@ async function signAccessToken(deps: OAuthDeps, client: ClientRecord, t: {
   const claims: Record<string, unknown> = {
     iss: deps.issuer, sub: t.subject, aud: audienceFor(t.resources, client.clientId), client_id: client.clientId,
     iat: t.iat, exp: t.iat + ACCESS_TOKEN_TTL_SECONDS, jti: t.jti,
+    ...authenticationClaims(t),
   };
   if (t.scope !== '') claims.scope = t.scope;
   { const cnf = cnfClaim(t.jkt ?? null, t.x5t ?? null); if (cnf) claims.cnf = cnf; }
@@ -547,6 +549,13 @@ function certBinding(deps: OAuthDeps, req: FastifyRequest, client: ClientRecord)
 function cnfClaim(jkt: string | null, x5t: string | null): Record<string, string> | null {
   if (!jkt && !x5t) return null;
   return { ...(jkt ? { jkt } : {}), ...(x5t ? { 'x5t#S256': x5t } : {}) };
+}
+
+function authenticationClaims(t: Pick<AccessTokenRecord, 'acr' | 'authTime'>) {
+  return {
+    ...(t.acr ? { acr: t.acr } : {}),
+    ...(t.authTime != null ? { auth_time: t.authTime } : {}),
+  };
 }
 
 function boundX5t(payload: Record<string, unknown>): string | null {
@@ -633,7 +642,7 @@ export function registerOAuthRoutes(
     bounded: { rateLimit: { max: number; timeWindow: number } } | false;
   },
 ): void {
-  const acrValues = parseAcrValuesSupported(deps.acrValuesSupported);
+  const supportedAcrValues = parseAcrValuesSupported(deps.acrValuesSupported);
   const refreshTtl = deps.refreshTokenTtl ?? DEFAULT_REFRESH_TOKEN_TTL_SECONDS;
   // RFC 9728 §3.1: exact literal path-insertion keys only; never fuzzy-match.
   // This slice serves metadata only (sut-interface §7.11:210-211): it does NOT
@@ -943,6 +952,7 @@ export function registerOAuthRoutes(
     if (requested.some((s) => !client.scopes.includes(s))) return fail('invalid_scope');
 
     const prompt = (single(params, 'prompt') ?? '').split(' ').filter((p) => p !== '');
+    const acrValues = (single(params, 'acr_values') ?? '').split(/\s+/).filter(Boolean);
     if (prompt.includes('none') && prompt.length > 1) return fail('invalid_request');
     const maxAgeRaw = single(params, 'max_age');
     if (maxAgeRaw !== undefined && !/^\d+$/.test(maxAgeRaw)) return fail('invalid_request');
@@ -970,6 +980,10 @@ export function registerOAuthRoutes(
         return reply.status(302).header('location', deps.loginPath).send();
       }
       return fail('access_denied');
+    }
+    const sessionAcr = deps.acr?.(req) ?? null;
+    if (acrValues.length > 0 && (sessionAcr === null || !acrValues.includes(sessionAcr))) {
+      return fail('unmet_authentication_requirements');
     }
     // Consent is mandatory for every authorization_code request. The embedder
     // owns the decision (and any UI); without a hook the request fails closed.
@@ -1004,7 +1018,7 @@ export function registerOAuthRoutes(
       nonce,
       // auth_time is REQUIRED when max_age was requested, including on the
       // post-login replay where the numeric max_age has been stripped.
-      authTime: maxAge !== null || maxAgeReplay ? authTime : null,
+      authTime, acr: sessionAcr, authTimeRequired: maxAge !== null || maxAgeReplay,
       authorizationDetails,
       resources: requestedResources.length > 0 ? requestedResources : null,
       sid: deps.sessionId?.(req) ?? null,
@@ -1107,15 +1121,16 @@ export function registerOAuthRoutes(
         const scopesList = scopes ? scopes.split(' ') : [];
         const includesOpenid = scopesList.includes('openid');
 
+        const context = { acr: record.acr, authTime: record.authTime };
         const accessToken = await signAccessToken(deps, client, {
-          subject: record.subject, iat, jti: atJti, scope: scopes, jkt, resources, x5t,
+          ...context, subject: record.subject, iat, jti: atJti, scope: scopes, jkt, resources, x5t,
           authorizationDetails: record.authorizationDetails,
         });
 
         await tx.saveAccessToken({
           jti: atJti, clientId: client.clientId, subject: record.subject,
           scope: scopes, expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null,
-          grant: record.codeHash,
+          ...context, grant: record.codeHash,
         });
 
         const body: Record<string, unknown> = {
@@ -1137,7 +1152,8 @@ export function registerOAuthRoutes(
             jti: deps.random.token(16),
           };
           if (record.nonce) idClaims.nonce = record.nonce;
-          if (record.authTime !== null) idClaims.auth_time = record.authTime;
+          if (record.authTime !== null && record.authTimeRequired === true) idClaims.auth_time = record.authTime;
+          if (record.acr != null) idClaims.acr = record.acr;
           if (record.sid) idClaims.sid = record.sid;
           body.id_token = await deps.signer.sign(idClaims, { alg: client.idTokenSignedResponseAlg ?? clientFallbackAlg(client, deps.signer) });
         }
@@ -1153,7 +1169,7 @@ export function registerOAuthRoutes(
             parentJti: null, revokedByReplayAt: null, revokedAt: null, dpopJkt: jkt,
             resources: resources.length > 0 ? [...resources] : null, resource: resources[0] ?? null,
             authorizationDetails: record.authorizationDetails,
-            sid: record.sid,
+            ...context, sid: record.sid,
           });
           body.refresh_token = rtValue;
         }
@@ -1261,6 +1277,7 @@ export function registerOAuthRoutes(
 
         const newRtValue = deps.random.token(24);
         const newRtId = refreshTokenId(newRtValue);
+        const context = { acr: consumed.acr, authTime: consumed.authTime };
         await tx.saveRefreshToken({
           jti: newRtId, clientId: client.clientId, subject: consumed.subject,
           scope: allowedScope, expiresAt: iat + refreshTtl,
@@ -1270,7 +1287,7 @@ export function registerOAuthRoutes(
           // Keep the whole authorized set so a later refresh can pick another subset.
           resources: grantResources.length > 0 ? [...grantResources] : null, resource: grantResources[0] ?? null,
           authorizationDetails: consumed.authorizationDetails,
-          sid: consumed.sid,
+          ...context, sid: consumed.sid,
         });
 
         // Rotation vs. replay race: a concurrent replay may revoke the family after the parent
@@ -1284,14 +1301,14 @@ export function registerOAuthRoutes(
 
         const atJti = deps.random.token(16);
         const accessToken = await signAccessToken(deps, client, {
-          subject: consumed.subject, iat, jti: atJti, scope: allowedScope, jkt, resources, x5t,
+          ...context, subject: consumed.subject, iat, jti: atJti, scope: allowedScope, jkt, resources, x5t,
           authorizationDetails: consumed.authorizationDetails,
         });
 
         await tx.saveAccessToken({
           jti: atJti, clientId: client.clientId, subject: consumed.subject,
           scope: allowedScope, expiresAt: iat + ACCESS_TOKEN_TTL_SECONDS, revokedAt: null, tokenHash: null,
-          grant: consumed.family,
+          ...context, grant: consumed.family,
         });
 
         const body: Record<string, unknown> = {
@@ -1306,6 +1323,7 @@ export function registerOAuthRoutes(
         if (includesOpenid) {
           const idClaims: Record<string, unknown> = {
             iss: deps.issuer, sub: consumed.subject, aud: client.clientId,
+            ...authenticationClaims(consumed),
             iat, exp: iat + ACCESS_TOKEN_TTL_SECONDS, jti: deps.random.token(16),
           };
           if (consumed.sid) idClaims.sid = consumed.sid;
@@ -1498,6 +1516,7 @@ export function registerOAuthRoutes(
             iat: typeof decoded.iat === 'number' ? decoded.iat : undefined,
             jti: stored.jti,
             sub: stored.subject,
+            ...authenticationClaims(stored),
             ...(decoded.authorization_details !== undefined ? { authorization_details: decoded.authorization_details } : {}),
           });
         }
@@ -1572,7 +1591,7 @@ export function registerOAuthRoutes(
     // RFC 9701 §7: advertise the algorithms used for JWT introspection responses.
     introspection_signing_alg_values_supported: [...deps.signer.algs()],
     dpop_signing_alg_values_supported: [...DPOP_SIGNING_ALGS],
-    acr_values_supported: [...acrValues],
+    acr_values_supported: [...supportedAcrValues],
   };
 
   app.get('/.well-known/oauth-protected-resource', async (_req, reply) => {
@@ -1792,6 +1811,19 @@ export function registerOAuthRoutes(
     }
     return reply.status(200).header('content-type', 'text/plain; charset=utf-8').send('logged out');
   });
+}
+
+/** Conformance resource accepts resource audiences, but never sender-bound tokens as Bearer. */
+export async function verifyConformanceAccessToken(deps: OAuthDeps, token: string): Promise<{
+  stored: AccessTokenRecord; payload: Record<string, unknown>;
+} | null> {
+  const payload = await verifyAccessJwt(deps, token);
+  if (!payload || typeof payload.jti !== 'string' || payload.sub === payload.client_id
+    || boundJkt(payload) || boundX5t(payload)) return null;
+  const stored = await deps.store.getAccessToken(payload.jti, deps.clock.now());
+  if (!stored || stored.clientId !== payload.client_id || stored.subject !== payload.sub
+    || !(await clientEnabled(deps, stored.clientId))) return null;
+  return { stored, payload };
 }
 
 /** True while the client exists and is enabled. Read per request; never cached. */

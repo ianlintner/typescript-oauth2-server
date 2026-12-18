@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Store } from '../src/ports.js';
+import { TransactionDocuments } from '../src/document-store.js';
 import { PostgresStore } from '../src/postgres-store.js';
 import { MongoClient } from 'mongodb';
 import { MongoStore } from '../src/mongo-store.js';
@@ -71,6 +72,46 @@ test('mongo: explicit database cannot contradict URI path', () => {
 });
 
 for (const [name, make] of factories) {
+  test(`${name}: step-up context round trips, normalizes new writes and defaults legacy documents`, async (t) => {
+    const store = make(); await store.init();
+    t.after(() => store.close());
+    const clientId = crypto.randomUUID();
+    await store.saveClient({ clientId, clientSecretHash: null, redirectUris: [], grantTypes: [], scopes: [], enabled: true });
+    for (const mode of ['set', 'absent', 'legacy']) {
+      if (mode === 'legacy' && name === 'sqlite') continue; // raw SQL migration in sqlite-upgrade
+      const id = `${mode}-${clientId}`;
+      const base = { clientId, subject: 'user', scope: 'read', expiresAt: 2000,
+        ...(mode === 'set' ? { acr: 'high', authTime: 0 } : {}) };
+      await store.saveAuthorizationCode({ ...base, codeHash: id, redirectUri: 'https://app.example/cb', codeChallenge: 'c',
+        consumedAt: null, nonce: null, authTime: base.authTime ?? 900, ...(mode === 'set' ? { authTimeRequired: true } : {}) });
+      await store.saveAccessToken({ ...base, jti: id, tokenHash: null, revokedAt: null });
+      await store.saveRefreshToken({ ...base, jti: id, family: id, parentJti: null, revokedAt: null, revokedByReplayAt: null });
+      if (name !== 'sqlite' && mode !== 'set') await store.transaction(async (tx) => {
+        assert.ok(tx instanceof TransactionDocuments);
+        const db = tx.documents();
+        for (const kind of ['code', 'access', 'refresh']) {
+          const raw = await db.get<Record<string, unknown>>(kind, id);
+          assert.ok(raw);
+          assert.equal(raw.acr, null);
+          assert.equal(raw.authTime, kind === 'code' ? 900 : null);
+          if (kind === 'code') assert.equal(raw.authTimeRequired, false);
+          if (mode === 'legacy') {
+            delete raw.acr; delete raw.authTimeRequired;
+            if (kind !== 'code') delete raw.authTime;
+            await db.put(kind, id, raw);
+          }
+        }
+      });
+      const code = await store.consumeAuthorizationCode(id, 1000);
+      assert.equal(code?.authTimeRequired, mode !== 'absent');
+      assert.equal(code?.authTime, base.authTime ?? 900);
+      assert.equal(code?.acr, base.acr ?? null);
+      for (const token of [await store.getAccessToken(id, 1000), await store.getRefreshToken(id, 1000), await store.consumeRefreshToken(id, 1000)]) {
+        assert.equal(token?.authTime, base.authTime ?? null);
+        assert.equal(token?.acr, base.acr ?? null);
+      }
+    }
+  });
   test(`${name}: PAR and device claims are single-use across restart and concurrent replicas`, async () => {
     const a = make(); await a.init();
     await a.healthcheck();

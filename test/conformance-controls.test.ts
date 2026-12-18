@@ -48,6 +48,7 @@ test('conformance control routes are 404 outside conformance mode', async () => 
   const { server, store } = await app();
   for (const [method, url] of [
     ['GET', '/conformance/capabilities'],
+    ['GET', '/conformance/protected'],
     ['POST', '/conformance/storage-fault'],
   ] as const) {
     const res = await server.inject({ method, url });
@@ -66,8 +67,19 @@ test('GET /conformance/capabilities advertises only implemented capabilities and
   const body = res.json();
   assertValidCapabilities(body);
   assert.deepEqual(body.capabilities, ['storage-fault', 'provider-base-url-configurable']);
+  assert.equal((await server.inject('/conformance/protected')).statusCode, 404);
   await server.close();
   await store.close();
+});
+
+test('step-up capabilities are independent opt-ins conforming to the schema', () => {
+  for (const stepUpAcrLogin of [false, true]) for (const stepUpProtectedResource of [false, true]) {
+    const controls = buildConformanceControls(undefined, { stepUpAcrLogin, stepUpProtectedResource });
+    assertValidCapabilities(controls.capabilities);
+    assert.equal(controls.capabilities.capabilities.includes('step-up-acr-login'), stepUpAcrLogin);
+    assert.equal(controls.capabilities.capabilities.includes('step-up-protected-resource'), stepUpProtectedResource);
+    assert.equal(controls.stepUpProtectedResource, stepUpProtectedResource);
+  }
 });
 
 test('shared-store conformance advertises restart and multi-instance with instance origins', async () => {

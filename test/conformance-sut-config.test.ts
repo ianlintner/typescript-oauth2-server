@@ -8,6 +8,7 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { parse } from 'yaml';
 
 const repo = process.cwd();
 
@@ -79,6 +80,17 @@ test('conformance-run.sh resolves CONFORMANCE_SUT_CONFIG to an absolute path for
   // resolve inside the contract checkout and fail to open.
   assert.equal(args[index + 1], path.join(dir, 'conformance/sut-config.operations.yaml'));
   assert.match(args[index + 1] ?? '', /^\//);
+});
+
+test('resource step-up config reaches the runner via an absolute --sut-config path', () => {
+  const relative = 'conformance/sut-config.resource.yaml';
+  const { args, dir } = runnerArgs(relative);
+  const index = args.indexOf('--sut-config');
+  assert.notEqual(index, -1);
+  assert.equal(args[index + 1], path.join(dir, relative));
+  assert.deepEqual(parse(readFileSync(path.join(repo, relative), 'utf8')), {
+    stepUpAcrLogin: { acrField: 'acr' }, stepUpProtectedResource: { path: '/conformance/protected' },
+  });
 });
 
 test('conformance-run.sh leaves runner arguments unchanged when CONFORMANCE_SUT_CONFIG is unset', () => {

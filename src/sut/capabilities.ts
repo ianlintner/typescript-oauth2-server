@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { Store } from '../ports.js';
+import type { AccessTokenRecord, Clock, Store } from '../ports.js';
 
 export interface SharedConformanceStoreControls {
   /** Origins of the SUT processes sharing one disposable store. */
@@ -14,9 +14,12 @@ export interface ConformanceControlOptions {
   rotateSigningKey?: RotateSigningKey;
   /** Advertise `alg-agility` (§7.15): the seed's signing keys and per-client algs are fully provisioned. */
   algAgility?: boolean;
+  stepUpAcrLogin?: boolean;
+  stepUpProtectedResource?: boolean;
 }
 
 export interface ConformanceControls {
+  readonly stepUpProtectedResource: boolean;
   /** Per-algorithm rotation; undefined when `key-rotation` is not advertised. */
   readonly rotateSigningKey?: RotateSigningKey;
   /** Process-local storage-fault flag. Never persisted; resets on restart. */
@@ -44,7 +47,10 @@ export function buildConformanceControls(
   // §7.14/§7.15: advertise only what this process can actually honour.
   if (options.rotateSigningKey) capabilities.push('key-rotation');
   if (options.algAgility) capabilities.push('alg-agility');
+  if (options.stepUpAcrLogin === true) capabilities.push('step-up-acr-login');
+  if (options.stepUpProtectedResource === true) capabilities.push('step-up-protected-resource');
   return {
+    stepUpProtectedResource: options.stepUpProtectedResource === true,
     ...(options.rotateSigningKey ? { rotateSigningKey: options.rotateSigningKey } : {}),
     get enabled() { return enabled; },
     capabilities: {
@@ -63,9 +69,52 @@ export function buildConformanceControls(
   };
 }
 
+export interface StepUpProtectedContext {
+  readonly issuer: string;
+  readonly clock: Clock;
+  verifyToken(token: string): Promise<{ stored: AccessTokenRecord; payload: Record<string, unknown> } | null>;
+}
+
 /** Register the /conformance/* control routes. Only called in conformance mode. */
-export function registerConformanceRoutes(app: FastifyInstance, controls: ConformanceControls): void {
+export function registerConformanceRoutes(app: FastifyInstance, controls: ConformanceControls, stepUp?: StepUpProtectedContext): void {
   app.get('/conformance/capabilities', async () => controls.capabilities);
+
+  if (controls.stepUpProtectedResource && stepUp) {
+    const metadata = `resource_metadata="${stepUp.issuer}/.well-known/oauth-protected-resource"`;
+    app.get('/conformance/protected', async (req, reply) => {
+      const query = req.query as Record<string, string | string[] | undefined>;
+      const invalid = (error_description: string) => reply.status(400).send({ error: 'invalid_request', error_description });
+      if (Array.isArray(query.acr) || Array.isArray(query.max_age)) return invalid('duplicate query parameter');
+      const requiredAcr = query.acr || undefined;
+      // These values will be quoted in a response header. Reject unsafe characters before reflection.
+      if (requiredAcr && !/^[\x21\x23-\x5B\x5D-\x7E]{1,256}$/.test(requiredAcr)) return invalid('invalid acr parameter');
+      if (query.max_age && !/^\d+$/.test(query.max_age)) return invalid('max_age must be a non-negative integer');
+      const requiredMaxAge = query.max_age ? query.max_age.replace(/^0+(?=\d)/, '') : undefined;
+
+      const bearer = /^Bearer +(\S+)$/i.exec(req.headers.authorization ?? '')?.[1] ?? '';
+      const verified = await stepUp.verifyToken(bearer);
+      if (!verified) {
+        const error = bearer ? 'error="invalid_token", ' : '';
+        return reply.status(401).header('www-authenticate', `Bearer ${error}${metadata}`).send({ error: 'invalid_token' });
+      }
+      const { stored, payload } = verified;
+      const acr = stored.acr ?? (typeof payload.acr === 'string' ? payload.acr : null);
+      const authTime = stored.authTime ?? (typeof payload.auth_time === 'number' ? payload.auth_time : null);
+      const acrUnmet = requiredAcr !== undefined && acr !== requiredAcr;
+      const ageUnmet = requiredMaxAge !== undefined && (authTime === null || stepUp.clock.now() - authTime > Number(requiredMaxAge));
+      if (acrUnmet || ageUnmet) {
+        const error = 'insufficient_user_authentication';
+        const description = 'step-up authentication required';
+        const params = [`error="${error}"`, `error_description="${description}"`];
+        if (requiredAcr) params.push(`acr_values="${requiredAcr}"`);
+        if (requiredMaxAge !== undefined) params.push(`max_age="${requiredMaxAge}"`);
+        params.push(metadata);
+        return reply.status(401).header('www-authenticate', `Bearer ${params.join(', ')}`)
+          .send({ error, error_description: description });
+      }
+      return reply.send({ sub: stored.subject, acr, auth_time: authTime });
+    });
+  }
 
   app.post('/conformance/storage-fault', async (req, reply: FastifyReply) => {
     const body = req.body;

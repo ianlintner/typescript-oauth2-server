@@ -34,6 +34,14 @@ test('the pinned contract example seed parses', () => {
   assert.equal(enc?.clientSecret, 'p@ss:w+rd %');
 });
 
+test('acr_levels preserves ordered choices and rejects invalid or duplicate levels', () => {
+  const seed = (acr_levels: unknown) => parseSeed(JSON.stringify({ ...minimal, users: [{ ...minimal.users[0], acr_levels }] }));
+  assert.deepEqual(seed(['low', 'urn:high']).users[0]?.acrLevels, ['low', 'urn:high']);
+  for (const bad of [null, 'low', [], [1], [''], ['a b'], ['a\tb'], ['low', 'low']]) {
+    assert.throws(() => seed(bad), SeedError);
+  }
+});
+
 test('JSON seeds parse and defaults apply', () => {
   const seed = parseSeed(JSON.stringify(minimal));
   assert.deepEqual(seed.clients[0]?.grantTypes, ['authorization_code']);

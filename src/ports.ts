@@ -175,8 +175,10 @@ export interface AuthorizationCodeRecord {
   consumedAt: number | null;
   /** OIDC nonce, set from the authorize request. */
   nonce: string | null;
-  /** Epoch seconds the end-user authenticated, recorded when max_age was requested (OIDC auth_time). */
+  /** Original session authentication time, independent of ID token disclosure. */
   authTime: number | null;
+  authTimeRequired?: boolean | undefined;
+  acr?: string | null | undefined;
   /** Opaque OP session identifier (T-LOGOUT D5); absent when the code was issued without a session. */
   sid?: string | null | undefined;
   /** RFC 9396 authorization_details granted at authorization time (JSON value). */
@@ -186,6 +188,8 @@ export interface AuthorizationCodeRecord {
 }
 
 export interface AccessTokenRecord {
+  acr?: string | null | undefined;
+  authTime?: number | null | undefined;
   jti: string;
   clientId: string;
   subject: string;
@@ -199,6 +203,8 @@ export interface AccessTokenRecord {
 }
 
 export interface RefreshTokenRecord {
+  acr?: string | null | undefined;
+  authTime?: number | null | undefined;
   jti: string;
   clientId: string;
   subject: string;
