@@ -63,6 +63,8 @@ export interface Deps {
   /** Server key-encryption key for sealed client HMAC secrets (client_secret_jwt). */
   hmacKey?: OAuthDeps['hmacKey'] | undefined;
   authorizationDetailsTypesSupported?: OAuthDeps['authorizationDetailsTypesSupported'] | undefined;
+  /** RFC 9728 §3.1 path-insertion registry, supplied only by the conformance bootstrap. */
+  protectedResources?: OAuthDeps['protectedResources'] | undefined;
   requireSignedRequestObject?: OAuthDeps['requireSignedRequestObject'] | undefined;
   /** Whether RFC 7591 dynamic client registration is enabled. Defaults off. */
   dynamicRegistration?: boolean | undefined;
@@ -254,6 +256,7 @@ export function buildServer(deps: Deps): FastifyInstance {
     errorResponseBuilder: (_req, ctx) => Object.assign(new Error('rate limited'), { statusCode: 429, retryAfter: Math.ceil(ctx.ttl / 1000) }),
   });
   // after(): routes must be added once the plugin's onRoute hook is live, in the same (unscoped) context.
+  // `deps` is passed as OAuthDeps as-is, so protectedResources is forwarded unconditionally.
   app.after(() => registerOAuthRoutes(app, deps, {
     token: { rateLimit: { max: limit.max, timeWindow: limit.windowSeconds * 1000 } },
     bounded,

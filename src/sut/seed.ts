@@ -40,11 +40,26 @@ export interface SeedSigningKey {
   kid: string;
   alg: string;
 }
+/** RFC 9728 §3.1 path-insertion registry entry from the conformance seed. */
+export interface SeedProtectedResource {
+  resource: string;
+  scopesSupported?: string[] | undefined;
+  /**
+   * Seeded RFC 8707 client allow-list (contract §2b). Validated fail-closed
+   * here (§5: unknown/duplicate/whitespace entries throw SeedError; `[]` is the
+   * explicit empty allow-list) and retained for the serialized T-11.6
+   * `protected-resource-registry` capability. Not enforced at runtime this
+   * slice: B2 forbids advertising the capability, so §2b:32 leaves the field
+   * semantically inert (RFC 8707 §2.2 open-URI default).
+   */
+  allowedClients?: string[] | undefined;
+}
 export interface Seed {
   issuer: string;
   clients: SeedClient[];
   users: SeedUser[];
   signingKeys: SeedSigningKey[];
+  protectedResources: SeedProtectedResource[];
 }
 
 export class SeedError extends Error {
@@ -279,6 +294,57 @@ function parseClient(raw: unknown, index: number): SeedClient {
     ...(postLogoutRedirectUris ? { postLogoutRedirectUris } : {}), ...(backchannelLogoutUri !== undefined ? { backchannelLogoutUri } : {}), ...(backchannelLogoutSessionRequired !== undefined ? { backchannelLogoutSessionRequired } : {}), ...(frontchannelLogoutUri !== undefined ? { frontchannelLogoutUri } : {}), ...(frontchannelLogoutSessionRequired !== undefined ? { frontchannelLogoutSessionRequired } : {}) };
 }
 
+/** Shared unique/nonempty/no-whitespace list check used by seed arrays. */
+function uniqueStrings(values: string[], where: string, key: string, ids?: ReadonlySet<string>): string[] {
+  const seen = new Set<string>();
+  for (const value of values) {
+    if (value === '' || /\s/.test(value) || seen.has(value)) fail(`${where}: invalid ${key} entry ${JSON.stringify(value)}`);
+    if (ids && !ids.has(value)) fail(`${where}: ${key} names unknown client ${JSON.stringify(value)}`);
+    seen.add(value);
+  }
+  return values;
+}
+
+/**
+ * Strict RFC 9728 §3.1 registry parsing. `scopes` is the contract's seed key
+ * (sut-interface §2b); `scopes_supported` is the metadata-named spelling.
+ * Both map to the same validated list; every other property fails closed.
+ */
+function parseProtectedResources(raw: unknown, clientIds: ReadonlySet<string>): SeedProtectedResource[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) fail('seed: protected_resources must be an array');
+  const resources = new Set<string>();
+  const pathKeys = new Set<string>();
+  return raw.map((item, i): SeedProtectedResource => {
+    const at = `protected_resources[${i}]`;
+    const pr = obj(item, at);
+    onlyKeys(pr, ['resource', 'scopes', 'scopes_supported', 'allowed_clients'], at);
+    const resource = str(pr, 'resource', at);
+    let url: URL;
+    try { url = new URL(resource); } catch { fail(`${at}: resource ${JSON.stringify(resource)} is not a valid URL`); }
+    const rawPath = resource.replace(/^https?:\/\/[^/?#]*/i, '').split(/[?#]/)[0] ?? '';
+    if (!/^https?:\/\//.test(resource) || url!.hash !== '' || resource.includes('#') || url!.search !== ''
+      || resource.includes('?') || url!.username || url!.password || url!.pathname === '/' || url!.pathname === ''
+      || rawPath.split('/').slice(1).some((s) => s === '' || s === '.' || s === '..' || /%2e|%2f|%5c/i.test(s))) {
+      fail(`${at}: resource must be an http(s) URL with a nonempty path, no query/fragment and no dot or empty segments`);
+    }
+    const pathKey = url!.pathname.slice(1);
+    if (resources.has(resource)) fail(`seed: duplicate protected resource ${JSON.stringify(resource)}`);
+    if (pathKeys.has(pathKey)) fail(`seed: duplicate protected resource path ${JSON.stringify(pathKey)}`);
+    resources.add(resource);
+    pathKeys.add(pathKey);
+    let scopesSupported: string[] | undefined;
+    if (pr.scopes !== undefined || pr.scopes_supported !== undefined) {
+      // `scopes` is the contract spelling; `scopes_supported` is tolerated
+      // because the card spec names the metadata spelling in seeds.
+      const key = pr.scopes !== undefined ? 'scopes' : 'scopes_supported';
+      scopesSupported = uniqueStrings(strArray(pr, key, at), at, key);
+    }
+    const allowedClients = pr.allowed_clients === undefined ? undefined : uniqueStrings(strArray(pr, 'allowed_clients', at), at, 'allowed_clients', clientIds);
+    return { resource, ...(scopesSupported ? { scopesSupported } : {}), ...(allowedClients ? { allowedClients } : {}) };
+  });
+}
+
 /** Parse and validate a YAML or JSON seed document. Any defect throws SeedError: no partial seed, no defaults for invalid input. */
 export function parseSeed(text: string): Seed {
   if (Buffer.byteLength(text, 'utf8') > MAX_DOCUMENT_BYTES) fail('seed document is too large');
@@ -350,7 +416,8 @@ export function parseSeed(text: string): Seed {
     });
   }
 
-  return { issuer, clients, users, signingKeys };
+  const protectedResources = parseProtectedResources(root.protected_resources, clientIds);
+  return { issuer, clients, users, signingKeys, protectedResources };
 }
 
 /** Read and validate a seed file. A missing, unreadable or invalid file throws SeedError. */

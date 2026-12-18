@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { request as httpRequest } from 'node:http';
 import { test } from 'node:test';
 import { exportPKCS8, generateKeyPair, SignJWT } from 'jose';
 import { createJoseSigner } from '../src/signer.js';
@@ -6,6 +7,7 @@ import { SqliteStore } from '../src/sqlite-store.js';
 import { Metrics } from '../src/metrics.js';
 import { buildServer } from '../src/server.js';
 import { cryptoRandom } from '../src/runtime.js';
+import { hashClientSecret } from '../src/client-auth.js';
 import { DPOP_SIGNING_ALGS } from '../src/dpop.js';
 import { formatWwwAuthenticate, parseAcrValuesSupported } from '../src/protected-resource.js';
 
@@ -14,7 +16,7 @@ const RESOURCE_URL = '/.well-known/oauth-protected-resource';
 const FORBIDDEN = /[Ss]ecret|[Pp]rivate_|[Pp]assword|^d$|^k$/;
 const JWK_PRIVATE = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k'];
 
-async function setup(opts: { mtls?: boolean; acrValuesSupported?: readonly string[]; metrics?: boolean } = {}) {
+async function setup(opts: { mtls?: boolean; acrValuesSupported?: readonly string[]; metrics?: boolean; protectedResources?: readonly { resource: string; scopesSupported?: readonly string[] }[] } = {}) {
   const { privateKey } = await generateKeyPair('ES256', { extractable: true });
   const signer = await createJoseSigner(await exportPKCS8(privateKey), 'k1');
   const store = new SqliteStore(':memory:');
@@ -25,6 +27,7 @@ async function setup(opts: { mtls?: boolean; acrValuesSupported?: readonly strin
     clock: { now: () => 1_000_000 },
     random: cryptoRandom,
     issuer: ISSUER,
+    ...(opts.protectedResources !== undefined ? { protectedResources: opts.protectedResources } : {}),
     ...(opts.mtls ? { mtls: { proxySecret: 'x'.repeat(32), certHeader: 'x-client-cert' } } : {}),
     ...(opts.acrValuesSupported !== undefined ? { acrValuesSupported: opts.acrValuesSupported } : {}),
   });
@@ -145,4 +148,111 @@ test('acr_values_supported is published by both discovery documents and validate
     }), Error, `startup must reject ${JSON.stringify(values)}`);
     await store.close();
   }
+});
+
+const SEEDED = [
+  { resource: 'https://resource.example.com/resource1', scopesSupported: ['read'] },
+  { resource: 'https://resource.example.com/api/v2' },
+] as const;
+
+function expectNotFound(res: { statusCode: number; headers: Record<string, unknown>; json(): unknown }, label = '') {
+  assert.equal(res.statusCode, 404, label);
+  assert.equal(res.headers['content-type'], 'application/json; charset=utf-8', label);
+  assert.equal(res.headers['cache-control'], 'no-store', label);
+  assert.deepEqual(res.json(), { error: 'not_found' }, label);
+}
+
+test('RFC 9728 §3.1 path insertion serves seeded resources with exact metadata', async () => {
+  await withServer({ protectedResources: SEEDED, mtls: true, metrics: true }, async ({ server, metrics }) => {
+    const first = await server.inject(`${RESOURCE_URL}/resource1`);
+    assert.equal(first.statusCode, 200);
+    assert.equal(first.headers['content-type'], 'application/json; charset=utf-8');
+    assert.equal(first.headers['cache-control'], 'public, max-age=3600');
+    assert.deepEqual(first.json(), {
+      resource: 'https://resource.example.com/resource1',
+      authorization_servers: [ISSUER],
+      jwks_uri: `${ISSUER}/.well-known/jwks.json`,
+      bearer_methods_supported: ['header'],
+      scopes_supported: ['read'],
+      dpop_signing_alg_values_supported: [...DPOP_SIGNING_ALGS],
+      tls_client_certificate_bound_access_tokens: true,
+    });
+    const second = await server.inject({ method: 'GET', url: `${RESOURCE_URL}/api/v2`, headers: { host: 'evil.example' } });
+    assert.equal(second.statusCode, 200);
+    assert.equal(second.json().resource, 'https://resource.example.com/api/v2');
+    assert.deepEqual(second.json().scopes_supported, ['openid', 'profile', 'email']);
+    assert.equal(second.json().authorization_servers[0], ISSUER);
+    assert.match(metrics!.render(), /oauth_http_requests_total\{operation="discovery",status="2xx"\} 2/);
+  });
+  await withServer({ protectedResources: SEEDED }, async ({ server }) => {
+    assert.ok(!('tls_client_certificate_bound_access_tokens' in (await server.inject(`${RESOURCE_URL}/resource1`)).json()));
+  });
+});
+
+/** Send an unnormalized request target: inject() resolves dot segments before routing. */
+async function rawGet(address: string, path: string): Promise<{ statusCode: number; headers: Record<string, unknown>; json(): unknown }> {
+  const url = new URL(address);
+  return await new Promise((resolve, reject) => {
+      const req = httpRequest({ host: url.hostname, port: Number(url.port), path, method: 'GET' }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          const body = Buffer.concat(chunks).toString('utf8');
+          resolve({ statusCode: res.statusCode ?? 0, headers: res.headers, json: () => JSON.parse(body) });
+        });
+      });
+      req.on('error', reject);
+      req.end();
+    });
+}
+
+test('RFC 9728 §3.1 unknown, empty, encoded and traversal paths return a registry-backed 404', async () => {
+  await withServer({ protectedResources: SEEDED }, async ({ server }) => {
+    for (const suffix of ['/', '/no-such-resource', '/resource1/extra']) {
+      expectNotFound(await server.inject(`${RESOURCE_URL}${suffix}`), suffix);
+    }
+    // Raw request targets keep their encoded/relative segments; inject() would
+    // normalize them away before Fastify ever sees the path.
+    const address = await server.listen({ port: 0, host: '127.0.0.1' });
+    for (const suffix of ['/%2e%2e/resource1', '/resource1%2fapi', '/resource1%5capi', '/api/../resource1', '/']) {
+      expectNotFound(await rawGet(address, `${RESOURCE_URL}${suffix}`), suffix);
+    }
+  });
+  await withServer({}, async ({ server }) => {
+    for (const suffix of ['/resource1', '/api/v2', '/no-such-resource']) {
+      expectNotFound(await server.inject(`${RESOURCE_URL}${suffix}`));
+    }
+  });
+  await withServer({ protectedResources: [] }, async ({ server }) => {
+    expectNotFound(await server.inject(`${RESOURCE_URL}/resource1`));
+  });
+});
+
+test('seeded allowed_clients is NOT enforced at the token endpoint (B2: no registry capability this slice)', async () => {
+  await withServer({ protectedResources: [
+    { resource: 'https://resource.example.com/resource1', scopesSupported: ['read'] },
+    { resource: 'https://resource.example.com/nobody' },
+  ] }, async ({ server, store }) => {
+    for (const clientId of ['allowed', 'denied']) {
+      await store.saveClient({
+        clientId, clientSecretHash: await hashClientSecret('secret'), redirectUris: [],
+        grantTypes: ['client_credentials'], scopes: ['read'], enabled: true,
+      });
+    }
+    const token = async (clientId: string, resource: string) => server.inject({
+      method: 'POST', url: '/oauth/token',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: new URLSearchParams({ grant_type: 'client_credentials', client_id: clientId, client_secret: 'secret', resource }).toString(),
+    });
+    // B2 / sut-interface §2b:32: without the `protected-resource-registry`
+    // capability the SUT leaves `allowed_clients` semantically inert, so every
+    // RFC 8707 `resource` (registered or not) keeps the §2.2 open-URI default.
+    // The metadata route still serves the seeded resources; it simply does not
+    // gate them. (`allowed_clients` is validated at seed parse in sut-seed.test.ts.)
+    for (const clientId of ['allowed', 'denied']) {
+      assert.equal((await token(clientId, 'https://resource.example.com/resource1')).statusCode, 200);
+      assert.equal((await token(clientId, 'https://resource.example.com/nobody')).statusCode, 200);
+      assert.equal((await token(clientId, 'https://api.example.com/')).statusCode, 200);
+    }
+  });
 });

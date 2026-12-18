@@ -3,7 +3,7 @@ import { loadConfig } from './config.js';
 import { deriveDpopNonceKey } from './dpop.js';
 import { deriveClientHmacKey } from './client-auth.js';
 import { cryptoRandom, systemClock } from './runtime.js';
-import { buildServer, type ConformanceReadiness } from './server.js';
+import { buildServer, type ConformanceReadiness, type Deps } from './server.js';
 import { createJoseSigner, createKeyringSigner } from './signer.js';
 import { SqliteStore } from './sqlite-store.js';
 import { PostgresStore } from './postgres-store.js';
@@ -69,6 +69,9 @@ export async function startServer(env: Record<string, string | undefined>): Prom
   let registry: ReturnType<typeof createTestRegistry> | undefined;
   let consent: ConsentHook | undefined;
   let conformance: ConformanceReadiness | undefined;
+  // Never registered outside conformance: the wildcard discovery route then
+  // holds an empty lookup map and answers 404 for every path.
+  let protectedResources: Deps['protectedResources'];
   // Process-local and built only inside the guarded conformance branch; a
   // production bootstrap has no handle to the storage-fault toggle.
   const conformanceControls = mode.enabled
@@ -85,6 +88,7 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     setNetGuard({ allowLoopback: true });
     await applySeed(seed, store, deriveClientHmacKey(config.sessionSecret), { idempotent: sharedStore });
     registry = createTestRegistry(seed.users, systemClock);
+    protectedResources = seed.protectedResources;
     consent = makeConsent(seed.users, seed.clients);
     // Only the guarded conformance bootstrap publishes this detail. It carries
     // counts and key ids, never secrets, and disappears entirely outside mode.
@@ -112,6 +116,7 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     random: cryptoRandom,
     issuer: config.issuer,
     acrValuesSupported: config.acrValuesSupported,
+    protectedResources,
     // The operations conformance profile scrapes /metrics; conformance mode is
     // guarded and loopback-only, so it never exposes this on a public interface.
     metrics: mode.enabled || config.metricsEnabled ? new Metrics() : undefined,
