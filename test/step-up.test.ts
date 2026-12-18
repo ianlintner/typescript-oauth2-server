@@ -169,6 +169,9 @@ test('protected resource authenticates a live user Bearer token before issuing a
   }
   const { access_token, id_token } = await issue();
   await denied();
+  const empty = await resource('acr=high', 'Bearer   ');
+  assert.equal(empty.statusCode, 401);
+  assert.equal(empty.headers['www-authenticate'], `Bearer ${metadata}`);
   await denied(`DPoP ${access_token}`);
   await denied('Bearer invalid');
   await denied(`Bearer ${id_token}`);

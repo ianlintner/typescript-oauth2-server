@@ -91,8 +91,8 @@ export function registerConformanceRoutes(app: FastifyInstance, controls: Confor
       if (query.max_age && !/^\d+$/.test(query.max_age)) return invalid('max_age must be a non-negative integer');
       const requiredMaxAge = query.max_age ? query.max_age.replace(/^0+(?=\d)/, '') : undefined;
 
-      const bearer = /^Bearer +(.+)$/i.exec(req.headers.authorization ?? '')?.[1];
-      const verified = bearer ? await stepUp.verifyToken(bearer) : null;
+      const bearer = /^Bearer +(\S+)$/i.exec(req.headers.authorization ?? '')?.[1] ?? '';
+      const verified = await stepUp.verifyToken(bearer);
       if (!verified) {
         const error = bearer ? 'error="invalid_token", ' : '';
         return reply.status(401).header('www-authenticate', `Bearer ${error}${metadata}`).send({ error: 'invalid_token' });
