@@ -17,6 +17,10 @@ const docker = (args, opts) => {
   if (r.status !== 0) throw new Error(`docker ${args[0]} exited ${r.status}: ${r.stderr}`);
   return r.stdout.trim();
 };
+export function isSecretFile(filename) {
+  const name = filename.toLowerCase();
+  return name.startsWith('.env') || ['.pem', '.key', '.jwk', '.jwk.json', '.jwks', '.jwks.json', '.p12', '.pfx'].some((ext) => name.endsWith(ext));
+}
 export function expectMissing(key, attempt) {
   const { status, stderr } = attempt();
   check(status === 1 && stderr.includes(`startup failed: ${key} is required`), `startup rejects missing ${key}`);
@@ -89,7 +93,7 @@ export async function smoke(image) {
     check(docker(['exec', name, 'id', '-u']) === '1000', 'runtime user is non-root UID 1000');
     const names = docker(['exec', name, 'find', '/app', '-printf', '%f\\n']).split('\n');
     for (const bad of ['tsx', 'typescript', 'eslint', '.git']) check(!names.includes(bad), `/app contains no ${bad}`);
-    check(!names.some((n) => /^\.env|\.(pem|key|jwk|p12)$/i.test(n)), '/app contains no env or key files');
+    check(!names.some(isSecretFile), '/app contains no env or key files');
     check((await httpJson(port, '/health')).status === 'ok', '/health body reports status ok');
     check((await httpJson(port, '/ready')).status === 'ready', '/ready body reports status ready');
     check((await httpJson(port, '/.well-known/oauth-authorization-server')).issuer === issuer, 'discovery issuer is the https issuer');

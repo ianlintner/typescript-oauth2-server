@@ -41,14 +41,11 @@ test('.dockerignore: deny-by-default allowlist excludes secrets, tests, dist and
   const lines = file('.dockerignore').split(/\r?\n/).filter((s) => s && !s.startsWith('#'));
   assert.equal(lines[0], '*');
   assert.deepEqual(lines.filter((s) => s.startsWith('!')), ['!package.json', '!pnpm-lock.yaml', '!tsconfig.json', '!tsconfig.build.json', '!LICENSE', '!src/', '!src/**']);
-  for (const deny of ['.git', '.env*', '*.pem', '*.key', '*.db*', 'test', '*.test.ts', '.contract', 'dist', 'node_modules'])
-    assert.ok(lines.indexOf(`**/${deny}`) > lines.indexOf('!src/**'), `must exclude nested ${deny}`);
+  for (const deny of ['.git', '.env*', '*.pem', '*.key', '*.jwk*', '*.pfx', '*.db*', 'test', '*.test.ts', '.contract', 'dist', 'node_modules']) assert.ok(lines.indexOf(`**/${deny}`) > lines.indexOf('!src/**'), deny);
 });
 
 test('tsconfig.build.json: emits dist from src only', () => {
-  const cfg = JSON.parse(file('tsconfig.build.json')) as {
-    extends: string; compilerOptions: Record<string, unknown>; include: string[]; exclude: string[];
-  };
+  const cfg = JSON.parse(file('tsconfig.build.json')) as Record<string, unknown>;
   assert.equal(cfg.extends, './tsconfig.json');
   assert.deepEqual(cfg.compilerOptions, { noEmit: false, rootDir: 'src', outDir: 'dist', sourceMap: true });
   assert.deepEqual(cfg.include, ['src/**/*.ts']);
@@ -67,13 +64,17 @@ test('package.json: build/start:dist/migrate scripts added without disturbing ba
   assert.equal(meta.packageManager, 'pnpm@10.29.3');
   assert.deepEqual(meta.engines, { node: '>=24' });
   assert.equal(meta.license, 'MIT');
-  assert.ok(typeof meta.version === 'string' && meta.version.length > 0);
-  for (const key of ['description', 'repository', 'homepage', 'bugs', 'author']) assert.ok(meta[key] !== undefined, `missing ${key}`);
+  for (const key of ['version', 'description', 'repository', 'homepage', 'bugs', 'author']) assert.ok(meta[key], `missing ${key}`);
 });
 
+test('smoke harness: separates environment prefixes from key file suffixes', async () => {
+  const { isSecretFile } = await import(smoke);
+  for (const name of ['.env.local', 'key.PEM', 'test.key', 'signing.jwk.json', 'keys.p12', 'cert.pfx']) assert.ok(isSecretFile(name), name);
+  for (const name of ['process.env.js', 'key.js', 'pem.js']) assert.ok(!isSecretFile(name), name);
+});
 test('smoke harness: standalone CLI uses cryptographic randomness', () => {
   const source = file('scripts/container-smoke.mjs');
-  assert.equal(source.includes('Math.random'), false, 'no weak randomness, including port selection');
+  assert.doesNotMatch(source, /Math\.random/);
   assert.match(source, /randomBytes\(32\)\.toString\('hex'\)/);
   const dir = mkdtempSync(join(tmpdir(), 'clean-runner-'));
   try {
@@ -84,7 +85,6 @@ test('smoke harness: standalone CLI uses cryptographic randomness', () => {
     assert.match(result.stderr, /usage: .*<image-ref>/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
-
 test('smoke harness: only a specific missing credential error counts as rejection', async () => {
   const { expectMissing } = await import(smoke);
   const key = 'OAUTH2_SIGNING_KEY_PEM', stderr = `startup failed: ${key} is required`;

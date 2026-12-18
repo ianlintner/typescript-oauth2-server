@@ -12,7 +12,8 @@
 **/.env*
 **/*.pem
 **/*.key
-**/*.jwk
+**/*.jwk*
+**/*.pfx
 **/*.p12
 **/keys
 **/*key*.json
