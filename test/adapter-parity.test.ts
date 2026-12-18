@@ -9,6 +9,11 @@ import { PostgresStore } from '../src/postgres-store.js';
 import { MongoClient } from 'mongodb';
 import { MongoStore } from '../src/mongo-store.js';
 import { SqliteStore } from '../src/sqlite-store.js';
+import type { MigrationStatus } from '../src/migrations/ledger.js';
+import { migratePostgres, statusPostgres } from '../src/migrations/postgres.js';
+import { migrateMongo, statusMongo } from '../src/migrations/mongo.js';
+import pg from 'pg';
+import type { Db } from 'mongodb';
 
 const sqliteDir = mkdtempSync(join(tmpdir(), 'adapter-parity-'));
 process.on('exit', () => rmSync(sqliteDir, { recursive: true, force: true }));
@@ -341,3 +346,130 @@ for (const [name, make] of factories) {
     } finally { await a.close(); await b.close(); }
   });
 }
+
+// -- versioned migration parity (real databases only; no silent skips) --
+
+const pgUrl = process.env.TEST_POSTGRES_URL;
+const mongoUrl = process.env.TEST_MONGO_URL;
+const empty = (storage: 'postgres' | 'mongo'): MigrationStatus => ({ storage, currentVersion: 0, latestVersion: 1, applied: [], pending: [1] });
+const PG_DOCUMENT_COLUMNS = `namespace TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, data JSONB NOT NULL, PRIMARY KEY (namespace, kind, id)`;
+
+async function pgFreshDb(): Promise<{ pool: pg.Pool; drop: () => Promise<void> }> {
+  const name = `mig_${crypto.randomUUID().replaceAll('-', '')}`;
+  const admin = new pg.Pool({ connectionString: pgUrl! });
+  await admin.query(`CREATE DATABASE "${name}"`);
+  const url = new URL(pgUrl!); url.pathname = `/${name}`;
+  const pool = new pg.Pool({ connectionString: url.toString() });
+  return { pool, drop: async () => { await pool.end(); await admin.query(`DROP DATABASE IF EXISTS "${name}"`); await admin.end(); } };
+}
+
+interface Doc { _id: string; namespace: string; kind: string; id: string; data: unknown; }
+interface LedgerDoc { _id: number; version: number; name: string; checksum: string; applied_at: number; }
+const docsColl = (db: Db) => db.collection<Doc>('oauth2_documents');
+const ledgerColl = (db: Db) => db.collection<LedgerDoc>('_schema_migrations');
+async function mongoFreshDb() {
+  const client = new MongoClient(mongoUrl!); await client.connect();
+  const db = client.db(`mig_${crypto.randomUUID().replaceAll('-', '')}`);
+  return { db, drop: async () => { await db.dropDatabase(); await client.close(); } };
+}
+test('postgres: fresh/status/legacy-adoption/indexes/idempotency round-trip', { skip: !pgUrl }, async () => {
+  const f = await pgFreshDb();
+  try {
+    assert.deepEqual(await statusPostgres(f.pool), empty("postgres"));
+    // status must not create anything.
+    assert.equal((await f.pool.query(`SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name='oauth2_documents') AS e`)).rows[0].e, false);
+    assert.equal((await migratePostgres(f.pool)).currentVersion, 1);
+    assert.equal((await migratePostgres(f.pool)).currentVersion, 1); // idempotent
+    assert.equal(Number((await f.pool.query('SELECT COUNT(*) AS n FROM oauth2_schema_migrations')).rows[0].n), 1);
+    const names = (await f.pool.query(`SELECT indexname FROM pg_indexes WHERE tablename='oauth2_documents'`)).rows.map((r: { indexname: string }) => r.indexname);
+    for (const x of ['clientid', 'usercodehash', 'family', 'grant']) assert.ok(names.some((n) => n.includes(x)), `missing ${x}`);
+  } finally { await f.drop(); }
+});
+
+test('postgres: legacy unversioned adoption preserves records; incompatible schema rejected', { skip: !pgUrl }, async () => {
+  const f = await pgFreshDb();
+  try {
+    await f.pool.query(`CREATE TABLE oauth2_documents (${PG_DOCUMENT_COLUMNS})`);
+    await f.pool.query(`INSERT INTO oauth2_documents VALUES ('legacy','client','c1','{"x":1}'::jsonb)`);
+    assert.equal((await migratePostgres(f.pool)).currentVersion, 1);
+    assert.deepEqual((await f.pool.query(`SELECT data FROM oauth2_documents WHERE id='c1'`)).rows[0].data, { x: 1 });
+  } finally { await f.drop(); }
+});
+
+test('postgres: incompatible unversioned columns rejected fail-closed without creating the ledger', { skip: !pgUrl }, async () => {
+  const f = await pgFreshDb();
+  try {
+    await f.pool.query(`CREATE TABLE oauth2_documents (namespace TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, payload JSONB NOT NULL, PRIMARY KEY (namespace,kind,id))`);
+    await assert.rejects(migratePostgres(f.pool), /unrecognized unversioned postgres schema/);
+    assert.equal((await f.pool.query(`SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name='oauth2_schema_migrations') AS e`)).rows[0].e, false);
+  } finally { await f.drop(); }
+});
+
+test('postgres: newer version, checksum drift, concurrent cold starts and interrupted retry', { skip: !pgUrl }, async () => {
+  const f = await pgFreshDb();
+  try {
+    await migratePostgres(f.pool);
+    await f.pool.query(`INSERT INTO oauth2_schema_migrations VALUES (2,'0002_future','deadbeef',1)`);
+    await assert.rejects(migratePostgres(f.pool), /newer than the latest declared version 1/);
+    await f.pool.query(`DELETE FROM oauth2_schema_migrations WHERE version=2`);
+    await f.pool.query(`UPDATE oauth2_schema_migrations SET checksum='deadbeef' WHERE version=1`);
+    await assert.rejects(migratePostgres(f.pool), /checksum drift/);
+  } finally { await f.drop(); }
+  // Concurrent cold starts (fresh DB): the advisory lock serializes adoption.
+  const g = await pgFreshDb();
+  try {
+    const rs = await Promise.all([migratePostgres(g.pool), migratePostgres(g.pool), migratePostgres(g.pool)]);
+    assert.ok(rs.every((s) => s.currentVersion === 1));
+    assert.equal(Number((await g.pool.query('SELECT COUNT(*) AS n FROM oauth2_schema_migrations')).rows[0].n), 1);
+  } finally { await g.drop(); }
+  // Interrupted migration (ledger table exists but empty) retries to v1.
+  const h = await pgFreshDb();
+  try {
+    await h.pool.query(`CREATE TABLE oauth2_schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at BIGINT NOT NULL)`);
+    assert.equal((await migratePostgres(h.pool)).currentVersion, 1);
+  } finally { await h.drop(); }
+});
+
+test('mongo: fresh/status/legacy-adoption/indexes/idempotency round-trip', { skip: !mongoUrl }, async () => {
+  const f = await mongoFreshDb();
+  try {
+    assert.deepEqual(await statusMongo(f.db), empty("mongo"));
+    assert.equal((await f.db.listCollections().toArray()).length, 0); // status created nothing
+    assert.equal((await migrateMongo(f.db)).currentVersion, 1);
+    assert.equal((await migrateMongo(f.db)).currentVersion, 1); // idempotent
+    assert.equal(await ledgerColl(f.db).countDocuments(), 1);
+    const specs = (await docsColl(f.db).indexes()).filter((i) => i.name !== '_id_').map((i) => JSON.stringify(i.key));
+    for (const k of ['{"namespace":1,"kind":1,"id":1}','{"namespace":1,"kind":1,"data.clientId":1}','{"namespace":1,"kind":1,"data.userCodeHash":1}','{"namespace":1,"kind":1,"data.family":1}','{"namespace":1,"kind":1,"data.grant":1}']) assert.ok(specs.includes(k), `missing ${k}`);
+  } finally { await f.drop(); }
+});
+
+test('mongo: legacy unversioned adoption preserves records; incompatible collection rejected', { skip: !mongoUrl }, async () => {
+  const f = await mongoFreshDb();
+  try {
+    const coll = docsColl(f.db);
+    await coll.createIndex({ namespace: 1, kind: 1, id: 1 }, { unique: true });
+    for (const field of ['clientId', 'userCodeHash', 'family', 'grant']) await coll.createIndex({ namespace: 1, kind: 1, [`data.${field}`]: 1 });
+    await coll.insertOne({ _id: 'legacy:client:c1', namespace: 'legacy', kind: 'client', id: 'c1', data: { x: 1 } });
+    assert.equal((await migrateMongo(f.db)).currentVersion, 1);
+    assert.deepEqual((await coll.findOne({ id: 'c1' }))?.data, { x: 1 });
+  } finally { await f.drop(); }
+});
+
+test('mongo: missing index rejects fail-closed; newer version and checksum drift refused', { skip: !mongoUrl }, async () => {
+  const f = await mongoFreshDb();
+  try {
+    await docsColl(f.db).createIndex({ namespace: 1, kind: 1, id: 1 }, { unique: true });
+    await assert.rejects(migrateMongo(f.db), /missing indexes/);
+    assert.equal(await ledgerColl(f.db).countDocuments(), 0);
+  } finally { await f.drop(); }
+  const g = await mongoFreshDb();
+  try {
+    await migrateMongo(g.db);
+    const ledger = ledgerColl(g.db);
+    await ledger.insertOne({ _id: 2, version: 2, name: '0002_future', checksum: 'deadbeef', applied_at: 1 });
+    await assert.rejects(migrateMongo(g.db), /newer than the latest declared version 1/);
+    await ledger.deleteOne({ _id: 2 });
+    await ledger.updateOne({ _id: 1 }, { $set: { checksum: 'deadbeef' } });
+    await assert.rejects(migrateMongo(g.db), /checksum drift/);
+  } finally { await g.drop(); }
+});
