@@ -75,9 +75,9 @@ function redact(err: unknown, url: string): Error {
   return new Error(message);
 }
 
-/** Serialize a status as `--json` output with integer versions. */
+/** `--json` prints the exact JSON status; default prints a one-line human summary. */
 function format(status: MigrationStatus, json: boolean): string {
-  if (!json) return JSON.stringify(status);
+  if (!json) return `${status.storage} schema at version ${status.currentVersion} (pending: ${status.pending.join(',') || 'none'})`;
   return JSON.stringify({
     storage: status.storage,
     currentVersion: status.currentVersion,

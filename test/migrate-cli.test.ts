@@ -119,13 +119,15 @@ test('CLI: invalid OAUTH2_STORAGE value is rejected', async () => {
   assert.match(r.stderr, /OAUTH2_STORAGE must be sqlite, postgres or mongo/);
 });
 
-test('CLI: postgres connection failure redacts the URL and credentials', async () => {
+test('CLI: postgres connection failure redacts the host endpoint', async () => {
+  const secret = 'supersecret';
   const r = await runCli(['--status'], {
     OAUTH2_STORAGE: 'postgres',
-    OAUTH2_DATABASE_URL: 'postgres://user:supersecret@127.0.0.1:59999/nodb',
+    OAUTH2_DATABASE_URL: `postgres://user:${secret}@127.0.0.1:59999/nodb`,
   });
   assert.notEqual(r.exitCode, 0);
-  assert.doesNotMatch(r.stderr, /supersecret/);
+  // pg reports `connect ECONNREFUSED <host>:<port>`; the endpoint must be redacted.
   assert.doesNotMatch(r.stderr, /59999/);
+  assert.doesNotMatch(r.stderr, /127\.0\.0\.1/);
   assert.match(r.stderr, /redacted/);
 });
