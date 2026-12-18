@@ -45,6 +45,16 @@ test('client round trip and unknown client returns null', () =>
     assert.deepEqual(await s.getClient('c1'), client);
   }));
 
+test('new codes keep the session epoch independently from ID token disclosure', () =>
+  withStore(async (s) => {
+    await s.saveClient(client);
+    await s.saveAuthorizationCode({ ...code, authTime: 0 });
+    const stored = await s.consumeAuthorizationCode(code.codeHash, 1000);
+    assert.equal(stored?.authTime, 0);
+    assert.equal(stored?.authTimeRequired, false);
+    assert.equal(stored?.acr, null);
+  }));
+
 test('authorization code is consumable exactly once', () =>
   withStore(async (s) => {
     await s.saveClient(client);

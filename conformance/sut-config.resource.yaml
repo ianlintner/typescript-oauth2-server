@@ -1,0 +1,4 @@
+stepUpAcrLogin:
+  acrField: acr
+stepUpProtectedResource:
+  path: /conformance/protected

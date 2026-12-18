@@ -96,19 +96,23 @@ export abstract class DocumentStore implements Store {
   }); }
   saveAuthorizationCode(c: AuthorizationCodeRecord): Promise<void> { return this.run(async db => {
     if (!await db.get('client', c.clientId)) throw new Error('unknown client');
-    await db.insert('code', c.codeHash, { ...c, resources: c.resources ?? null });
+    await db.insert('code', c.codeHash, { ...c, resources: c.resources ?? null,
+      acr: c.acr ?? null, authTime: c.authTime ?? null, authTimeRequired: c.authTimeRequired ?? false });
   }); }
   consumeAuthorizationCode(h: string, now: number): Promise<AuthorizationCodeRecord | null> { return this.run(async db => {
     const r = await db.get<AuthorizationCodeRecord>('code', h);
     if (!r || r.consumedAt !== null || r.expiresAt <= now) return null;
-    const consumed = { ...r, consumedAt: now };
+    const authTime = r.authTime ?? null;
+    const consumed = { ...r, consumedAt: now, acr: r.acr ?? null, authTime,
+      authTimeRequired: r.authTimeRequired ?? (authTime !== null) };
     await db.put('code', h, consumed);
     return consumed;
   }); }
-  saveAccessToken(t: AccessTokenRecord): Promise<void> { return this.run(db => db.insert('access', t.jti, t)); }
+  saveAccessToken(t: AccessTokenRecord): Promise<void> { return this.run(db => db.insert('access', t.jti,
+    { ...t, acr: t.acr ?? null, authTime: t.authTime ?? null })); }
   getAccessToken(id: string, now: number): Promise<AccessTokenRecord | null> { return this.run(async db => {
     const r = await db.get<AccessTokenRecord>('access', id);
-    return r && r.revokedAt === null && r.expiresAt > now ? r : null;
+    return r && r.revokedAt === null && r.expiresAt > now ? { ...r, acr: r.acr ?? null, authTime: r.authTime ?? null } : null;
   }); }
   revokeAccessToken(id: string, now: number): Promise<boolean> { return this.run(async db => {
     const r = await db.get<AccessTokenRecord>('access', id);
@@ -116,7 +120,8 @@ export abstract class DocumentStore implements Store {
     await db.put('access', id, { ...r, revokedAt: now });
     return true;
   }); }
-  private normalizeRefresh(doc: RefreshTokenRecord): RefreshTokenRecord {
+  private normalizeRefresh(r: RefreshTokenRecord): RefreshTokenRecord {
+    const doc = { ...r, acr: r.acr ?? null, authTime: r.authTime ?? null };
     if (Array.isArray(doc.resources)) return doc;
     if (typeof doc.resource === 'string' && doc.resource !== '') return { ...doc, resources: [doc.resource] };
     return doc;
@@ -128,6 +133,7 @@ export abstract class DocumentStore implements Store {
     delete base.resources;
     return db.insert('refresh', t.jti, {
       ...base, dpopJkt: t.dpopJkt ?? null, resource: canon[0] ?? null, consumedAt: null,
+      acr: t.acr ?? null, authTime: t.authTime ?? null,
       ...(canon.length > 0 ? { resources: [...canon] } : {}),
     });
   }); }

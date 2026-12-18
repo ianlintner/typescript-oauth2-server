@@ -5,7 +5,7 @@
 // MAJOR.MINOR.PATCH version, both of which the runner records verbatim in the
 // report's `contract` field.
 //
-// Usage: node scripts/check-conformance-report.mjs <conformance.yaml> <report.json>
+// Usage: node scripts/check-conformance-report.mjs [--drafts-only] [--require-pass-ids id,...] <conformance.yaml> <report.json>
 //
 // The runner's verdict is all-or-nothing (one failing stable scenario => `fail`).
 // This server has known protocol gaps that predate its conformance mode, so the
@@ -17,7 +17,7 @@
 //   * every declared deviation still fails (a deviation that now passes, or names
 //     a requirement no scenario exercises, is stale and must be removed — the
 //     ratchet only tightens);
-//   * at least one stable scenario passed (an empty run is not evidence).
+//   * at least one stable scenario (draft in drafts-only mode) and all required IDs passed.
 // `deferred` scenarios (draft / reference-deviation) never count as failures.
 //
 // Exit codes: 0 passed, 1 failed, 2 usage or unreadable input.
@@ -63,7 +63,7 @@ function validateManifest(manifest) {
   }
 }
 
-function evaluate(manifest, report, draftsOnly = false) {
+function evaluate(manifest, report, draftsOnly, requiredIds) {
   const problems = [];
   if (report.contract !== manifest.contract) {
     problems.push(`report contract ${JSON.stringify(report.contract)} != pinned ${JSON.stringify(manifest.contract)}`);
@@ -98,9 +98,8 @@ function evaluate(manifest, report, draftsOnly = false) {
     }
   }
 
-  // In drafts-only mode a persistence report contains only draft scenarios:
-  // passing drafts count as evidence, and stable deviations from the normal
-  // profile reports must not be ratcheted here.
+  // Draft evidence may come from a mixed report. Only the normal profile
+  // gate ratchets stable deviations.
   for (const requirement of draftsOnly ? [] : [...declared].sort()) {
     if (!failingRequirements.has(requirement)) {
       problems.push(
@@ -109,25 +108,41 @@ function evaluate(manifest, report, draftsOnly = false) {
     }
   }
 
-  const evidence = (r) => r.outcome === 'pass' && (r.status === 'stable' || (draftsOnly && r.status === 'draft'));
+  const evidence = (r) => r.outcome === 'pass' && (draftsOnly ? r.status === 'draft' : r.status === 'stable');
   if (!results.some(evidence)) {
     problems.push(draftsOnly
       ? 'no passing draft scenario: an empty run is not evidence'
       : 'no passing stable scenario: an empty run is not evidence');
   }
 
+  for (const id of requiredIds) {
+    if (!results.some((r) => r.id === id && r.outcome === 'pass')) {
+      problems.push(`required scenario ${id} has no passing result`);
+    }
+  }
   return problems;
 }
 
 function main(argv) {
-  const draftsOnly = argv[0] === '--drafts-only';
-  if (draftsOnly) argv = argv.slice(1);
-  if (argv.length !== 2) {
+  function usage() {
     process.stderr.write(
-      'usage: node scripts/check-conformance-report.mjs [--drafts-only] <conformance.yaml> <report.json>\n',
+      'usage: node scripts/check-conformance-report.mjs [--drafts-only] [--require-pass-ids id,...] <conformance.yaml> <report.json>\n',
     );
     return 2;
   }
+  let draftsOnly = false;
+  const requiredIds = new Set();
+  while (argv[0]?.startsWith('-')) {
+    const flag = argv.shift();
+    if (flag === '--drafts-only') {
+      draftsOnly = true;
+    } else if (flag === '--require-pass-ids') {
+      const ids = argv.shift()?.split(',').map((id) => id.trim());
+      if (!ids || ids.some((id) => !id || id.startsWith('-'))) return usage();
+      for (const id of ids) requiredIds.add(id);
+    } else return usage();
+  }
+  if (argv.length !== 2 || argv.some((arg) => arg.startsWith('-'))) return usage();
   let manifest;
   let report;
   try {
@@ -142,7 +157,7 @@ function main(argv) {
     return 2;
   }
 
-  const problems = evaluate(manifest, report, draftsOnly);
+  const problems = evaluate(manifest, report, draftsOnly, requiredIds);
   const results = report.results ?? [];
   const counts = {};
   for (const outcome of ['pass', 'fail', 'deferred']) {

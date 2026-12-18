@@ -4,10 +4,14 @@ import type { Clock } from '../ports.js';
 import { createConsentDecider, MAX_AGE_REPLAY_MARKER, type UserClaims } from '../oauth.js';
 import type { SeedClient, SeedUser } from './seed.js';
 
+export type TestLoginResult = { ok: true; sessionId: string } | { ok: false; error: 'invalid_credentials' | 'invalid_acr' };
+
 /** Process-local test-login session registry for conformance mode only. */
 export interface TestLoginRegistry {
   /** Verify seeded credentials; returns a fresh session id on success, or null. */
   login(username: string, password: string): string | null;
+  loginWithAcr(username: string, password: string, acr?: string): TestLoginResult;
+  acrFor(sessionId: string | null): string | null;
   /** Look up the username bound to a session id, or null. */
   usernameFor(sessionId: string | null): string | null;
   /** Epoch seconds the session logged in, or null. */
@@ -120,22 +124,31 @@ export function sessionFrom(request: FastifyRequest): string | null {
  * normal operation.
  */
 export function createTestRegistry(users: SeedUser[], clock: Clock): TestLoginRegistry {
-  const byName = new Map<string, string>();
+  const byName = new Map<string, SeedUser>();
   const profiles = new Map<string, UserClaims>();
-  const sessions = new Map<string, { username: string; at: number; sid: string }>();
+  const sessions = new Map<string, { username: string; at: number; sid: string; acr: string | null }>();
   for (const user of users) {
-    byName.set(user.username, user.password);
+    byName.set(user.username, user);
     profiles.set(user.username, { preferred_username: user.username, ...(user.email !== undefined ? { email: user.email } : {}) });
   }
 
+  function loginWithAcr(username: string, password: string, acr?: string): TestLoginResult {
+    const user = byName.get(username);
+    if (!user || !secureEqual(user.password, password)) return { ok: false, error: 'invalid_credentials' };
+    if (acr !== undefined && !user.acrLevels?.includes(acr)) return { ok: false, error: 'invalid_acr' };
+    const sessionId = randomBytes(32).toString('base64url');
+    const sid = randomBytes(32).toString('base64url');
+    sessions.set(sessionId, { username, at: clock.now(), sid, acr: acr ?? user.acrLevels?.[0] ?? null });
+    return { ok: true, sessionId };
+  }
   return {
+    loginWithAcr,
     login(username, password) {
-      const expected = byName.get(username);
-      if (expected === undefined || !secureEqual(expected, password)) return null;
-      const sessionId = randomBytes(32).toString('base64url');
-      const sid = randomBytes(32).toString('base64url');
-      sessions.set(sessionId, { username, at: clock.now(), sid });
-      return sessionId;
+      const result = loginWithAcr(username, password);
+      return result.ok ? result.sessionId : null;
+    },
+    acrFor(sessionId) {
+      return sessionId === null ? null : sessions.get(sessionId)?.acr ?? null;
     },
     usernameFor(sessionId) {
       return sessionId === null ? null : sessions.get(sessionId)?.username ?? null;
@@ -158,6 +171,10 @@ export function createTestRegistry(users: SeedUser[], clock: Clock): TestLoginRe
 /** Resolve an authorized subject for the authorize endpoint from the session cookie. */
 export function makeTestAuthenticate(registry: TestLoginRegistry) {
   return async (req: FastifyRequest): Promise<string | null> => registry.usernameFor(sessionFrom(req));
+}
+
+export function makeTestAcr(registry: TestLoginRegistry) {
+  return (req: FastifyRequest): string | null => registry.acrFor(sessionFrom(req));
 }
 
 export function makeTestAuthTime(registry: TestLoginRegistry) {
@@ -211,10 +228,12 @@ export function registerTestLoginRoutes(app: FastifyInstance, registry: TestLogi
     if (!(form instanceof URLSearchParams)) {
       return reply.status(400).send('content-type must be application/x-www-form-urlencoded');
     }
-    const sessionId = registry.login(form.get('username') ?? '', form.get('password') ?? '');
-    if (sessionId === null) {
-      return reply.status(302).header('location', `${LOGIN_PATH}?error=invalid_credentials`).send();
+    const acr = form.get('acr')?.trim() || undefined;
+    const result = registry.loginWithAcr(form.get('username') ?? '', form.get('password') ?? '', acr);
+    if (!result.ok) {
+      return reply.status(302).header('location', `${LOGIN_PATH}?error=${result.error}`).send();
     }
+    const { sessionId } = result;
     const replay = returnToFrom(req);
     const clearReturnTo = `${LOGIN_RETURN_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
     reply.header('set-cookie', [`${SESSION_COOKIE}=${sessionId}; Path=/; HttpOnly; SameSite=Lax`, clearReturnTo]);

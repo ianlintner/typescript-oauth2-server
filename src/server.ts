@@ -1,7 +1,7 @@
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import { OAuthError, errorResponse } from './errors.js';
-import { registerOAuthRoutes, type OAuthDeps } from './oauth.js';
+import { registerOAuthRoutes, verifyConformanceAccessToken, type OAuthDeps } from './oauth.js';
 import type { SessionParticipation } from './session.js';
 import { registerExtensionRoutes, type RegistrationPolicy } from './device-grant.js';
 import { registerAdminTrustedIssuerRoutes } from './admin-trusted-issuers.js';
@@ -36,6 +36,7 @@ export interface Deps {
   /** Key for signing device-verification anti-forgery values. */
   deviceApprovalKey?: Buffer | string | undefined;
   authTime?: OAuthDeps['authTime'] | undefined;
+  acr?: OAuthDeps['acr'] | undefined;
   userClaims?: OAuthDeps['userClaims'] | undefined;
   endSession?: OAuthDeps['endSession'] | undefined;
   /**
@@ -239,7 +240,10 @@ export function buildServer(deps: Deps): FastifyInstance {
   app.get('/events/health', async () => ({ enabled: false, plugins: [] }));
 
   // /conformance/* controls exist only when the guarded bootstrap supplies them.
-  if (deps.conformanceControls) registerConformanceRoutes(app, deps.conformanceControls);
+  const controls = deps.conformanceControls;
+  if (controls) registerConformanceRoutes(app, controls, controls.stepUpProtectedResource === true ? {
+    issuer: deps.issuer, clock: deps.clock, verifyToken: token => verifyConformanceAccessToken(deps, token),
+  } : undefined);
 
   if (deps.metrics) app.get('/metrics', async (_req, reply) => reply.type('text/plain; version=0.0.4').send(deps.metrics!.render()));
 

@@ -34,6 +34,7 @@ export interface SeedUser {
   username: string;
   password: string;
   autoApproveClients: string[];
+  acrLevels?: string[] | undefined;
   email?: string | undefined;
 }
 export interface SeedSigningKey {
@@ -395,7 +396,11 @@ export function parseSeed(text: string): Seed {
     }
     if (usernames.has(username)) fail(`seed: duplicate username ${JSON.stringify(username)}`);
     usernames.add(username);
-    return { username, password, autoApproveClients, email };
+    const acrLevels = u.acr_levels === undefined ? undefined : strArray(u, 'acr_levels', where, { min: 1 });
+    if (acrLevels && (acrLevels.some((level) => !level || /\s/.test(level)) || new Set(acrLevels).size !== acrLevels.length)) {
+      fail(`${where}: acr_levels must contain distinct nonempty strings without whitespace`);
+    }
+    return { username, password, autoApproveClients, email, acrLevels };
   });
 
   const signingKeys: SeedSigningKey[] = [];

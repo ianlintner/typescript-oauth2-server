@@ -16,7 +16,7 @@ import { assertSafeForConformance, conformanceModeFromEnv, sharedConformanceStor
 import { buildConformanceControls } from './sut/capabilities.js';
 import { applySeed, assertSeedClientAlgs, loadSeed } from './sut/seed.js';
 import { buildConformanceSigningPlan, generateConformanceKeyMaterial, rsaKeyBitsFromEnv } from './conformance/signing.js';
-import { createTestRegistry, LOGIN_PATH, makeConsent, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, makeTestSessionId, registerTestLoginRoutes, rememberLoginRequest } from './sut/routes.js';
+import { createTestRegistry, LOGIN_PATH, makeConsent, makeTestAcr, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, makeTestSessionId, registerTestLoginRoutes, rememberLoginRequest } from './sut/routes.js';
 import { createBackchannelLogoutHandler } from './backchannel-logout.js';
 import { setNetGuard } from './net-guard.js';
 import { InMemorySessionParticipation } from './session.js';
@@ -80,6 +80,7 @@ export async function startServer(env: Record<string, string | undefined>): Prom
       // §7.15: startup already refused any seed it could not fully provision
       // (signing keys, per-client algs), so a seed with signing keys is complete.
       algAgility: (seed?.signingKeys.length ?? 0) > 0,
+      stepUpAcrLogin: true, stepUpProtectedResource: true,
     })
     : undefined;
   if (mode.enabled && seed) {
@@ -142,6 +143,7 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     rememberLoginRequest: registry ? rememberLoginRequest : undefined,
     consent,
     authTime: registry ? makeTestAuthTime(registry) : undefined,
+    acr: registry ? makeTestAcr(registry) : undefined,
     userClaims: registry ? (sub) => registry!.claimsFor(sub) : undefined,
     endSession: registry ? makeTestEndSession(registry) : undefined,
     sessionId: registry ? makeTestSessionId(registry) : undefined,
