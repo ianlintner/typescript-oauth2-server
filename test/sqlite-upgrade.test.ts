@@ -1,10 +1,20 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { SqliteStore } from '../src/sqlite-store.js';
+import { statusSqlite, sqliteMigrationModule, SCHEMA } from '../src/migrations/sqlite.js';
+import { checksumMigration } from '../src/migrations/ledger.js';
+
+const EXPECTED_CHECKSUM = checksumMigration(SCHEMA);
+const EMPTY = { storage: 'sqlite', currentVersion: 0, latestVersion: 1, applied: [], pending: [1] };
+
+async function withTmp<T>(prefix: string, fn: (dir: string) => Promise<T>): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  try { return await fn(dir); } finally { rmSync(dir, { recursive: true, force: true }); }
+}
 
 test('init() upgrades a database created with main (no access_tokens.grant_id)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'oauth-sqlite-upgrade-'));
@@ -178,4 +188,78 @@ test('init() adds authorization_codes.resources idempotently and normalizes lega
     await store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('fresh file-backed and :memory: DBs record version 1 with a valid checksum and applied_at', async () => {
+  await withTmp('sqlite-ledger-fresh-', async (dir) => {
+    const path = join(dir, 'fresh.db');
+    const store = new SqliteStore(path);
+    await store.init();
+    const db = new DatabaseSync(path);
+    const row = db.prepare('SELECT version, name, checksum, applied_at FROM schema_migrations').get() as Record<string, number | string>;
+    assert.deepEqual({ v: row.version, n: row.name, c: row.checksum, t: typeof row.applied_at }, { v: 1, n: '0001_v1_baseline', c: EXPECTED_CHECKSUM, t: 'number' });
+    db.close();
+    await store.close();
+    const mem = new DatabaseSync(':memory:');
+    assert.equal((await sqliteMigrationModule.migrate(mem)).currentVersion, 1);
+  });
+});
+
+test('an unversioned database with a foreign table is rejected fail-closed', async () => {
+  await withTmp('sqlite-foreign-', async (dir) => {
+    const path = join(dir, 'foreign.db');
+    const legacy = new DatabaseSync(path);
+    legacy.exec('CREATE TABLE clients (client_id TEXT PRIMARY KEY); CREATE TABLE alientable (x INTEGER);');
+    legacy.close();
+    const store = new SqliteStore(path);
+    await assert.rejects(store.init(), /foreign tables alientable/);
+    const db = new DatabaseSync(path);
+    assert.deepEqual((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((t) => t.name).sort(), ['alientable', 'clients']);
+    db.close();
+    await store.close();
+  });
+});
+
+test('statusSqlite never creates a file or WAL artifacts', async () => {
+  await withTmp('sqlite-status-', async (dir) => {
+    const missing = join(dir, 'nope.db');
+    assert.deepEqual(await statusSqlite(missing), EMPTY);
+    assert.equal(existsSync(missing), false);
+    const existing = join(dir, 'existing.db');
+    const db = new DatabaseSync(existing);
+    db.exec('CREATE TABLE clients (client_id TEXT PRIMARY KEY);');
+    db.close();
+    const before = readdirSync(dir);
+    assert.deepEqual(await statusSqlite(existing), EMPTY);
+    assert.deepEqual(readdirSync(dir), before);
+  });
+});
+
+test('a tampered checksum or version 2 in schema_migrations fails closed', async () => {
+  await withTmp('sqlite-tamper-', async (dir) => {
+    const cases: Array<[string, string]> = [
+      ["CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL); INSERT INTO schema_migrations VALUES (1,'0001_v1_baseline','deadbeef',1)", 'checksum drift'],
+      [`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL); INSERT INTO schema_migrations VALUES (2,'0002_future','${EXPECTED_CHECKSUM}',1)`, 'newer than the latest declared version'],
+    ];
+    for (const [sql, err] of cases) {
+      const path = join(dir, `${Math.random().toString(36).slice(2)}.db`);
+      const db = new DatabaseSync(path);
+      db.exec(sql);
+      db.close();
+      const store = new SqliteStore(path);
+      await assert.rejects(store.init(), new RegExp(err));
+      await store.close();
+    }
+  });
+});
+
+test('eight simultaneous file-backed opens with initLock:false record version 1 once', async () => {
+  await withTmp('sqlite-concurrent-', async (dir) => {
+    const path = join(dir, 'shared.db');
+    await Promise.all(Array.from({ length: 8 }, () => new SqliteStore(path)).map((s) => s.init().then(() => s.close())));
+    const db = new DatabaseSync(path);
+    const rows = db.prepare('SELECT version, checksum FROM schema_migrations').all() as Array<{ version: number; checksum: string }>;
+    assert.deepEqual(rows.map((r) => [r.version, r.checksum]), [[1, EXPECTED_CHECKSUM]]);
+    db.close();
+  });
 });
