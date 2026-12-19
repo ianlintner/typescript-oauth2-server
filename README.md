@@ -68,7 +68,7 @@ on the resource (`RFC8705-3-resource-cert-must-match`), and no
 parity work; each must be deleted from `conformance.yaml` in the PR that
 implements it.
 
-The conformance matrix in `src/conformance/matrix.ts` lists every route-method registered by the Rust reference (95 entries; commit and route table pinned in `src/conformance/rust-routes.ts`), each with a status, milestone and Rust references. It is a route inventory, not evidence of protocol parity: three entries are now marked `passing` (`/oauth/device/verify`, and `GET`/`DELETE /connect/register/{client_id}`) because the TypeScript server serves them and its own tests exercise them; every other entry is `planned`, `deferred` or `deviation`. Rust test files listed per route only mention the path. Admin, eventing, Swagger and static mounts are recorded as deferred/unscheduled.
+The conformance matrix in `src/conformance/matrix.ts` lists every route-method registered by the Rust reference (94 route entries; commit and route table pinned in `src/conformance/rust-routes.ts`), each with a status, milestone and Rust references. It is a route inventory, not evidence of protocol parity: three entries are now marked `passing` (`/oauth/device/verify`, and `GET`/`DELETE /connect/register/{client_id}`) because the TypeScript server serves them and its own tests exercise them; every other entry is `planned`, `deferred` or `deviation`. Rust test files listed per route only mention the path. Admin, eventing, Swagger and static mounts are recorded as deferred/unscheduled.
 
 The harness checks each server against `fixture.expect` (status, declared response headers, and declared top-level claims), then compares those selected contract fields between servers. It does **not** compare entire normalized response bodies during fixture execution: incidental headers and undeclared claims are ignored. Header names are case insensitive. Only named token and timestamp fields with valid primitive types are normalized. Client-controlled state/nonce, OAuth errors, malformed token/time values, and all other strings remain exact. Redirects are not followed automatically, and interpolated paths cannot leave either configured server origin.
 
@@ -91,6 +91,10 @@ checks). Upstream failures collapse to `502 upstream_unavailable` without
 echoing provider status, body or credentials; success sets a signed one-hour
 `oauth2_login` cookie for `<provider>:<sub>` and redirects to `/profile`.
 Any upstream failure is intentionally indistinguishable to the caller.
+The `get-auth-callback-provider` entry in the route inventory at
+`src/conformance/matrix.ts` still carries a stale note describing the former
+501 response; the live handler behavior above is what the server implements.
+Correcting that manifest note is a source change outside this docs-only card.
 Environment details and error rules are in [docs/operations.md](docs/operations.md);
 the conformance harness supplies placeholder Google credentials only, never
 contacting a provider. The existing

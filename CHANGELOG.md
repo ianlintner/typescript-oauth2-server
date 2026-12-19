@@ -72,8 +72,13 @@ the first release will be cut through the project's release process.
 - The conformance manifest claims all eight profiles at pin `4b1a34f`, with
   four owner-approved, dated RFC 8705 mTLS deviations in `sender-constrained`.
 - Social login callbacks now perform the guarded code exchange and userinfo
-  lookup, establish a signed one-hour login cookie and redirect to `/profile`;
-  the former `501 not_implemented` response is gone.
+  lookup, establish a signed one-hour login cookie and redirect to `/profile`.
+  The callback handler in `src/social-login.ts` returns `502
+  upstream_unavailable` for upstream failures; it no longer returns
+  `501 not_implemented`. The conformance route inventory in
+  `src/conformance/matrix.ts` still carries a stale note for
+  `get-auth-callback-provider` describing the old 501 behavior; that manifest
+  entry is outside this docs-only change and is tracked for a source follow-up.
 
 ### Security
 
