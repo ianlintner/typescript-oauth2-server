@@ -2,9 +2,13 @@
 
 A TypeScript port of the [Rust OAuth2 server](https://github.com/ianlintner/rust-oauth2-server), developed against shared protocol and conformance expectations.
 
-This repository is in early implementation. It is **not** an operational or spec-compliant authorization server yet. The architecture proposal has been accepted, but the conformance matrix and protocol behavior remain staged work.
+This repository is pre-1.0 and in release-candidate readiness: conformance claims,
+migrations, container runtime and release gates are implemented and CI-checked.
+It is still **pre-1.0** until Ian tags `v1.0.0`; no tagged release or published
+artifact exists yet. See [SECURITY.md](SECURITY.md) for support policy and
+[docs/release.md](docs/release.md) for the owner-tag release process.
 
-The Rust implementation is the behavioral reference; differences and intentionally deferred features will be recorded explicitly as the port is built.
+The Rust implementation is the behavioral reference; differences and intentionally deferred features are recorded explicitly in the conformance manifest.
 
 ## Conformance claims
 
@@ -12,8 +16,16 @@ The Rust implementation is the behavioral reference; differences and intentional
 
 | Profile | Claimed | CI step |
 |---|---|---|
-| core, token-lifecycle, oidc-basic, extended-grants, sender-constrained, operations | yes | one step per profile in `.github/workflows/ci.yml` |
+| core | yes | profile step in `.github/workflows/ci.yml` |
+| token-lifecycle | yes | profile step in `.github/workflows/ci.yml` |
+| oidc-basic | yes | profile step in `.github/workflows/ci.yml` |
+| extended-grants | yes | profile step in `.github/workflows/ci.yml` |
+| sender-constrained | yes | profile step in `.github/workflows/ci.yml` |
+| operations | yes | profile step in `.github/workflows/ci.yml` |
 | hardening | yes (pin `4b1a34f`) | `Run the hardening profile against the TypeScript server` |
+| resource | yes (pin `4b1a34f`) | `Run the resource profile against the TypeScript server` |
+
+All eight claims are recorded in `conformance.yaml` at pin `4b1a34f`.
 
 At the pinned contract the hardening run executes 41 scenarios: all 22 `stable`
 scenarios pass with zero undeclared stable failures, 14 `draft` /
@@ -45,8 +57,16 @@ scenarios) and `hardening.jwt-bcp.cross-jwt-confusion`:
   mismatch is caught first. Enabling the seed/grant so the draft actually
   exercises token substitution is contract-lane work.
 
-The only declared deviations are the four owner-approved RFC 8705 mTLS gaps
-scoped to `sender-constrained`.
+The declared deviations are four owner-approved temporary RFC 8705 mTLS gaps
+scoped to `sender-constrained` (Ian, 2026-12-10): no `cnf.x5t#S256`
+certificate-bound token issuance (`RFC8705-3.1-cnf-x5t-binding`), no advertised
+`tls_client_certificate_bound_access_tokens` metadata
+(`RFC8705-3.3-discovery-cert-bound-tokens`), no presented-client-cert matching
+on the resource (`RFC8705-3-resource-cert-must-match`), and no
+`tls_client_auth` subject-DN client authentication
+(`RFC8705-2.1-tls-client-auth-subject-dn`). All four are tracked as future mTLS
+parity work; each must be deleted from `conformance.yaml` in the PR that
+implements it.
 
 The conformance matrix in `src/conformance/matrix.ts` lists every route-method registered by the Rust reference (95 entries; commit and route table pinned in `src/conformance/rust-routes.ts`), each with a status, milestone and Rust references. It is a route inventory, not evidence of protocol parity: three entries are now marked `passing` (`/oauth/device/verify`, and `GET`/`DELETE /connect/register/{client_id}`) because the TypeScript server serves them and its own tests exercise them; every other entry is `planned`, `deferred` or `deviation`. Rust test files listed per route only mention the path. Admin, eventing, Swagger and static mounts are recorded as deferred/unscheduled.
 
@@ -64,12 +84,16 @@ is enabled by setting both `OAUTH2_<PROVIDER>_CLIENT_ID` and
 `OAUTH2_<PROVIDER>_CLIENT_SECRET`; `okta` and `auth0` also need their tenant
 host in `OAUTH2_OKTA_DOMAIN` / `OAUTH2_AUTH0_DOMAIN` (a bare hostname, no
 scheme). A known but unconfigured provider answers `provider_not_configured`. Login redirects with a signed, single-use state
-cookie; the callback validates the session, state and provider binding before
-any code exchange and currently answers `501 not_implemented` after those
-checks. The code exchange and real-provider integrations are intentionally
-untested and arrive in the next ticket. Environment details and error rules
-are in `docs/operations.md`; the conformance harness supplies placeholder
-Google credentials only, never contacting a provider. The existing
+cookie; the callback validates provider, session/state, replay and provider
+binding before any code exchange, then performs a guarded `authorization_code`
+exchange and userinfo lookup (2 s timeout, no redirects, net-guard address
+checks). Upstream failures collapse to `502 upstream_unavailable` without
+echoing provider status, body or credentials; success sets a signed one-hour
+`oauth2_login` cookie for `<provider>:<sub>` and redirects to `/profile`.
+Any upstream failure is intentionally indistinguishable to the caller.
+Environment details and error rules are in [docs/operations.md](docs/operations.md);
+the conformance harness supplies placeholder Google credentials only, never
+contacting a provider. The existing
 `/auth/login` conformance test-login route is unchanged.
 
 ## Server skeleton and authorization-code/PKCE slice
@@ -84,9 +108,9 @@ Behavior is verified by in-process tests (`test/oauth-flow.test.ts`, `test/clien
 
 `prompt=login` and `max_age` are enforced strictly (OIDC Core 3.1.2.1): every `prompt=login` clears the injected `authenticate` subject, and a session older than `max_age` or of unknown age is stale. There is no grace window for a subject authenticated moments earlier. Embedders that do not configure `loginPath` therefore receive `access_denied` for those requests — the `authenticate` hook has no way to signal "freshly authenticated for this request", and interactive login UI remains out of scope. When `max_age` was requested, `auth_time` is carried through code redemption into the ID token, including after the conformance-only test-login replay.
 
-- `src/config.ts`: environment validation that fails closed. `OAUTH2_ENV`, `OAUTH2_ISSUER`, `OAUTH2_SESSION_SECRET` (32+ chars), `OAUTH2_SIGNING_KEY_PEM` (PKCS#8 ES256) and `OAUTH2_SIGNING_KEY_ID` are required. Production additionally requires an https issuer, a non-placeholder secret, and, with SQLite, a persistent `OAUTH2_DATABASE_PATH` (a memory path is refused); `OAUTH2_STORAGE=postgres|mongo` takes `OAUTH2_DATABASE_URL`. Error messages never echo secret values. `OAUTH2_ADMIN_TOKEN` is optional; when unset the `/admin/trusted-issuers` routes are not registered. When set, in every environment it must be at least 32 characters and must not look like a placeholder or well-known value (for example one starting with `admin`, `token`, `test` or `dev`). It is a single shared secret protecting trusted-issuer registration. Outside production, setting it with a non-loopback `OAUTH2_HOST` is refused unless `OAUTH2_ALLOW_ADMIN_ON_NON_LOOPBACK=1` (only behind a trusted proxy).
+- `src/config.ts`: environment validation that fails closed. `OAUTH2_ENV`, `OAUTH2_ISSUER`, `OAUTH2_SESSION_SECRET` (32+ chars) and a signing-key configuration are required. Use either the keyring file `OAUTH2_SIGNING_KEYS_FILE` (with `default_alg`, optional `legacy_default_alg`, and `keys[]` carrying `pem_path` for classical PKCS#8 keys or `jwk_path` for ML-DSA private AKP JWKs) **or** the legacy single-key pair `OAUTH2_SIGNING_KEY_PEM` (PKCS#8 ES256) plus `OAUTH2_SIGNING_KEY_ID`; setting both is a startup error. `src/main.ts:54-58` selects the keyring signer when either a seed signing plan or configured keyring exists, otherwise the legacy ES256 signer; JWKS and discovery derive from the active keyring. Production additionally requires an https issuer, a non-placeholder secret, and, with SQLite, a persistent `OAUTH2_DATABASE_PATH` (a memory path is refused); `OAUTH2_STORAGE=postgres|mongo` takes `OAUTH2_DATABASE_URL`. Error messages never echo secret values. `OAUTH2_ADMIN_TOKEN` is optional; when unset the `/admin/trusted-issuers` routes are not registered. When set, in every environment it must be at least 32 characters and must not look like a placeholder or well-known value (for example one starting with `admin`, `token`, `test` or `dev`). It is a single shared secret protecting trusted-issuer registration. Outside production, setting it with a non-loopback `OAUTH2_HOST` is refused unless `OAUTH2_ALLOW_ADMIN_ON_NON_LOOPBACK=1` (only behind a trusted proxy).
 - `src/errors.ts`: typed OAuth errors mapped once to RFC 6749 status, headers and JSON; server errors are opaque.
-- `src/ports.ts`: clock, random, signer and store interfaces. `src/sqlite-store.ts` is the SQLite adapter (`node:sqlite`) with serialized transactions and atomic one-time authorization-code consumption; `src/signer.ts` is the `jose` ES256 signer.
+- `src/ports.ts`: clock, random, signer and store interfaces. `src/sqlite-store.ts` is the SQLite adapter (`node:sqlite`) with serialized transactions and atomic one-time authorization-code consumption; `src/signer.ts` provides the `jose` signer, including the legacy ES256 single-key path and the algorithm-agile keyring (classical + ML-DSA).
 
 Run with `pnpm start` after exporting the variables above. Outside conformance mode signing keys are supplied by the operator and are not generated by the server. In guarded conformance mode only, the seed's `signingKeys[]` entries are provisioned as ephemeral in-memory keys (one current key per alg), never written to disk or logged.
 
@@ -167,3 +191,24 @@ Embedders that enabled registration without a policy now get these defaults; lis
 ## Remote key retrieval
 
 Trusted-issuer `jwks_uri` documents are fetched only from public addresses. A literal non-public address is rejected at registration, and every hostname is resolved at fetch time and refused if any resolved address is loopback, private, link-local, carrier-grade NAT, multicast, reserved or unspecified. Forced refreshes (used when a key rotates) are limited to one per URI every 10 seconds; within that window the cached document is used. Tests that serve keys from a local listener use the `setJwksNetGuard` test seam (`src/jwks.ts`); it is not configurable from the environment.
+
+## Public compatibility boundaries
+
+There is **no public TypeScript library API** in `src/`: internal modules,
+interfaces and hooks may change without notice. The supported boundaries are:
+
+- Wire and discovery surfaces: OAuth/OIDC endpoints, the JWKS, authorization
+  server metadata, and RFC 9728 protected resource metadata (root and
+  path-inserted), together with `WWW-Authenticate` challenges.
+- Environment configuration: the documented `OAUTH2_*` variables and their
+  fail-closed validation rules.
+- Conformance seed interface: the schema accepted by `conformance/sut-config.*`
+  and the `src/conformance` seed parser.
+- `migrate` CLI: `pnpm migrate` / `pnpm migrate:dist` with `--status` and
+  `--json`, and its JSON status output.
+- Storage compatibility: forward-only across the versioned SQLite, PostgreSQL
+  and MongoDB schemas; downgrades and incompatible schemas are refused.
+
+Operational details are in [docs/operations.md](docs/operations.md); support
+and release policy are in [SECURITY.md](SECURITY.md) and
+[docs/release.md](docs/release.md).
