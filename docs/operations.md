@@ -88,6 +88,72 @@ Expired authorization codes, tokens, device codes, pushed requests, DPoP proofs 
 
 `OAUTH2_ADMIN_TOKEN` enables the trusted-issuer admin routes and is a single shared secret. It is checked for length (32+ characters) and placeholder or well-known values in every environment, not only production. Outside production, a non-loopback `OAUTH2_HOST` together with an admin token is refused at startup; set `OAUTH2_ALLOW_ADMIN_ON_NON_LOOPBACK=1` only when the process sits behind a trusted proxy. Operators using a shorter development token must rotate it.
 
+## Container deployment
+
+The multi-stage [`Dockerfile`](../Dockerfile) compiles against Node 24 and
+runs only compiled `dist/` plus production dependencies. The runtime image ends
+with `USER node` (UID 1000), so bind-mounted paths must be writable by that
+user. Mount a writable volume at `/app/data` and keep
+`OAUTH2_DATABASE_PATH=/app/data/oauth2.db` (the image default) for SQLite;
+network stores use `OAUTH2_DATABASE_URL` instead. The image sets
+`NODE_ENV=production`, `OAUTH2_ENV=production`, `OAUTH2_HOST=0.0.0.0` and
+`OAUTH2_PORT=8080`; keep the production environment when overriding any of
+these.
+
+Never bake signing keys, session secrets, admin tokens or provider credentials
+into an image or a layer: supply `OAUTH2_SIGNING_KEYS_FILE` (or the legacy
+`OAUTH2_SIGNING_KEY_PEM`/`OAUTH2_SIGNING_KEY_ID` pair),
+`OAUTH2_SESSION_SECRET`, `OAUTH2_ADMIN_TOKEN` and provider secrets at runtime
+via mounted files or secret injection. The production issuer must be HTTPS and
+a persistent database path is required for SQLite. Key files referenced by the
+keyring must be readable by UID 1000; the JWKS publishes public material only.
+
+Probes: `GET /health` (503 when storage is unhealthy) and `GET /ready`
+(`{status:'ready',checks:{database:'ok'}}`, or 503 with
+`checks.database:'unavailable'`). Point orchestrator liveness at `/health` and
+readiness at `/ready`; the image's Docker `HEALTHCHECK` uses `/health`. The
+conformance-only `/conformance/*` control routes are never registered in a
+production bootstrap. See [SECURITY.md](../SECURITY.md) for the support policy
+and [release.md](release.md) for tag and artifact verification.
+
+## Versioned migrations and upgrades
+
+Schemas are versioned and forward-only on SQLite, PostgreSQL and MongoDB.
+Before upgrading, **back up the database and the signing keys**, then stop the
+old processes (or arrange a maintenance window) so no writer races the
+migration. Deploy a binary that is compatible with that backup; restoring a
+backup into a newer, incompatible binary is not supported.
+
+Inspect status without any signing secrets (the CLI is storage-only and does
+not boot the OAuth server):
+
+```sh
+OAUTH2_DATABASE_PATH=/app/data/oauth2.db pnpm migrate --status --json
+OAUTH2_DATABASE_URL=postgres://... OAUTH2_STORAGE=postgres pnpm migrate --status --json
+OAUTH2_DATABASE_URL=mongodb://... OAUTH2_STORAGE=mongo pnpm migrate --status --json
+```
+
+Apply migrations with `pnpm migrate` (source tree) or `pnpm migrate:dist`
+(compiled `dist/migrate.js`, as used in the container), optionally with
+`--json` for a machine-readable status:
+
+```sh
+OAUTH2_DATABASE_PATH=/app/data/oauth2.db pnpm migrate --json
+OAUTH2_DATABASE_PATH=/app/data/oauth2.db node dist/migrate.js --status --json
+```
+
+The CLI prints `storage`, `currentVersion` and the `pending` migration list;
+`--status` is read-only and `--json` controls formatting. No
+`OAUTH2_SESSION_SECRET`, signing key or `OAUTH2_ISSUER` is read by this path.
+For postgres/mongo the connection URL is redacted from any error message.
+
+The ledger fails closed: a downgrade (a schema version newer than the running
+binary understands), a checksum drift in an already-applied migration, or an
+unrecognized schema is refused rather than silently skipped or rewritten.
+Never hand-edit the ledger or delete migration records to force an upgrade;
+restore the backup and use a compatible binary instead. Applied migrations are
+never rolled back by this CLI.
+
 ## Refresh-token digest cutover (storage format `rt1`)
 
 **Breaking change.** Refresh tokens are bearer credentials. They are no longer stored: the store identifier (`jti`) and `parentJti` hold `rt1.` + a domain-separated SHA-256 digest (base64url) of the value given to the client. `family` is a separate grant identifier shared by every token of one grant (the authorization-code hash, or a fresh id for a device grant); it is not a digest of any refresh token. Every lookup, rotation, replay check and revocation hashes the presented value first. The digest is a non-recoverable verifier. Nothing here changes client-secret handling, and signing keys are untouched.

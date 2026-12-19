@@ -21,15 +21,21 @@ at the reporter's discretion.
 
 ## Supported Versions
 
-This project is pre-1.0 and has **not** made a tagged release.
+This project is pre-1.0 and has **no tagged release**. The only supported
+target is the current commit on `main`.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| latest `main` | :white_check_mark: |
-| any tagged release | none yet — see the release process instead |
+| Target | Status |
+| ------ | ------ |
+| latest `main` | Supported; security fixes land here first |
+| tagged releases | None exist yet |
+| planned `1.0.x` line | Not started; begins only after Ian cuts a tagged `v1.0.0` release |
 
-Only the latest commit on `main` receives security fixes. Historical commits
-and forks are not supported.
+Once a tagged `v1.0.0` release exists and the owner approves a support window,
+security fixes for the `1.0.x` line will be backported as needed. Until then,
+do not assume any commit, fork or binary other than current `main` receives
+fixes. Upgrade by moving to a reviewed `main` commit; see
+[release and upgrade notes](docs/release.md) for the tag-first release process
+and [deployment and migration guidance](docs/operations.md) for safe upgrades.
 
 ## Response Expectations
 
@@ -42,8 +48,10 @@ and forks are not supported.
 - **Disclosure:** the advisory is published when the fix is merged; you will be
   credited in the published advisory unless you ask not to be.
 
-## Security Configuration
+## Deployment and artifact security
 
-For guidance on securely deploying and configuring this server (required
-environment variables, key material, production hardening) see the operations
-documentation in `docs/`.
+For required environment variables, signing-key handling, non-root container
+deployment, probes and forward-only database migrations, see
+[docs/operations.md](docs/operations.md). For verifying signed container
+digests, SPDX SBOMs and SLSA provenance once tagged releases exist, see
+[docs/release.md](docs/release.md). No release artifacts exist to verify today.

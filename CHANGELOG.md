@@ -45,6 +45,35 @@ the first release will be cut through the project's release process.
   scenarios pass, no undeclared stable failures or MUST deviations; 14 draft /
   reference-deviation scenarios also pass, 5 contract drafts deferred — not
   full RFC coverage).
+- Post-quantum signing (`T-PQ`): `ML-DSA-65` / `ML-DSA-87` keys in the
+  `OAUTH2_SIGNING_KEYS_FILE` keyring (private `AKP` JWK entries) with a required
+  classical fallback (`ES384` or RSA >= 3072 bits); JWKS publishes public
+  material only. `ML-DSA-44` is opt-in and never a default.
+- RFC 9728 protected resource metadata at the root
+  `/.well-known/oauth-protected-resource` and path-inserted locations, with
+  `WWW-Authenticate` challenges carrying the resource metadata URL and scope.
+- RFC 8707 resource indicators with multi-resource `aud` (deduplicated array in
+  first-seen order), per-client allow-lists, subset-only refresh narrowing, and
+  `invalid_target` before a code or refresh token is consumed.
+- RFC 9701 default scope for the `client_credentials` grant and step-up
+  capabilities per RFC 9470, with `acr` / `auth_time` propagated through code
+  redemption into issued ID tokens (`T-11`).
+- Versioned, forward-only SQLite, PostgreSQL and MongoDB migrations with a
+  migration ledger, plus the storage-only `migrate` CLI (`pnpm migrate`,
+  `pnpm migrate:dist`) supporting `--status` and `--json` without any signing
+  secrets (`T-REL.1a` / `T-REL.1b`).
+- Compiled Node 24 production runtime and a non-root multi-stage container
+  image, with a `container` CI smoke job (`T-REL.2`).
+- Owner-tag release workflow with a split, write-free read-only rehearsal gate
+  (`T-REL.4`); see [docs/release.md](docs/release.md).
+
+### Changed
+
+- The conformance manifest claims all eight profiles at pin `4b1a34f`, with
+  four owner-approved, dated RFC 8705 mTLS deviations in `sender-constrained`.
+- Social login callbacks now perform the guarded code exchange and userinfo
+  lookup, establish a signed one-hour login cookie and redirect to `/profile`;
+  the former `501 not_implemented` response is gone.
 
 ### Security
 
@@ -57,3 +86,7 @@ the first release will be cut through the project's release process.
   tokens.
 - `jwks_uri` fetch safety, restricted dynamic-registration metadata, and
   sender-constrained tokens reinforced across token, DPoP and mTLS paths.
+- CodeQL `#18` / `#17` / `#13` remediations and a fail-closed `pnpm-audit` job
+  that blocks merges on vulnerable dependencies (`T-REL.3`).
+- Migration commands refuse downgrades, checksum drift and unrecognized
+  schemas instead of guessing at incompatible storage state.
