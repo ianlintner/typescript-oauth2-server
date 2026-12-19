@@ -1378,7 +1378,7 @@ export function registerOAuthRoutes(
   });
 
   // -- Revocation --
-  app.post('/oauth/revoke', async (req, reply) => {
+  app.post('/oauth/revoke', { config: { rateLimit: { max: bounded.rateLimit.max, timeWindow: bounded.rateLimit.timeWindow } } }, async (req, reply) => {
     const form = req.body;
     if (!(form instanceof URLSearchParams)) {
       throw new OAuthError('invalid_request', 'content-type must be application/x-www-form-urlencoded');

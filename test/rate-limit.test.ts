@@ -35,7 +35,7 @@ async function clientSetup(store?: SqliteStore, state = { v: 1_000_000 }) {
   return { store: s, server, state, token, signer, clock };
 }
 
-/** Setup for the main-line per-source /userinfo and /logout request throttle tests. */
+/** Setup for the per-source revocation, userinfo and logout request throttle tests. */
 async function setup(opts: { rateLimit?: boolean | number } = {}) {
   const pair = await generateKeyPair('ES256', { extractable: true });
   const signer = await createJoseSigner(await exportPKCS8(pair.privateKey), 'k1');
@@ -153,6 +153,36 @@ test('authorize redirects carry no-referrer and no-store (RFC 9700 §4.2.4)', as
 });
 
 // --- Main-line per-source request throttle -------------------------------------------------
+
+const revoke = (s: Awaited<ReturnType<typeof setup>>, fields: Record<string, string>, remoteAddress = '198.51.100.10') =>
+  s.server.inject({
+    method: 'POST', url: '/oauth/revoke', remoteAddress,
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    payload: new URLSearchParams(fields).toString(),
+  });
+
+test('revocation preserves RFC 7009 responses until the per-source budget is exhausted', async (t) => {
+  const s = await setup({ rateLimit: 3 });
+  t.after(() => s.server.close());
+  const invalid = { token: 'not-a-token' };
+  assert.equal((await revoke(s, {})).statusCode, 200);
+  const unauthenticated = await revoke(s, invalid);
+  assert.equal(unauthenticated.statusCode, 401);
+  assert.equal(unauthenticated.json().error, 'invalid_client');
+  const authenticated = { ...invalid, client_id: 'conf', client_secret: 'confidential-client-secret-value' };
+  assert.equal((await revoke(s, authenticated)).statusCode, 200);
+  const refused = await revoke(s, authenticated);
+  assert.equal(refused.statusCode, 429);
+  assert.equal(refused.json().error, 'temporarily_unavailable');
+  assert.ok(Number(refused.headers['retry-after']) > 0);
+  assert.equal((await revoke(s, {}, '198.51.100.11')).statusCode, 200);
+});
+
+test('rateLimit:false disables the default 300 request revocation bound', async (t) => {
+  const s = await setup({ rateLimit: false });
+  t.after(() => s.server.close());
+  for (let i = 0; i < 301; i++) assert.equal((await revoke(s, {})).statusCode, 200);
+});
 
 test('userinfo is refused with 429 after the configured number of requests from one source', async () => {
   const s = await setup({ rateLimit: 3 });
