@@ -1,0 +1,250 @@
+name: Owner-tag release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Dispatch from main; choose main or a full commit ID in its history
+        type: string
+        default: main
+        required: true
+      dry_run:
+        description: Required for rehearsal; disabling this never publishes
+        type: boolean
+        default: true
+        required: true
+      candidate_tag:
+        description: Projected version tag, not created
+        type: string
+        default: v0.0.0-dryrun
+        required: true
+permissions: {}
+concurrency:
+  group: release-${{ inputs.candidate_tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  DOCKER_BUILD_RECORD_UPLOAD: 'false'
+
+jobs:
+  verify-gate:
+    name: verify-gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      checks: read # Exact-commit check suites and jobs
+      actions: read # Bind jobs to trusted workflow runs
+      pull-requests: read # Merged PR and owner approval
+      security-events: read # Open code-scanning alerts
+    outputs:
+      image: ${{ steps.gate.outputs.image }}
+    env:
+      MODE: ${{ github.event_name == 'push' && 'tag' || 'rehearsal' }}
+      TAG: ${{ inputs.candidate_tag || github.ref_name }}
+      CANDIDATE_DIR: candidate
+    steps:
+      - &trusted-event
+        run: test "$GITHUB_EVENT_NAME" = push || test "$GITHUB_REF" = refs/heads/main
+      - &source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - &candidate
+        id: candidate
+        env:
+          CANDIDATE_REF: ${{ inputs.ref }}
+        run: |
+          sha=$GITHUB_SHA
+          if [[ $GITHUB_EVENT_NAME != push && $CANDIDATE_REF != main && $CANDIDATE_REF != refs/heads/main ]]; then
+            [[ $CANDIDATE_REF =~ ^[0-9a-f]{40}$ ]]
+            sha=$CANDIDATE_REF
+          fi
+          git merge-base --is-ancestor "$sha" "$GITHUB_SHA"
+          git merge-base --is-ancestor "$sha" refs/remotes/origin/main
+          git worktree add --detach candidate "$sha"
+          echo "commit=$sha" >> "$GITHUB_OUTPUT"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          run_install: false
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: pnpm install --prod --frozen-lockfile --ignore-scripts
+      - name: Collect read-only evidence
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [[ $MODE == rehearsal ]]; then test "$DRY_RUN" = true; fi
+          node scripts/release/collect-evidence.mjs --mode "$MODE" --tag "$TAG" > "$RUNNER_TEMP/evidence.json"
+      - id: gate
+        if: always()
+        run: |
+          touch "$RUNNER_TEMP/evidence.json"
+          node scripts/release/verify-gate.mjs < "$RUNNER_TEMP/evidence.json" > gate.json
+          jq -er '"image=" + .image' gate.json >> "$GITHUB_OUTPUT"
+      - name: Summarize decision
+        if: always()
+        run: |
+          if [[ $MODE == rehearsal ]]; then
+            echo 'Pre-V-10 rehearsal: projected package version and dated changelog; no publication.'
+          fi >> "$GITHUB_STEP_SUMMARY"
+          jq -r 'tojson | "    " + .' gate.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: release-gate
+          path: gate.json
+          if-no-files-found: error
+
+  rehearsal-oci-build:
+    name: rehearsal-oci-build
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: { contents: read }
+    steps:
+      - *trusted-event
+      - *source
+      - *candidate
+      - *node
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          cache-image: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: false
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build
+        with:
+          context: ./candidate
+          push: false
+          platforms: linux/amd64,linux/arm64
+          outputs: type=oci,tar=false,dest=${{ runner.temp }}/layout
+          provenance: mode=max,version=v1
+          sbom: true
+          labels: org.opencontainers.image.revision=${{ steps.candidate.outputs.commit }}
+      - name: Verify local platform manifests, SPDX and SLSA
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          SHA: ${{ steps.candidate.outputs.commit }}
+        run: node scripts/release/verify-gate.mjs --oci "$RUNNER_TEMP/layout" "$DIGEST" "$SHA"
+
+  publish:
+    name: publish
+    if: >-
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      github.repository == 'ianlintner/typescript-oauth2-server' && github.event.created &&
+      !github.event.deleted && !github.event.forced && github.actor == 'ianlintner' && github.triggering_actor == 'ianlintner'
+    needs: [verify-gate]
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write # Copy verified version to GHCR
+      id-token: write # Keyless attestation signing
+      attestations: write # Publish signed provenance and SPDX
+    env:
+      IMAGE: ${{ needs.verify-gate.outputs.image }}
+      SUBJECT: ghcr.io/ianlintner/typescript-oauth2-server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - *node
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          cache-image: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: false
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build
+        with:
+          context: .
+          push: false
+          platforms: linux/amd64,linux/arm64
+          outputs: type=oci,tar=false,dest=${{ runner.temp }}/layout
+          provenance: mode=max,version=v1
+          sbom: true
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+      - id: digests
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: node scripts/release/verify-gate.mjs --oci "$RUNNER_TEMP/layout" "$DIGEST" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Recheck remote tag (including annotated tags) immediately before publishing
+        shell: bash
+        run: |
+          test "$IMAGE" = "$SUBJECT:${GITHUB_REF_NAME#v}"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          remote=$(git ls-remote --exit-code origin "$GITHUB_REF" "$GITHUB_REF^{}" | awk 'END { print $1 }')
+          test "$remote" = "$GITHUB_SHA"
+      - id: absence
+        run: |
+          if result=$(docker buildx imagetools inspect "$IMAGE" 2>&1); then exit 1; fi
+          [[ "$result" == "ERROR: $IMAGE: not found" ]]
+      - name: Copy exactly the verified OCI graph, then compare the registry index
+        env:
+          DIGEST: ${{ steps.digests.outputs.index }}
+        run: |
+          skopeo copy --all --preserve-digests "oci:$RUNNER_TEMP/layout" "docker://$IMAGE"
+          skopeo inspect --raw "docker://$IMAGE" > verified/index.json
+          test "$(skopeo manifest-digest verified/index.json)" = "$DIGEST"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.SUBJECT }}
+          subject-digest: ${{ steps.digests.outputs.index }}
+          create-storage-record: false
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.SUBJECT }}
+          subject-digest: ${{ steps.digests.outputs.amd64 }}
+          sbom-path: verified/amd64.sbom.json
+          create-storage-record: false
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.SUBJECT }}
+          subject-digest: ${{ steps.digests.outputs.arm64 }}
+          sbom-path: verified/arm64.sbom.json
+          create-storage-record: false
+      - name: Verify signed subjects and source; prepare manual release evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INDEX: ${{ steps.digests.outputs.index }}
+          AMD: ${{ steps.digests.outputs.amd64 }}
+          ARM: ${{ steps.digests.outputs.arm64 }}
+        run: |
+          printf '%s\n\n| Platform | Digest |\n|---|---|\n' "$IMAGE" > verified/release.md
+          for platform in index amd64 arm64; do
+            case "$platform" in index) digest=$INDEX ;; amd64) digest=$AMD ;; arm64) digest=$ARM ;; esac
+            predicate=https://slsa.dev/provenance/v1
+            if [[ $platform != index ]]; then
+              predicate=https://spdx.dev/Document/v$(jq -er '.spdxVersion | split("-")[1]' "verified/$platform.sbom.json")
+            fi
+            gh attestation verify "oci://$SUBJECT@$digest" -R "$GITHUB_REPOSITORY" --predicate-type "$predicate" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-digest "$GITHUB_SHA" \
+              --source-ref "$GITHUB_REF" --format json > "verified/$platform.verification.json"
+            printf '| %s | %s |\n' "$platform" "$digest" >> verified/release.md
+          done
+          printf '\n%s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> verified/release.md
+          cat verified/release.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-evidence
+          path: verified/
+          if-no-files-found: error
