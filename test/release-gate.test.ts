@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import test from 'node:test';
 import { parse } from 'yaml';
 
@@ -9,8 +10,7 @@ const gate = 'scripts/release/verify-gate.mjs';
 const { verify } = await import(`../${gate}`);
 const sha = 'a'.repeat(40), head = 'b'.repeat(40), owner = 'ianlintner';
 const repo = `${owner}/typescript-oauth2-server`;
-const now = Date.parse('2026-12-01T00:00:00Z');
-const time = '2025-11-01T00:00:00Z';
+const now = Date.parse('2026-12-01T00:00:00Z'), time = '2025-11-01T00:00:00Z';
 const paths = ['.github/workflows/ci.yml', '.github/workflows/security.yml', 'dynamic/github-code-scanning/codeql'];
 function fixture(version = '1.0.0') {
   const workflows = paths.map((path, id) => ({ path, id: id+1, state: 'active' }));
@@ -60,9 +60,7 @@ test('failed collection still produces a redacted tag-mode report', () => {
     env: { MODE: 'tag', TAG: 'v1.0.0', GITHUB_SHA: sha, GITHUB_TOKEN: 'not-for-output' } });
   assert.equal(result.status, 1);
   const report = JSON.parse(result.stdout);
-  assert.equal(report.mode, 'tag');
-  assert.equal(report.sha, sha);
-  assert.equal(report.ok, false);
+  assert.deepEqual([report.mode, report.sha, report.ok], ['tag', sha, false]);
   assert.doesNotMatch(result.stdout + result.stderr, /not-for-output/);
 });
 
@@ -134,8 +132,7 @@ test('closed policy, UTC bounds and exact source/id', () => {
   assert.deepEqual(JSON.parse(readFileSync('.github/release-dispositions.json', 'utf8')).schemaVersion, 1);
 });
 
-const collector = '../scripts/release/collect-evidence.mjs';
-const api = `https://api.github.com/repos/${repo}/`;
+const collector = '../scripts/release/collect-evidence.mjs', api = `https://api.github.com/repos/${repo}/`;
 test('read-only collection, explicit absence, and owner-only alert endpoints without secrets', async () => {
   const { collect } = await import(collector);
   const f = fixture(), calls: string[] = [];
@@ -217,8 +214,30 @@ test('OCI layout requires both platforms, expected revision and digest-bound SPD
   blobs.set(amd[0]!.digest, Buffer.from('{}'));
   assert.throws(() => check([...amd, ...arm]));
 });
-
 const workflow = () => parse(readFileSync('.github/workflows/release.yml', 'utf8'));
+test('both jobs materialize only main history, never a dispatch-supplied checkout', t => {
+  const jobs = workflow().jobs, steps = jobs['rehearsal-oci-build'].steps;
+  assert.deepEqual(jobs['verify-gate'].steps.slice(0, 3), steps.slice(0, 3));
+  const cwd = mkdtempSync(`${tmpdir()}/candidate-`);
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  const commit = (msg: string) => {
+    git('-c', 'user.name=fixture', '-c', 'user.email=test@example.invalid', 'commit', '-qm', msg, '--allow-empty');
+    return git('rev-parse', 'HEAD');
+  };
+  const base = commit('base'), tip = commit('main');
+  git('update-ref', 'refs/remotes/origin/main', tip);
+  const outside = commit('not on main');
+  const run = (ref: string) => spawnSync('bash', ['-e', '-c', steps[2].run], { cwd, env: { ...process.env,
+    GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_SHA: tip, CANDIDATE_REF: ref, GITHUB_OUTPUT: `${cwd}/output` } }).status;
+  for (const ref of [outside, 'refs/pull/1/head', 'HEAD~1', '']) assert.notEqual(run(ref), 0);
+  assert.equal(run(base), 0);
+  assert.equal(git('-C', 'candidate', 'rev-parse', 'HEAD'), base);
+  git('worktree', 'remove', 'candidate');
+  assert.equal(run('main'), 0);
+  assert.equal(git('-C', 'candidate', 'rev-parse', 'HEAD'), tip);
+});
 test('dispatch cannot reach publish, rehearsal is independent and read only, action pins are immutable', () => {
   const w = workflow(), jobs = w.jobs, build = jobs['rehearsal-oci-build'], gateJob = jobs['verify-gate'];
   assert.deepEqual(w.permissions, {});
@@ -228,16 +247,14 @@ test('dispatch cannot reach publish, rehearsal is independent and read only, act
   assert.equal(w.on.workflow_dispatch.inputs.dry_run.default, true);
   assert.deepEqual(Object.keys(jobs).sort(), ['publish', 'rehearsal-oci-build', 'verify-gate']);
   assert.deepEqual(build.permissions, { contents: 'read' });
-  assert.equal(build.needs, undefined);
-  assert.equal(build.if, "github.event_name == 'workflow_dispatch'");
+  assert.deepEqual([build.needs, build.if], [undefined, "github.event_name == 'workflow_dispatch'"]);
   assert.deepEqual(gateJob.permissions, { contents: 'read', checks: 'read', actions: 'read', 'pull-requests': 'read', 'security-events': 'read' });
   for (const job of [build, gateJob]) {
     assert.equal(job.environment, undefined);
     assert.doesNotMatch(JSON.stringify(job), /--include-owner-alerts|login-action|attest@|docker push|gh release/);
   }
   const oci = build.steps.find((s: { uses?: string }) => s.uses?.startsWith('docker/build-push-action@'));
-  assert.equal(oci.with.push, false);
-  assert.equal(oci.with.platforms, 'linux/amd64,linux/arm64');
+  assert.deepEqual([oci.with.push, oci.with.platforms], [false, 'linux/amd64,linux/arm64']);
   assert.match(oci.with.outputs, /type=oci,tar=false/);
   assert.match(jobs.publish.if, /^github.event_name == 'push' && startsWith\(github.ref, 'refs\/tags\/v'\)/);
   assert.doesNotMatch(jobs.publish.if, /\|\|/);
@@ -245,18 +262,19 @@ test('dispatch cannot reach publish, rehearsal is independent and read only, act
   assert.deepEqual(jobs.publish.needs, ['verify-gate']);
   assert.deepEqual(jobs.publish.permissions, { contents: 'read', packages: 'write', 'id-token': 'write', attestations: 'write' });
   for (const job of [jobs.publish, build, gateJob])
-    for (const step of job.steps) if (step.uses) assert.match(step.uses, /@[a-f0-9]{40}$/);
+    for (const step of job.steps) if (step.uses) {
+      assert.match(step.uses, /@[a-f0-9]{40}$/);
+      if (step.uses.startsWith('actions/checkout@')) assert.equal(step.with.ref, '${{ github.sha }}');
+    }
 });
 
 test('real publication guard refuses an existing version and registry errors other than explicit absence', () => {
-  const steps = workflow().jobs.publish.steps;
-  const guard = steps.find((s: { id?: string }) => s.id === 'absence').run;
+  const guard = workflow().jobs.publish.steps.find((s: { id?: string }) => s.id === 'absence').run;
   const image = `ghcr.io/${repo}:1.0.0`;
   const simulate = (status: number, message: string) => spawnSync('bash', ['-euo', 'pipefail', '-c',
     `docker() { [[ "$*" == "buildx imagetools inspect $IMAGE" ]] || exit 97; printf '%s\\n' "$MESSAGE" >&2; return ${status}; }\n${guard}`],
   { env: { IMAGE: image, MESSAGE: message } }).status;
   assert.equal(simulate(1, `ERROR: ${image}: not found`), 0);
   assert.notEqual(simulate(0, ''), 0);
-  assert.notEqual(simulate(1, 'ERROR: unauthorized'), 0);
-  assert.notEqual(simulate(1, 'ERROR: proxy: not found'), 0);
+  for (const error of ['ERROR: unauthorized', 'ERROR: proxy: not found']) assert.notEqual(simulate(1, error), 0);
 });

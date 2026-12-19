@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Candidate on main (use a full commit ID for repeatability)
+        description: Dispatch from main; choose main or a full commit ID in its history
         type: string
         default: main
         required: true
@@ -45,24 +45,37 @@ jobs:
       TAG: ${{ inputs.candidate_tag || github.ref_name }}
       CANDIDATE_DIR: candidate
     steps:
-      # Keep executable tooling separate from the dispatch candidate (data only).
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &trusted-event
+        run: test "$GITHUB_EVENT_NAME" = push || test "$GITHUB_REF" = refs/heads/main
+      - &source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
+      - &candidate
+        id: candidate
+        env:
+          CANDIDATE_REF: ${{ inputs.ref }}
+        run: |
+          sha=$GITHUB_SHA
+          if [[ $GITHUB_EVENT_NAME != push && $CANDIDATE_REF != main && $CANDIDATE_REF != refs/heads/main ]]; then
+            [[ $CANDIDATE_REF =~ ^[0-9a-f]{40}$ ]]
+            sha=$CANDIDATE_REF
+          fi
+          git merge-base --is-ancestor "$sha" "$GITHUB_SHA"
+          git merge-base --is-ancestor "$sha" refs/remotes/origin/main
+          git worktree add --detach candidate "$sha"
+          echo "commit=$sha" >> "$GITHUB_OUTPUT"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           run_install: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
       - run: pnpm install --prod --frozen-lockfile --ignore-scripts
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: candidate
-          ref: ${{ inputs.ref || github.sha }}
-          persist-credentials: false
-          fetch-depth: 0
       - name: Collect read-only evidence
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -97,19 +110,10 @@ jobs:
     timeout-minutes: 45
     permissions: { contents: read }
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        id: candidate
-        with:
-          ref: ${{ inputs.ref }}
-          path: candidate
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          package-manager-cache: false
+      - *trusted-event
+      - *source
+      - *candidate
+      - *node
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           cache-image: false
@@ -155,10 +159,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          package-manager-cache: false
+      - *node
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           cache-image: false
