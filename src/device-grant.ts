@@ -671,13 +671,14 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     const introspectionAlg = normalizeSigningAlg(meta, 'introspection_signed_response_alg', deps.signer.algs());
     const redirectUris = normalizeRedirectUris(meta.redirect_uris, policy);
     if (redirectUris.length === 0) throw new OAuthError('invalid_redirect_uri', 'redirect_uris must not be empty');
-    const authMethod = meta.token_endpoint_auth_method === undefined
-      ? String(record.registration?.metadata.token_endpoint_auth_method ?? 'client_secret_basic')
-      : normalizeAuthMethod(meta.token_endpoint_auth_method);
+    const storedMethod = normalizeAuthMethod(record.tokenEndpointAuthMethod ?? record.registration?.metadata.token_endpoint_auth_method);
+    // Only omission preserves the stored method. Explicit null must fail validation.
+    const omitted = !Object.hasOwn(meta, 'token_endpoint_auth_method') || meta.token_endpoint_auth_method === undefined;
+    const authMethod = normalizeAuthMethod(omitted ? storedMethod : meta.token_endpoint_auth_method);
     // Switching public<->confidential would need a new secret; not supported on update.
-    const wasJwtMethod = record.tokenEndpointAuthMethod === 'private_key_jwt' || record.tokenEndpointAuthMethod === 'client_secret_jwt';
+    const wasJwtMethod = storedMethod === 'private_key_jwt' || storedMethod === 'client_secret_jwt';
     const isJwtMethod = authMethod === 'private_key_jwt' || authMethod === 'client_secret_jwt';
-    if (wasJwtMethod ? (record.tokenEndpointAuthMethod !== authMethod) : isJwtMethod) {
+    if (wasJwtMethod ? (storedMethod !== authMethod) : isJwtMethod) {
       throw new OAuthError('invalid_client_metadata', 'token_endpoint_auth_method cannot switch to or from a JWT client authentication method on update');
     }
     // Key-authenticated clients are confidential even though they hold no secret hash.
@@ -745,7 +746,7 @@ async function authenticateRegToken(deps: ExtDeps, req: FastifyRequest, clientId
   const record = await deps.store.getClient(clientId);
   const invalid = new OAuthError('invalid_client', 'invalid registration_access_token');
   if (!record || !record.enabled || !record.registration) {
-    if (token) await verifyClientSecret(token, await hashClientSecret('dummy'));
+    await verifyClientSecret(token, await hashClientSecret('dummy'));
     throw invalid;
   }
   if (!safeEqual(sha256(token), record.registration.tokenHash)) throw invalid;

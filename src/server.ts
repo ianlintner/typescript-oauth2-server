@@ -53,7 +53,7 @@ export interface Deps {
   /** Invalid-client rate limit (RFC 9700 §4.2); defaults to 10 failures / 300s per client. */
   clientAuthLimit?: OAuthDeps['clientAuthLimit'];
   /**
-   * Per-source request bound on /oauth/introspect, /oauth/userinfo and /oauth/logout,
+   * Per-source request bound on /oauth/revoke, /oauth/introspect, /oauth/userinfo and /oauth/logout,
    * in requests per 60s.
    * `false` disables it; a positive integer overrides the default (300). Enforced by
    * @fastify/rate-limit; also configurable in the shipped server via OAUTH2_RATE_LIMIT.
@@ -247,8 +247,8 @@ export function buildServer(deps: Deps): FastifyInstance {
 
   if (deps.metrics) app.get('/metrics', async (_req, reply) => reply.type('text/plain; version=0.0.4').send(deps.metrics!.render()));
 
-  // All four bounded routes are enforced by @fastify/rate-limit. OAUTH2_RATE_LIMIT controls the
-  // introspection/userinfo/logout budget; tokenRateLimit controls /oauth/token. Both are keyed by client address.
+  // @fastify/rate-limit enforces separate per-address budgets. OAUTH2_RATE_LIMIT sets the bound
+  // for revocation, introspection, userinfo and logout; tokenRateLimit controls /oauth/token.
   const boundedMax = typeof deps.rateLimit === 'number' ? deps.rateLimit : 300;
   const bounded = deps.rateLimit === false
     ? false

@@ -645,6 +645,75 @@ test('registration redirect schemes are an allow-list; http is limited to loopba
   await custom.server.close();
 });
 
+test('DCR PUT preserves the effective auth method on omission and validates stored metadata', async (t) => {
+  const s = await setup();
+  t.after(() => s.server.close());
+  const reg = (await regPost(s, { redirect_uris: [CB], token_endpoint_auth_method: 'client_secret_post' })).json();
+  const put = () => s.server.inject({
+    method: 'PUT', url: reg.registration_client_uri, headers: { authorization: `Bearer ${reg.registration_access_token}` },
+    payload: { redirect_uris: [CB], client_name: 'updated' },
+  });
+  const client = await s.store.getClient(reg.client_id);
+  assert.ok(client?.registration);
+  // The effective method takes precedence over stale wire metadata.
+  client.registration.metadata.token_endpoint_auth_method = 'client_secret_basic';
+  await s.store.saveClient(client);
+  const res = await put();
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.json().token_endpoint_auth_method, 'client_secret_post');
+  assert.equal((await s.store.getClient(reg.client_id))?.tokenEndpointAuthMethod, 'client_secret_post');
+  delete client.tokenEndpointAuthMethod;
+  client.registration.metadata.token_endpoint_auth_method = 'unsupported';
+  await s.store.saveClient(client);
+  const before = await s.store.getClient(reg.client_id);
+  const invalid = await put();
+  assert.equal(invalid.statusCode, 400);
+  assert.equal(invalid.json().error, 'invalid_client_metadata');
+  assert.deepEqual(await s.store.getClient(reg.client_id), before);
+});
+
+test('DCR PUT rejects invalid auth methods and forbidden transitions without mutation', async (t) => {
+  const s = await setup();
+  t.after(() => s.server.close());
+  for (const method of ['none', 'client_secret_post']) {
+    const reg = (await regPost(s, { redirect_uris: [CB], token_endpoint_auth_method: method })).json();
+    const before = await s.store.getClient(reg.client_id);
+    assert.ok(before);
+    for (const value of [null, 'bogus', 'private_key_jwt', 'client_secret_jwt', method === 'none' ? 'client_secret_basic' : 'none']) {
+      const res = await s.server.inject({
+        method: 'PUT', url: reg.registration_client_uri, headers: { authorization: `Bearer ${reg.registration_access_token}` },
+        payload: { redirect_uris: [CB], client_name: 'changed', token_endpoint_auth_method: value },
+      });
+      assert.equal(res.statusCode, 400);
+      assert.equal(res.json().error, 'invalid_client_metadata');
+      assert.deepEqual(await s.store.getClient(reg.client_id), before);
+    }
+  }
+});
+
+test('DCR PUT requires the registration token of an enabled registered client', async (t) => {
+  const s = await setup();
+  t.after(() => s.server.close());
+  const { client_id: id, registration_access_token: token } = (await regPost(s, { redirect_uris: [CB] })).json();
+  const denied = async (clientId: string, bearer?: string) => {
+    const before = await s.store.getClient(clientId);
+    const res = await s.server.inject({
+      method: 'PUT', url: `/connect/register/${clientId}`, headers: bearer ? { authorization: `Bearer ${bearer}` } : {},
+      payload: { redirect_uris: [CB], client_name: 'changed' },
+    });
+    assert.equal(res.statusCode, 401);
+    assert.equal(res.json().error, 'invalid_client');
+    assert.deepEqual(await s.store.getClient(clientId), before);
+  };
+  await denied(id);
+  await denied(id, 'wrong');
+  for (const other of ['conf', 'unknown']) await denied(other, token);
+  const client = await s.store.getClient(id);
+  assert.ok(client?.enabled);
+  await s.store.saveClient({ ...client, enabled: false });
+  await denied(id, token);
+});
+
 test('PUT cannot widen grants or scopes past the policy', async () => {
   const s = await setup({ dynamicRegistration: true });
   const reg = (await regPost(s, { redirect_uris: [CB], grant_types: ['authorization_code'], scope: 'openid' })).json();

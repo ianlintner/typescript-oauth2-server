@@ -116,7 +116,7 @@ jobs:
           sarif_file: semgrep.sarif
           category: semgrep
 
-  # Advisory: pnpm audit of the locked production dependency set (advisories only).
+  # BLOCKING: fail on production advisories or audit errors, retaining the JSON summary.
   pnpm-audit:
     runs-on: ubuntu-latest
     permissions:
@@ -139,6 +139,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Audit production dependencies
-        continue-on-error: true
-        run: >-
+        shell: bash
+        run: |
+          set -euo pipefail
           pnpm audit --prod --json | tee "$GITHUB_STEP_SUMMARY"
