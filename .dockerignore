@@ -1,0 +1,28 @@
+# Deny by default; allow only builder inputs. Never ship git state, secrets,
+# databases, reports, tests, keys, dist or node_modules into the build context.
+*
+!package.json
+!pnpm-lock.yaml
+!tsconfig.json
+!tsconfig.build.json
+!LICENSE
+!src/
+!src/**
+**/.git
+**/.env*
+**/*.pem
+**/*.key
+**/*.jwk*
+**/*.pfx
+**/*.p12
+**/keys
+**/*key*.json
+**/*.db*
+**/*.sqlite*
+**/test
+**/tests
+**/*.test.ts
+**/.contract
+**/dist
+**/node_modules
+**/report*
