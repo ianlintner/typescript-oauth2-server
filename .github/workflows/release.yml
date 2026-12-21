@@ -125,6 +125,7 @@ jobs:
         with:
           context: ./candidate
           push: false
+          tags: ghcr.io/ianlintner/typescript-oauth2-server:0.0.0-dryrun
           platforms: linux/amd64,linux/arm64
           outputs: type=oci,tar=false,dest=${{ runner.temp }}/layout
           provenance: mode=max,version=v1
@@ -171,6 +172,7 @@ jobs:
         with:
           context: .
           push: false
+          tags: ${{ env.IMAGE }}
           platforms: linux/amd64,linux/arm64
           outputs: type=oci,tar=false,dest=${{ runner.temp }}/layout
           provenance: mode=max,version=v1

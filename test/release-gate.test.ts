@@ -190,12 +190,13 @@ test('OCI layout requires both platforms, expected revision and digest-bound SPD
     blobs.set(digest, bytes);
     return { digest, size: bytes.length };
   }
-  function platform(architecture: string, mismatch = false) {
+  function platform(architecture: string, fault?: 'mismatch' | 'empty') {
     const target = { os: 'linux', architecture };
     const config = store({ ...target, config: { Labels: { 'org.opencontainers.image.revision': sha,
       'org.opencontainers.image.source': `https://github.com/${repo}` } } });
     const image = { ...store({ schemaVersion: 2, config, layers: [store('layer')] }), platform: target };
-    const subject = [{ name: '_', digest: { sha256: mismatch ? '0'.repeat(64) : image.digest.slice(7) } }];
+    const sha256 = fault === 'mismatch' ? '0'.repeat(64) : image.digest.slice(7);
+    const subject = fault === 'empty' ? [] : [{ name: '_', digest: { sha256 } }];
     const statement = (predicateType: string, predicate: unknown) => ({ mediaType: 'application/vnd.in-toto+json',
       ...store({ _type: 'https://in-toto.io/Statement/v1', subject, predicateType, predicate }) });
     const layers = [statement('https://spdx.dev/Document', { SPDXID: 'SPDXRef-DOCUMENT', spdxVersion: 'SPDX-2.3', packages: [{}] }),
@@ -207,7 +208,8 @@ test('OCI layout requires both platforms, expected revision and digest-bound SPD
   const check = (manifests: unknown[], revision = sha) => verifyLayout(store({ schemaVersion: 2, manifests }),
     (digest: string) => blobs.get(digest), revision);
   assert.deepEqual(Object.keys(check([...amd, ...arm])), ['amd64', 'arm64']);
-  assert.throws(() => check([...amd, ...platform('arm64', true)]));
+  assert.throws(() => check([...amd, ...platform('arm64', 'mismatch')]));
+  assert.throws(() => check([...amd, ...platform('arm64', 'empty')]), assert.AssertionError);
   assert.throws(() => check([...amd, ...arm], head));
   assert.throws(() => check(amd));
   assert.throws(() => check([...amd, ...amd]));
@@ -253,9 +255,6 @@ test('dispatch cannot reach publish, rehearsal is independent and read only, act
     assert.equal(job.environment, undefined);
     assert.doesNotMatch(JSON.stringify(job), /--include-owner-alerts|login-action|attest@|docker push|gh release/);
   }
-  const oci = build.steps.find((s: { uses?: string }) => s.uses?.startsWith('docker/build-push-action@'));
-  assert.deepEqual([oci.with.push, oci.with.platforms], [false, 'linux/amd64,linux/arm64']);
-  assert.match(oci.with.outputs, /type=oci,tar=false/);
   assert.match(jobs.publish.if, /^github.event_name == 'push' && startsWith\(github.ref, 'refs\/tags\/v'\)/);
   assert.doesNotMatch(jobs.publish.if, /\|\|/);
   assert.equal(jobs.publish.environment, 'release');
@@ -267,6 +266,25 @@ test('dispatch cannot reach publish, rehearsal is independent and read only, act
       if (step.uses.startsWith('actions/checkout@')) assert.equal(step.with.ref, '${{ github.sha }}');
     }
 });
+
+for (const [job, tag] of Object.entries({
+  'rehearsal-oci-build': `ghcr.io/${repo}:0.0.0-dryrun`,
+  publish: '${{ env.IMAGE }}',
+})) {
+  test(`${job} names one local OCI image for BuildKit attestation subjects`, () => {
+    const { steps, env } = workflow().jobs[job];
+    if (job === 'publish') assert.equal(env.IMAGE, '${{ needs.verify-gate.outputs.image }}');
+    const builds = steps.filter((s: { uses?: string }) => s.uses?.startsWith('docker/build-push-action@'));
+    assert.equal(builds.length, 1);
+    const inputs = builds[0].with;
+    assert.equal(inputs.tags, tag);
+    assert.equal(inputs.push, false);
+    assert.equal(inputs.platforms, 'linux/amd64,linux/arm64');
+    assert.equal(inputs.outputs, 'type=oci,tar=false,dest=${{ runner.temp }}/layout');
+    assert.equal(inputs.provenance, 'mode=max,version=v1');
+    assert.equal(inputs.sbom, true);
+  });
+}
 
 test('real publication guard refuses an existing version and registry errors other than explicit absence', () => {
   const guard = workflow().jobs.publish.steps.find((s: { id?: string }) => s.id === 'absence').run;
