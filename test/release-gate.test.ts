@@ -132,7 +132,7 @@ test('closed policy, UTC bounds and exact source/id', () => {
 });
 
 test('checked-in dispositions accept the four live Scorecard alerts now and lapse on schedule', () => {
-  type Disposition = { source: string; id: number; expires_at: string; rationale: string };
+  type Disposition = { source: string; id: number; expires_at: string; rationale: string; owner: string };
   const policy = JSON.parse(readFileSync('.github/release-dispositions.json', 'utf8')) as
     { schemaVersion: number; dispositions: Disposition[] };
   assert.equal(policy.schemaVersion, 1);
@@ -162,8 +162,16 @@ test('checked-in dispositions accept the four live Scorecard alerts now and laps
       `scorecard #${id} at ${expires}`);
     assert.ok(errors.some(error => error.includes(`scorecard #${id}`)), `scorecard #${id} at ${expires}`);
   }
-  for (const needle of ['ruleset 24846793', 'force push', 'deletion', 'NOT enabled', 'verify-gate.mjs'])
-    assert.ok(byId.get(25)!.rationale.includes(needle), needle);
+  // #25 must state the verified ruleset and the protections that are actually absent, not a PR-requirement claim.
+  const rationale = byId.get(25)!.rationale;
+  for (const needle of ['24846793', 'required_status_checks', 'no pull-request requirement',
+    'force pushes are allowed', 'branch-deletion block', 'Branch not protected', 'verify-gate.mjs'])
+    assert.ok(rationale.includes(needle), needle);
+  assert.ok(byId.get(25)!.owner === owner, 'owner decision recorded');
+  // #32 must tie the re-evaluation date to the enforced expires_at, not to a date the gate ignores.
+  const maintained = byId.get(32)!.rationale;
+  for (const needle of ['2027-01-08', '2027-01-15', 'expires_at'])
+    assert.ok(maintained.includes(needle), needle);
 });
 
 const collector = '../scripts/release/collect-evidence.mjs', api = `https://api.github.com/repos/${repo}/`;
