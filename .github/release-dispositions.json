@@ -1,5 +1,42 @@
 {
   "schemaVersion": 1,
   "expected_contract_pin": null,
-  "dispositions": []
+  "dispositions": [
+    {
+      "source": "scorecard",
+      "id": 25,
+      "status": "accepted",
+      "owner": "ianlintner",
+      "approved_at": "2026-12-26T17:00:00Z",
+      "expires_at": "2027-06-26T00:00:00Z",
+      "rationale": "main is protected by GitHub repository rulesets requiring PRs and status checks; Scorecard does not read classic branch protection without an admin PAT."
+    },
+    {
+      "source": "scorecard",
+      "id": 29,
+      "status": "accepted",
+      "owner": "ianlintner",
+      "approved_at": "2026-12-26T17:00:00Z",
+      "expires_at": "2027-06-26T00:00:00Z",
+      "rationale": "No OSS-Fuzz or ClusterFuzzLite integration prior to 1.0.0; protocol boundaries are covered by unit tests and the oauth2-conformance suite."
+    },
+    {
+      "source": "scorecard",
+      "id": 32,
+      "status": "accepted",
+      "owner": "ianlintner",
+      "approved_at": "2026-12-26T17:00:00Z",
+      "expires_at": "2027-06-26T00:00:00Z",
+      "rationale": "Scorecard flags repositories created within the last 90 days regardless of active commit history; re-evaluate after the 90-day age window."
+    },
+    {
+      "source": "scorecard",
+      "id": 33,
+      "status": "accepted",
+      "owner": "ianlintner",
+      "approved_at": "2026-12-26T17:00:00Z",
+      "expires_at": "2027-06-26T00:00:00Z",
+      "rationale": "OpenSSF Best Practices badge registration is deferred until after 1.0.0 release."
+    }
+  ]
 }
