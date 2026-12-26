@@ -12,17 +12,17 @@ const sha = 'a'.repeat(40), head = 'b'.repeat(40), owner = 'ianlintner';
 const repo = `${owner}/typescript-oauth2-server`;
 const now = Date.parse('2026-12-01T00:00:00Z'), time = '2025-11-01T00:00:00Z';
 const paths = ['.github/workflows/ci.yml', '.github/workflows/security.yml', 'dynamic/github-code-scanning/codeql'];
-function fixture(version = '1.0.0') {
+function fixture(version = '1.0.0', at = time) {
   const workflows = paths.map((path, id) => ({ path, id: id+1, state: 'active' }));
   const runs = workflows.map(({ path, id }) => ({ path, workflow_id: id, id, check_suite_id: id,
-    event: id === 3 ? 'dynamic' : 'push', head_sha: sha, head_branch: 'main', run_started_at: time,
+    event: id === 3 ? 'dynamic' : 'push', head_sha: sha, head_branch: 'main', run_started_at: at,
     run_attempt: 1, head_repository: { full_name: repo }, status: 'completed', conclusion: 'success' }));
   const checks = ['Checks (typecheck, lint, test)', 'Conformance (oauth2-conformance core)',
     'Container (Node 24 image smoke)', 'gitleaks', 'pnpm-audit', 'Analyze (javascript-typescript)']
     .map((name, i) => {
       const suite = i < 3 ? 1 : i < 5 ? 2 : 3;
       return { name, id: i+10, check_suite: { id: suite }, app: { slug: 'github-actions', id: 15368 },
-        head_sha: sha, status: 'completed', conclusion: 'success', started_at: time, completed_at: time,
+        head_sha: sha, status: 'completed', conclusion: 'success', started_at: at, completed_at: at,
         details_url: `https://github.com/${repo}/actions/runs/${suite}/job/${i+10}` };
     });
   return { mode: 'tag', tag: `v${version}`, ref: `refs/tags/v${version}`, actor: owner,
@@ -30,8 +30,8 @@ function fixture(version = '1.0.0') {
     changelog: `## [${version}] - 2026-11-30`, contract: '1.2.0', workflows, runs, checks,
     rules: [{ type: 'required_status_checks', parameters: { required_status_checks: [
       { context: checks[0]!.name, integration_id: 15368 }] } }],
-    pulls: [{ merged_at: time, base: { ref: 'main', repo: { full_name: repo } }, merge_commit_sha: sha,
-      head: { sha: head }, reviews: [{ id: 4, user: { login: owner }, commit_id: head, state: 'APPROVED', submitted_at: time }] }],
+    pulls: [{ merged_at: at, base: { ref: 'main', repo: { full_name: repo } }, merge_commit_sha: sha,
+      head: { sha: head }, reviews: [{ id: 4, user: { login: owner }, commit_id: head, state: 'APPROVED', submitted_at: at }] }],
     policy: { schemaVersion: 1, expected_contract_pin: null, dispositions: [] }, alerts: [] };
 }
 function cli(data: unknown, ...args: string[]) {
@@ -129,7 +129,41 @@ test('closed policy, UTC bounds and exact source/id', () => {
     assert.equal(verify({ ...f, policy }, now).ok, false, JSON.stringify(override));
   }
   assert.equal(verify({ ...f, alerts, policy: { ...f.policy, dispositions: dispositions.slice(1) } }, now).ok, false);
-  assert.deepEqual(JSON.parse(readFileSync('.github/release-dispositions.json', 'utf8')).schemaVersion, 1);
+});
+
+test('checked-in dispositions accept the four live Scorecard alerts now and lapse on schedule', () => {
+  type Disposition = { source: string; id: number; expires_at: string; rationale: string };
+  const policy = JSON.parse(readFileSync('.github/release-dispositions.json', 'utf8')) as
+    { schemaVersion: number; dispositions: Disposition[] };
+  assert.equal(policy.schemaVersion, 1);
+  assert.deepEqual(policy.dispositions.map(d => `${d.source} #${d.id}`).sort(), ids.map(id => `scorecard #${id}`).sort());
+  const live = Date.parse('2026-12-26T17:00:00Z');
+  for (const mode of ['tag', 'rehearsal']) {
+    const data = { ...fixture('1.0.0', '2026-12-26T16:00:00Z'), mode, alerts, policy };
+    assert.deepEqual(verify(data, live).errors, [], mode);
+    assert.equal(verify({ ...data, alerts: [...alerts, { source: 'scorecard', id: 40, severity: 'error', security: 'low' }] }, live).ok, false);
+  }
+  const later = { ...fixture('1.0.0', '2026-12-26T16:00:00Z'), alerts, policy };
+  const byId = new Map<number, Disposition>(policy.dispositions.map(d => [d.id, d]));
+  const expiry = (id: number) => Date.parse(byId.get(id)!.expires_at);
+  // #32 must lapse right after the repository's 90-day age window ends on 2027-01-08; #25 within 90 days.
+  assert.ok(expiry(32) > Date.parse('2027-01-08T00:00:00Z') && expiry(32) <= Date.parse('2027-01-15T00:00:00Z'));
+  assert.ok(expiry(25) <= Date.parse('2027-03-26T00:00:00Z'));
+  // Each disposition is still honoured just before its own expiry and is rejected from the exact boundary on,
+  // independent of the other dispositions' windows.
+  const other = { approved_at: '2026-12-26T17:00:00Z', expires_at: '2099-01-01T00:00:00Z' };
+  for (const id of ids) {
+    const at = expiry(id), expires = byId.get(id)!.expires_at;
+    const base = { ...later, policy: { ...policy, dispositions: policy.dispositions.map(d => d.id === id ? d : { ...d, ...other }) } };
+    assert.equal(verify(base, at - 1).ok, true, `scorecard #${id} before ${expires}`);
+    const lapsed = verify(base, at);
+    const errors: string[] = lapsed.errors;
+    assert.equal(errors.filter(error => error.includes('disposition') || error.includes('expired')).length, 1,
+      `scorecard #${id} at ${expires}`);
+    assert.ok(errors.some(error => error.includes(`scorecard #${id}`)), `scorecard #${id} at ${expires}`);
+  }
+  for (const needle of ['ruleset 24846793', 'force push', 'deletion', 'NOT enabled', 'verify-gate.mjs'])
+    assert.ok(byId.get(25)!.rationale.includes(needle), needle);
 });
 
 const collector = '../scripts/release/collect-evidence.mjs', api = `https://api.github.com/repos/${repo}/`;
