@@ -131,47 +131,49 @@ test('closed policy, UTC bounds and exact source/id', () => {
   assert.equal(verify({ ...f, alerts, policy: { ...f.policy, dispositions: dispositions.slice(1) } }, now).ok, false);
 });
 
-test('checked-in dispositions accept the four live Scorecard alerts now and lapse on schedule', () => {
-  type Disposition = { source: string; id: number; expires_at: string; rationale: string; owner: string };
+test('checked-in policy carries no dispositions, so pending Scorecard alerts fail closed', () => {
   const policy = JSON.parse(readFileSync('.github/release-dispositions.json', 'utf8')) as
-    { schemaVersion: number; dispositions: Disposition[] };
-  assert.equal(policy.schemaVersion, 1);
-  assert.deepEqual(policy.dispositions.map(d => `${d.source} #${d.id}`).sort(), ids.map(id => `scorecard #${id}`).sort());
+    { schemaVersion: number; expected_contract_pin: string | null; dispositions: unknown };
+  // Risk acceptance is an owner decision recorded in a reviewed PR; no worker may accept an alert in Ian's name.
+  assert.deepEqual(policy, { schemaVersion: 1, expected_contract_pin: null, dispositions: [] });
+  for (const mode of ['tag', 'rehearsal']) {
+    const data = { ...fixture(), mode, alerts };
+    assert.deepEqual(verify(data, now).errors, ids.map(id => `scorecard #${id}`), mode);
+    // Dispositions, unlike alerts, are never waived by severity or security level: any undispositioned alert blocks.
+    for (const extra of [{ source: 'scorecard', id: 40, severity: 'warning', security: 'low' },
+      { source: 'codeql', id: 12, severity: 'note', security: null }, { source: 'dependabot', id: 5, severity: 'none', security: 'low' }])
+      assert.equal(verify({ ...data, alerts: [...alerts, extra] }, now).ok, false, JSON.stringify(extra));
+  }
+  // Synthetic fixtures only: a disposition is honoured inside its window and stops being honoured at the exact
+  // boundary, and the pending Scorecard alerts clear without waiving any other blocking failure.
   const live = Date.parse('2026-12-26T17:00:00Z');
   for (const mode of ['tag', 'rehearsal']) {
-    const data = { ...fixture('1.0.0', '2026-12-26T16:00:00Z'), mode, alerts, policy };
+    const data = { ...fixture('1.0.0', '2026-12-26T16:00:00Z'), mode, alerts,
+      policy: { schemaVersion: 1, expected_contract_pin: null, dispositions } };
     assert.deepEqual(verify(data, live).errors, [], mode);
-    assert.equal(verify({ ...data, alerts: [...alerts, { source: 'scorecard', id: 40, severity: 'error', security: 'low' }] }, live).ok, false);
+    assert.deepEqual(verify({ ...data, alerts: [...alerts, { source: 'scorecard', id: 40, severity: 'error', security: 'low' }] }, live).errors,
+      ['scorecard #40'], 'undispositioned Scorecard alert still blocks');
+    assert.deepEqual(verify({ ...data, alerts: [...alerts, { source: 'codeql', id: 12, severity: 'error', security: 'high' }] }, live).errors,
+      ['codeql #12'], 'unrelated scanner alert is not waived by a Scorecard disposition');
+    assert.ok(verify({ ...data, contract: 'v2.0.0' }, live).errors.includes('invalid contract pin'), 'contract pin failure still blocks');
+    assert.ok(verify({ ...data, checks: data.checks.slice(1) }, live).errors.some((e: string) => e.startsWith('missing or untrusted check')),
+      'trusted-check failure still blocks');
+    assert.ok(verify({ ...data, pulls: [] }, live).errors.includes('missing exact owner approval'), 'missing owner approval still blocks');
+    assert.ok(verify({ ...data, rules: [] }, live).errors.includes('missing main protection'), 'missing main protection still blocks');
+    assert.ok(verify({ ...data, releaseStatus: 200 }, live).errors.includes('release not proven absent'), 'existing release still blocks');
+    // Each disposition is honoured one millisecond before its own expiry and rejected from the exact boundary on,
+    // independent of the other dispositions' windows. The window is per-record: only the record under test expires.
+    for (const [index, id] of ids.entries()) {
+      const at = Date.parse(dispositions[index]!.expires_at);
+      const scoped = { ...data, alerts: [alerts[index]!], policy: { ...data.policy, dispositions: [dispositions[index]!] } };
+      assert.equal(verify(scoped, at - 1).ok, true, `scorecard #${id} before expiry: ${JSON.stringify(verify(scoped, at - 1).errors)}`);
+      const lapsed = verify(scoped, at);
+      assert.equal(lapsed.ok, false, `scorecard #${id} at expiry`);
+      assert.ok(lapsed.errors.includes(`scorecard #${id}`), `scorecard #${id} at expiry: ${JSON.stringify(lapsed.errors)}`);
+      assert.equal(lapsed.errors.filter((e: string) => e === 'invalid or expired disposition').length, 1,
+        `only scorecard #${id} lapses at ${new Date(at).toISOString()}: ${JSON.stringify(lapsed.errors)}`);
+    }
   }
-  const later = { ...fixture('1.0.0', '2026-12-26T16:00:00Z'), alerts, policy };
-  const byId = new Map<number, Disposition>(policy.dispositions.map(d => [d.id, d]));
-  const expiry = (id: number) => Date.parse(byId.get(id)!.expires_at);
-  // #32 must lapse right after the repository's 90-day age window ends on 2027-01-08; #25 within 90 days.
-  assert.ok(expiry(32) > Date.parse('2027-01-08T00:00:00Z') && expiry(32) <= Date.parse('2027-01-15T00:00:00Z'));
-  assert.ok(expiry(25) <= Date.parse('2027-03-26T00:00:00Z'));
-  // Each disposition is still honoured just before its own expiry and is rejected from the exact boundary on,
-  // independent of the other dispositions' windows.
-  const other = { approved_at: '2026-12-26T17:00:00Z', expires_at: '2099-01-01T00:00:00Z' };
-  for (const id of ids) {
-    const at = expiry(id), expires = byId.get(id)!.expires_at;
-    const base = { ...later, policy: { ...policy, dispositions: policy.dispositions.map(d => d.id === id ? d : { ...d, ...other }) } };
-    assert.equal(verify(base, at - 1).ok, true, `scorecard #${id} before ${expires}`);
-    const lapsed = verify(base, at);
-    const errors: string[] = lapsed.errors;
-    assert.equal(errors.filter(error => error.includes('disposition') || error.includes('expired')).length, 1,
-      `scorecard #${id} at ${expires}`);
-    assert.ok(errors.some(error => error.includes(`scorecard #${id}`)), `scorecard #${id} at ${expires}`);
-  }
-  // #25 must state the verified ruleset and the protections that are actually absent, not a PR-requirement claim.
-  const rationale = byId.get(25)!.rationale;
-  for (const needle of ['24846793', 'required_status_checks', 'no pull-request requirement',
-    'force pushes are allowed', 'branch-deletion block', 'Branch not protected', 'verify-gate.mjs'])
-    assert.ok(rationale.includes(needle), needle);
-  assert.ok(byId.get(25)!.owner === owner, 'owner decision recorded');
-  // #32 must tie the re-evaluation date to the enforced expires_at, not to a date the gate ignores.
-  const maintained = byId.get(32)!.rationale;
-  for (const needle of ['2027-01-08', '2027-01-15', 'expires_at'])
-    assert.ok(maintained.includes(needle), needle);
 });
 
 const collector = '../scripts/release/collect-evidence.mjs', api = `https://api.github.com/repos/${repo}/`;

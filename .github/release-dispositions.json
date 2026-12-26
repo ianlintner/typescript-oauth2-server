@@ -1,42 +1,5 @@
 {
   "schemaVersion": 1,
   "expected_contract_pin": null,
-  "dispositions": [
-    {
-      "source": "scorecard",
-      "id": 25,
-      "status": "accepted",
-      "owner": "ianlintner",
-      "approved_at": "2026-12-26T17:00:00Z",
-      "expires_at": "2027-03-26T00:00:00Z",
-      "rationale": "Verified 2026-12-26 via repos/.../rulesets/24846793 and repos/.../rules/branches/main: the only active ruleset on refs/heads/main is 24846793 (TypeScript OAuth2 main CI), and it enforces only required_status_checks (Checks (typecheck, lint, test) and Conformance (oauth2-conformance core), strict policy, both integration_id 15368). The classic branch-protection endpoint reports 'Branch not protected'. Therefore the three protections BranchProtectionID warns about are ABSENT on main: no pull-request requirement (direct pushes to main pass), no non-fast-forward block (force pushes are allowed) and no branch-deletion block (main can be deleted). Accepted residual risk, recorded as the owner decision for ianlintner: a direct push, force-push or deletion of main is possible until the owner adds a ruleset or classic protection requiring pull requests, blocking force pushes and blocking deletion; no agent or worker may edit rulesets. Compensating control: scripts/release/verify-gate.mjs still rejects every release candidate whose commit is not in main history, whose main checks are not trusted, or whose merged PR lacks an exact-head owner approval, so no release can be produced from an unapproved commit. Re-verify the ruleset and tighten or drop this disposition before it expires."
-    },
-    {
-      "source": "scorecard",
-      "id": 29,
-      "status": "accepted",
-      "owner": "ianlintner",
-      "approved_at": "2026-12-26T17:00:00Z",
-      "expires_at": "2027-06-26T00:00:00Z",
-      "rationale": "No OSS-Fuzz or ClusterFuzzLite integration prior to 1.0.0; protocol boundaries are covered by unit tests and the oauth2-conformance suite."
-    },
-    {
-      "source": "scorecard",
-      "id": 32,
-      "status": "accepted",
-      "owner": "ianlintner",
-      "approved_at": "2026-12-26T17:00:00Z",
-      "expires_at": "2027-01-15T00:00:00Z",
-      "rationale": "Scorecard flags repositories created within the last 90 days regardless of active commit history; the repository's 90-day age window ends 2027-01-08. Re-evaluate this alert after 2027-01-08 and before expires_at (2027-01-15), which the gate enforces directly: the disposition stops being honoured at 2027-01-15T00:00:00Z and the gate then fails on scorecard #32 until a fresh disposition is recorded."
-    },
-    {
-      "source": "scorecard",
-      "id": 33,
-      "status": "accepted",
-      "owner": "ianlintner",
-      "approved_at": "2026-12-26T17:00:00Z",
-      "expires_at": "2027-06-26T00:00:00Z",
-      "rationale": "OpenSSF Best Practices badge registration is deferred until after 1.0.0 release."
-    }
-  ]
+  "dispositions": []
 }
