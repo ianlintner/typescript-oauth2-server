@@ -86,45 +86,68 @@ Run the rehearsal only after an exact-head owner-approved PR is merged:
 
 1. Dispatch `.github/workflows/release.yml` with `ref` = the merged commit SHA
    (or `main` when that is the same commit) and `dry_run=true`. The run has two
-   jobs; both must be green for the rehearsal to pass:
+   jobs, and a rehearsal passes only when both are green:
    - `verify-gate` — collects the evidence, runs `verify-gate.mjs` and uploads
      the resulting `gate.json` as the `release-gate` artifact, and prints the
-     same JSON in the `Summarize decision` step summary.
+     same JSON in the `Summarize decision` step summary. This job fails closed
+     when any open blocking alert has no owner disposition (see below).
    - `rehearsal-oci-build` — the second, independent check. It builds
      `linux/amd64` and `linux/arm64` locally (`push: false`) and verifies the
      OCI layout and the local SPDX/SLSA attestations for each platform digest
      with `node scripts/release/verify-gate.mjs --oci`. A green `verify-gate`
      with a failed or skipped `rehearsal-oci-build` is not a passing
-     rehearsal.
+     rehearsal, and a failed `verify-gate` with a green
+     `rehearsal-oci-build` is not either.
 2. `publish` must be skipped. It is `if:`-gated to a `v*` tag push by
    `ianlintner`, so a `workflow_dispatch` run never runs it; check that no
    `publish` job ran and that no GHCR image, tag or GitHub Release was created
    for `v0.0.0-dryrun`.
-3. Download the `release-gate` artifact (`gh run download <run-id> -n release-gate`)
-   or read the `verify-gate` job summary, and read `gate.json` as JSON: `ok`,
-   `mode` (`rehearsal`), `tag` (`v0.0.0-dryrun`), `sha` (the merged commit),
-   `version` (`0.0.0-dryrun`), `image`, `requiredChecks` and `errors`. The same
-   report is produced locally, read-only, by
-   `node scripts/release/collect-evidence.mjs --mode rehearsal --tag v0.0.0-dryrun`
-   from a clean checkout of `main`.
+3. Download the `release-gate` artifact
+   (`gh run download <run-id> -n release-gate`) or read the `verify-gate` job
+   summary, and read `gate.json` as JSON: `ok`, `mode` (`rehearsal`), `tag`
+   (`v0.0.0-dryrun`), `sha` (the merged commit), `version` (`0.0.0-dryrun`),
+   `image`, `requiredChecks` and `errors`.
 
-   `ok: true` with `errors: []` means the rehearsal gate passed. While a
-   Scorecard alert is still open and no owner disposition has been recorded in
-   `.github/release-dispositions.json`, the gate fails closed on it, in both
-   modes: `errors` then lists exactly those alerts as `scorecard #<id>`
-   entries (pending codes at the time of writing: `#25`, `#29`, `#32`, `#33` —
-   read the live codes to confirm). Per T-REL acceptance #3 a rehearsal is
-   acceptable only when every remaining error is one of those named pending
-   Scorecard alerts; that is a `verify-gate` failure with a known, accepted
-   cause, and it is recorded as the rehearsal evidence rather than fixed by a
-   worker. Any other error — a missing or untrusted check, a missing main
-   protection, a missing exact owner approval, an invalid contract pin, a
-   release that is not proven absent — is a gate failure to fix, not one to
-   accept. Recording a disposition is an owner decision made in a reviewed PR;
-   it is never written on Ian's behalf, and no worker may add one to make the
-   gate pass.
+   `ok: true` with `errors: []` means the rehearsal is fully green. That
+   is a different statement from T-REL readiness: T-REL acceptance #3 also
+   allows a rehearsal whose only remaining `verify-gate` errors are the named
+   pending Scorecard alerts. A Scorecard alert stays open and blocking while
+   `.github/release-dispositions.json` has no owner disposition for it, and the
+   gate fails closed on it in both modes: `errors` then lists exactly those
+   alerts as `scorecard #<id>` entries (pending codes at the time of writing:
+   `#25`, `#29`, `#32`, `#33` — read the live codes to confirm). So a
+   rehearsal counts as T-REL evidence only when every entry in `errors` is one
+   of those named pending Scorecard alerts and both jobs are otherwise green.
+   That residual is the accepted, known cause recorded as the rehearsal
+   evidence; it is not an approval or a risk acceptance, and no worker may add
+   a disposition to make the gate pass. Any other error — a missing or
+   untrusted check, a missing main protection, a missing exact owner approval,
+   an invalid contract pin, a release that is not proven absent — is a gate
+   failure to fix, not one to accept.
 4. Record the run URL, the merged commit SHA, both job conclusions and the
    exact `errors` list as the rehearsal evidence before closing T-REL.
+
+### Local owner-only preflight (not hosted evidence)
+
+Ian can check the projected gate locally, read-only, under `gh auth`. This is
+a preflight, not the rehearsal: it prints the evidence JSON that
+`collect-evidence.mjs` gathers, which is the *input* to the verifier — not a
+`gate.json` and not a verdict. Run it from a clean checkout of `main`:
+
+```sh
+node scripts/release/collect-evidence.mjs --mode rehearsal --tag v0.0.0-dryrun \
+  --include-owner-alerts > evidence.json
+node scripts/release/verify-gate.mjs < evidence.json > gate.json
+```
+
+`--include-owner-alerts` is local-only (it refuses to run in Actions) and adds
+the owner-only alert lists — Dependabot and secret-scanning — on top of the
+hosted `code-scanning` alerts the workflow job collects; without it you see
+only what the hosted job sees. The `verify-gate.mjs` step reads that input and
+prints the same report shape as the workflow, so the decision is made by the
+verifier, not by reading `evidence.json`. Keep this separate from the hosted
+`release-gate` artifact: only the workflow run on a merged `main` commit is
+the rehearsal evidence.
 
 ## Verifying published artifacts
 

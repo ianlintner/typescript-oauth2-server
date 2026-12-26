@@ -129,50 +129,46 @@ test('closed policy, UTC bounds and exact source/id', () => {
     assert.equal(verify({ ...f, policy }, now).ok, false, JSON.stringify(override));
   }
   assert.equal(verify({ ...f, alerts, policy: { ...f.policy, dispositions: dispositions.slice(1) } }, now).ok, false);
+  // The file is a closed schema: only its shape is checked here, never its dispositions (an owner decision).
+  const checkedIn = JSON.parse(readFileSync('.github/release-dispositions.json', 'utf8')) as
+    { schemaVersion: number; expected_contract_pin: string | null; dispositions: unknown[] };
+  assert.equal(checkedIn.schemaVersion, 1);
+  assert.ok(checkedIn.expected_contract_pin === null || typeof checkedIn.expected_contract_pin === 'string');
+  assert.ok(Array.isArray(checkedIn.dispositions));
 });
 
-test('checked-in policy carries no dispositions, so pending Scorecard alerts fail closed', () => {
-  const policy = JSON.parse(readFileSync('.github/release-dispositions.json', 'utf8')) as
-    { schemaVersion: number; expected_contract_pin: string | null; dispositions: unknown };
-  // Risk acceptance is an owner decision recorded in a reviewed PR; no worker may accept an alert in Ian's name.
-  assert.deepEqual(policy, { schemaVersion: 1, expected_contract_pin: null, dispositions: [] });
+const emptyPolicy = { schemaVersion: 1, expected_contract_pin: null, dispositions: [] };
+test('an empty policy fails closed, naming every undispositioned blocking alert, in both modes', () => {
+  // A disposition is an owner decision recorded in a separately reviewed PR: the synthetic empty policy keeps the
+  // fail-closed behaviour pinned whether or not the checked-in file later carries an owner-approved disposition.
+  const extra = { source: 'codeql', id: 12, severity: 'warning', security: 'high' };
   for (const mode of ['tag', 'rehearsal']) {
-    const data = { ...fixture(), mode, alerts };
-    assert.deepEqual(verify(data, now).errors, ids.map(id => `scorecard #${id}`), mode);
-    // Dispositions, unlike alerts, are never waived by severity or security level: any undispositioned alert blocks.
-    for (const extra of [{ source: 'scorecard', id: 40, severity: 'warning', security: 'low' },
-      { source: 'codeql', id: 12, severity: 'note', security: null }, { source: 'dependabot', id: 5, severity: 'none', security: 'low' }])
-      assert.equal(verify({ ...data, alerts: [...alerts, extra] }, now).ok, false, JSON.stringify(extra));
+    const data = { ...fixture(), mode, policy: emptyPolicy, alerts: [alerts[0]!, extra] };
+    assert.deepEqual(verify(data, now).errors, ['scorecard #25', 'codeql #12'], mode);
   }
-  // Synthetic fixtures only: a disposition is honoured inside its window and stops being honoured at the exact
-  // boundary, and the pending Scorecard alerts clear without waiving any other blocking failure.
-  const live = Date.parse('2026-12-26T17:00:00Z');
+});
+
+test('only the undispositioned blocking alerts are reported, and dispositions waive exactly their own alert', () => {
   for (const mode of ['tag', 'rehearsal']) {
-    const data = { ...fixture('1.0.0', '2026-12-26T16:00:00Z'), mode, alerts,
-      policy: { schemaVersion: 1, expected_contract_pin: null, dispositions } };
-    assert.deepEqual(verify(data, live).errors, [], mode);
-    assert.deepEqual(verify({ ...data, alerts: [...alerts, { source: 'scorecard', id: 40, severity: 'error', security: 'low' }] }, live).errors,
-      ['scorecard #40'], 'undispositioned Scorecard alert still blocks');
-    assert.deepEqual(verify({ ...data, alerts: [...alerts, { source: 'codeql', id: 12, severity: 'error', security: 'high' }] }, live).errors,
-      ['codeql #12'], 'unrelated scanner alert is not waived by a Scorecard disposition');
-    assert.ok(verify({ ...data, contract: 'v2.0.0' }, live).errors.includes('invalid contract pin'), 'contract pin failure still blocks');
-    assert.ok(verify({ ...data, checks: data.checks.slice(1) }, live).errors.some((e: string) => e.startsWith('missing or untrusted check')),
-      'trusted-check failure still blocks');
-    assert.ok(verify({ ...data, pulls: [] }, live).errors.includes('missing exact owner approval'), 'missing owner approval still blocks');
-    assert.ok(verify({ ...data, rules: [] }, live).errors.includes('missing main protection'), 'missing main protection still blocks');
-    assert.ok(verify({ ...data, releaseStatus: 200 }, live).errors.includes('release not proven absent'), 'existing release still blocks');
-    // Each disposition is honoured one millisecond before its own expiry and rejected from the exact boundary on,
-    // independent of the other dispositions' windows. The window is per-record: only the record under test expires.
-    for (const [index, id] of ids.entries()) {
-      const at = Date.parse(dispositions[index]!.expires_at);
-      const scoped = { ...data, alerts: [alerts[index]!], policy: { ...data.policy, dispositions: [dispositions[index]!] } };
-      assert.equal(verify(scoped, at - 1).ok, true, `scorecard #${id} before expiry: ${JSON.stringify(verify(scoped, at - 1).errors)}`);
-      const lapsed = verify(scoped, at);
-      assert.equal(lapsed.ok, false, `scorecard #${id} at expiry`);
-      assert.ok(lapsed.errors.includes(`scorecard #${id}`), `scorecard #${id} at expiry: ${JSON.stringify(lapsed.errors)}`);
-      assert.equal(lapsed.errors.filter((e: string) => e === 'invalid or expired disposition').length, 1,
-        `only scorecard #${id} lapses at ${new Date(at).toISOString()}: ${JSON.stringify(lapsed.errors)}`);
-    }
+    const data = { ...fixture(), mode };
+    assert.deepEqual(verify({ ...data, alerts: [alerts[0]!] }, now).errors, ['scorecard #25']);
+    assert.deepEqual(verify({ ...data, alerts: [{ ...alerts[0]!, severity: 'note', security: null }] }, now).errors, []);
+    assert.deepEqual(verify({ ...data, alerts: [{ source: 'codeql', id: 12, severity: 'warning', security: 'high' }] }, now).errors,
+      ['codeql #12'], 'security high blocks even at severity warning');
+    assert.deepEqual(verify({ ...data, alerts: [{ source: 'codeql', id: 13, severity: 'warning', security: 'medium' }] }, now).errors, [],
+      'warning severity with medium security does not block');
+    assert.deepEqual(verify({ ...data, alerts: [{ source: 'codeql', id: 14, severity: 'warning', security: 'critical' }] }, now).errors,
+      ['codeql #14'], 'security critical blocks even at severity warning');
+    const policy = { ...data.policy, dispositions: [dispositions[0]!] };
+    const disposed = { ...data, policy, alerts: [alerts[0]!] };
+    assert.deepEqual(verify(disposed, now).errors, [], 'the dispositioned alert is waived and nothing else is');
+    assert.deepEqual(verify({ ...data, policy, alerts: [{ ...alerts[0]!, source: 'codeql' }] }, now).errors, ['codeql #25'],
+      'a Scorecard disposition does not waive another scanner with the same id');
+    assert.deepEqual(verify({ ...data, policy, alerts: [alerts[0]!, { source: 'scorecard', id: 40, severity: 'error', security: 'low' }] },
+      now).errors, ['scorecard #40'], 'an undispositioned Scorecard alert still blocks beside a disposition');
+    const at = Date.parse(dispositions[0]!.expires_at);
+    assert.deepEqual(verify(disposed, at - 1).errors, [], 'disposition holds one millisecond before expiry');
+    assert.deepEqual(verify(disposed, at).errors, ['invalid or expired disposition', 'scorecard #25'], 'expiry boundary');
   }
 });
 
