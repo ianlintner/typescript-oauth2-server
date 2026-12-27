@@ -12,17 +12,17 @@ const sha = 'a'.repeat(40), head = 'b'.repeat(40), owner = 'ianlintner';
 const repo = `${owner}/typescript-oauth2-server`;
 const now = Date.parse('2026-12-01T00:00:00Z'), time = '2025-11-01T00:00:00Z';
 const paths = ['.github/workflows/ci.yml', '.github/workflows/security.yml', 'dynamic/github-code-scanning/codeql'];
-function fixture(version = '1.0.0') {
+function fixture(version = '1.0.0', at = time) {
   const workflows = paths.map((path, id) => ({ path, id: id+1, state: 'active' }));
   const runs = workflows.map(({ path, id }) => ({ path, workflow_id: id, id, check_suite_id: id,
-    event: id === 3 ? 'dynamic' : 'push', head_sha: sha, head_branch: 'main', run_started_at: time,
+    event: id === 3 ? 'dynamic' : 'push', head_sha: sha, head_branch: 'main', run_started_at: at,
     run_attempt: 1, head_repository: { full_name: repo }, status: 'completed', conclusion: 'success' }));
   const checks = ['Checks (typecheck, lint, test)', 'Conformance (oauth2-conformance core)',
     'Container (Node 24 image smoke)', 'gitleaks', 'pnpm-audit', 'Analyze (javascript-typescript)']
     .map((name, i) => {
       const suite = i < 3 ? 1 : i < 5 ? 2 : 3;
       return { name, id: i+10, check_suite: { id: suite }, app: { slug: 'github-actions', id: 15368 },
-        head_sha: sha, status: 'completed', conclusion: 'success', started_at: time, completed_at: time,
+        head_sha: sha, status: 'completed', conclusion: 'success', started_at: at, completed_at: at,
         details_url: `https://github.com/${repo}/actions/runs/${suite}/job/${i+10}` };
     });
   return { mode: 'tag', tag: `v${version}`, ref: `refs/tags/v${version}`, actor: owner,
@@ -30,8 +30,8 @@ function fixture(version = '1.0.0') {
     changelog: `## [${version}] - 2026-11-30`, contract: '1.2.0', workflows, runs, checks,
     rules: [{ type: 'required_status_checks', parameters: { required_status_checks: [
       { context: checks[0]!.name, integration_id: 15368 }] } }],
-    pulls: [{ merged_at: time, base: { ref: 'main', repo: { full_name: repo } }, merge_commit_sha: sha,
-      head: { sha: head }, reviews: [{ id: 4, user: { login: owner }, commit_id: head, state: 'APPROVED', submitted_at: time }] }],
+    pulls: [{ merged_at: at, base: { ref: 'main', repo: { full_name: repo } }, merge_commit_sha: sha,
+      head: { sha: head }, reviews: [{ id: 4, user: { login: owner }, commit_id: head, state: 'APPROVED', submitted_at: at }] }],
     policy: { schemaVersion: 1, expected_contract_pin: null, dispositions: [] }, alerts: [] };
 }
 function cli(data: unknown, ...args: string[]) {
@@ -129,7 +129,47 @@ test('closed policy, UTC bounds and exact source/id', () => {
     assert.equal(verify({ ...f, policy }, now).ok, false, JSON.stringify(override));
   }
   assert.equal(verify({ ...f, alerts, policy: { ...f.policy, dispositions: dispositions.slice(1) } }, now).ok, false);
-  assert.deepEqual(JSON.parse(readFileSync('.github/release-dispositions.json', 'utf8')).schemaVersion, 1);
+  // The file is a closed schema: only its shape is checked here, never its dispositions (an owner decision).
+  const checkedIn = JSON.parse(readFileSync('.github/release-dispositions.json', 'utf8')) as
+    { schemaVersion: number; expected_contract_pin: string | null; dispositions: unknown[] };
+  assert.equal(checkedIn.schemaVersion, 1);
+  assert.ok(checkedIn.expected_contract_pin === null || typeof checkedIn.expected_contract_pin === 'string');
+  assert.ok(Array.isArray(checkedIn.dispositions));
+});
+
+const emptyPolicy = { schemaVersion: 1, expected_contract_pin: null, dispositions: [] };
+test('an empty policy fails closed, naming every undispositioned blocking alert, in both modes', () => {
+  // A disposition is an owner decision recorded in a separately reviewed PR: the synthetic empty policy keeps the
+  // fail-closed behaviour pinned whether or not the checked-in file later carries an owner-approved disposition.
+  const extra = { source: 'codeql', id: 12, severity: 'warning', security: 'high' };
+  for (const mode of ['tag', 'rehearsal']) {
+    const data = { ...fixture(), mode, policy: emptyPolicy, alerts: [alerts[0]!, extra] };
+    assert.deepEqual(verify(data, now).errors, ['scorecard #25', 'codeql #12'], mode);
+  }
+});
+
+test('only the undispositioned blocking alerts are reported, and dispositions waive exactly their own alert', () => {
+  for (const mode of ['tag', 'rehearsal']) {
+    const data = { ...fixture(), mode };
+    assert.deepEqual(verify({ ...data, alerts: [alerts[0]!] }, now).errors, ['scorecard #25']);
+    assert.deepEqual(verify({ ...data, alerts: [{ ...alerts[0]!, severity: 'note', security: null }] }, now).errors, []);
+    assert.deepEqual(verify({ ...data, alerts: [{ source: 'codeql', id: 12, severity: 'warning', security: 'high' }] }, now).errors,
+      ['codeql #12'], 'security high blocks even at severity warning');
+    assert.deepEqual(verify({ ...data, alerts: [{ source: 'codeql', id: 13, severity: 'warning', security: 'medium' }] }, now).errors, [],
+      'warning severity with medium security does not block');
+    assert.deepEqual(verify({ ...data, alerts: [{ source: 'codeql', id: 14, severity: 'warning', security: 'critical' }] }, now).errors,
+      ['codeql #14'], 'security critical blocks even at severity warning');
+    const policy = { ...data.policy, dispositions: [dispositions[0]!] };
+    const disposed = { ...data, policy, alerts: [alerts[0]!] };
+    assert.deepEqual(verify(disposed, now).errors, [], 'the dispositioned alert is waived and nothing else is');
+    assert.deepEqual(verify({ ...data, policy, alerts: [{ ...alerts[0]!, source: 'codeql' }] }, now).errors, ['codeql #25'],
+      'a Scorecard disposition does not waive another scanner with the same id');
+    assert.deepEqual(verify({ ...data, policy, alerts: [alerts[0]!, { source: 'scorecard', id: 40, severity: 'error', security: 'low' }] },
+      now).errors, ['scorecard #40'], 'an undispositioned Scorecard alert still blocks beside a disposition');
+    const at = Date.parse(dispositions[0]!.expires_at);
+    assert.deepEqual(verify(disposed, at - 1).errors, [], 'disposition holds one millisecond before expiry');
+    assert.deepEqual(verify(disposed, at).errors, ['invalid or expired disposition', 'scorecard #25'], 'expiry boundary');
+  }
 });
 
 const collector = '../scripts/release/collect-evidence.mjs', api = `https://api.github.com/repos/${repo}/`;
