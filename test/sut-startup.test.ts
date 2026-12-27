@@ -397,3 +397,39 @@ test('startup aborts for unsafe configuration in conformance mode', async () => 
     await assertNotListening(env.OAUTH2_PORT ?? '');
   }
 });
+
+test('conformance startup enables DCR lifecycle and advertises no required PAR; normal startup stays fail-closed', async () => {
+  const conformance = { ...(await baseEnv()), OAUTH2_CONFORMANCE_MODE: '1', OAUTH2_CONFORMANCE_SEED: SEED_PATH };
+  await withServer(conformance, async (base) => {
+    const discovery = await (await fetch(`${base}/.well-known/oauth-authorization-server`)).json() as Record<string, unknown>;
+    assert.equal(discovery.require_pushed_authorization_requests, false);
+    const created = await fetch(`${base}/connect/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: ['https://client.example/cb'] }),
+    });
+    assert.equal(created.status, 201);
+    const reg = await created.json() as { client_id: string; registration_access_token: string; registration_client_uri: string };
+    assert.ok(reg.registration_access_token);
+    const uri = new URL(reg.registration_client_uri);
+    const regPath = uri.pathname + uri.search;
+    const headers = { authorization: `Bearer ${reg.registration_access_token}` };
+    const read = await fetch(`${base}${regPath}`, { headers });
+    assert.equal(read.status, 200);
+    const put = await fetch(`${base}${regPath}`, {
+      method: 'PUT', headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: ['https://client.example/cb'], client_name: 'updated' }),
+    });
+    assert.equal(put.status, 200);
+    assert.equal((await put.json() as { client_name: string }).client_name, 'updated');
+    const del = await fetch(`${base}${regPath}`, { method: 'DELETE', headers });
+    assert.equal(del.status, 204);
+  });
+  await withServer(await baseEnv(), async (base) => {
+    const denied = await fetch(`${base}/connect/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: ['https://client.example/cb'] }),
+    });
+    assert.equal(denied.status, 403);
+    assert.equal((await denied.json() as { error: string }).error, 'access_denied');
+  });
+});

@@ -1,6 +1,7 @@
 export type OAuthErrorCode =
   | 'invalid_request'
   | 'invalid_client'
+  | 'invalid_token'
   | 'invalid_grant'
   | 'unauthorized_client'
   | 'unsupported_grant_type'
@@ -23,6 +24,7 @@ export type OAuthErrorCode =
 const STATUS: Record<OAuthErrorCode, number> = {
   invalid_request: 400,
   invalid_client: 401,
+  invalid_token: 401,
   invalid_grant: 400,
   unauthorized_client: 400,
   unsupported_grant_type: 400,
@@ -75,6 +77,10 @@ export function errorResponse(err: unknown): ErrorResponse {
   }
   if (err.code === 'invalid_client') {
     headers['www-authenticate'] = 'Basic realm="oauth2", charset="UTF-8"';
+  }
+  // RFC 6750 §3.1: an invalid Bearer token must carry a Bearer challenge.
+  if (err.code === 'invalid_token') {
+    headers['www-authenticate'] = 'Bearer error="invalid_token"';
   }
   if (err.dpopNonce !== undefined) headers['dpop-nonce'] = err.dpopNonce;
   const body: ErrorResponse['body'] = { error: err.code };

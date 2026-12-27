@@ -253,9 +253,10 @@ function signingAlgWire(
 /**
  * OIDC RP-Initiated Logout §2, Back-Channel Logout §2.2 and Front-Channel Logout §2
  * client registration metadata. `null` clears a value; omitted keys are left untouched
- * on update (consistent with the rest of the RFC 7592 PUT handler).
+ * on update (consistent with the rest of the RFC 7592 PUT handler). RFC 7592 full
+ * replacement passes `allowNullFlags` so boolean flags may also be cleared with null.
  */
-function normalizeLogoutRegistration(meta: Record<string, unknown>): {
+function normalizeLogoutRegistration(meta: Record<string, unknown>, { allowNullFlags = false }: { allowNullFlags?: boolean } = {}): {
   wire: Record<string, unknown>; record: LogoutRegistration;
 } {
   const record: LogoutRegistration = {};
@@ -294,9 +295,15 @@ function normalizeLogoutRegistration(meta: Record<string, unknown>): {
   for (const [wireKey, prop] of Object.entries(LOGOUT_FLAG_KEYS)) {
     if (meta[wireKey] === undefined) continue;
     const value = meta[wireKey];
-    if (typeof value !== 'boolean') throw new OAuthError('invalid_client_metadata', `${wireKey} must be a boolean`);
-    wire[wireKey] = value;
-    record[prop] = value;
+    if (value === null && allowNullFlags) {
+      wire[wireKey] = undefined;
+      record[prop] = undefined;
+    } else if (typeof value !== 'boolean') {
+      throw new OAuthError('invalid_client_metadata', `${wireKey} must be a boolean`);
+    } else {
+      wire[wireKey] = value;
+      record[prop] = value;
+    }
   }
   return { wire, record };
 }
@@ -497,8 +504,12 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       throw new OAuthError('invalid_request', 'content-type must be application/x-www-form-urlencoded');
     }
     rejectDuplicates(form);
-    const client = await authenticateClient(deps, req, form);
+    const client = await authenticateClient(deps, req, form, [`${deps.issuer}/oauth/par`]);
     if (!client.grantTypes.includes('authorization_code')) throw new OAuthError('unauthorized_client');
+
+    if (form.has('request_uri')) {
+      throw new OAuthError('invalid_request', 'request_uri is not allowed in a pushed authorization request');
+    }
 
     // Use a Map (not bracket assignment) so a pushed form parameter can never
     // write an arbitrary property on the params object, including __proto__.
@@ -508,8 +519,6 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       entries.set(key, single(form, key) ?? '');
     }
     const params: Record<string, string> = Object.fromEntries(entries);
-    // Never allow a request_uri to piggy-back into a pushed request.
-    delete params.request_uri;
     // This port does not support JAR-inside-PAR: RFC 9126 §4 permits pushing a
     // JWT request object, but the pushed request would then be processed as if it
     // arrived in the query and this endpoint cannot verify the JAR to extract the
@@ -666,7 +675,10 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       throw new OAuthError('invalid_client_metadata', 'request body must be a JSON object');
     }
     const meta = body as Record<string, unknown>;
-    const logout = normalizeLogoutRegistration(meta);
+    if (meta.client_id !== undefined && meta.client_id !== clientId) {
+      throw new OAuthError('invalid_client_metadata', 'client_id does not match the registration URI');
+    }
+    const logout = normalizeLogoutRegistration(meta, { allowNullFlags: true });
     const idTokenAlg = normalizeSigningAlg(meta, 'id_token_signed_response_alg', deps.signer.algs());
     const introspectionAlg = normalizeSigningAlg(meta, 'introspection_signed_response_alg', deps.signer.algs());
     const redirectUris = normalizeRedirectUris(meta.redirect_uris, policy);
@@ -692,42 +704,46 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     const newJwks = authMethod === 'private_key_jwt' && meta.jwks !== undefined ? await normalizeJwks(meta.jwks) : null;
 
     const prev = record.registration ?? { tokenHash: '', issuedAt: 0, metadata: {} as Record<string, unknown> };
-    prev.metadata = {
-      ...prev.metadata,
+    // RFC 7592 §4: PUT replaces the whole document. Rebuild metadata from scratch so
+    // omitted or null optional fields no longer leak from the previous registration.
+    const metadata: Record<string, unknown> = {
       redirect_uris: redirectUris,
       token_endpoint_auth_method: authMethod,
       grant_types: grantTypes,
       response_types: normalizeResponseTypes(meta.response_types),
       scope,
-      ...signingAlgWire(logout.wire, {
-        ...(idTokenAlg !== undefined ? { id_token_signed_response_alg: idTokenAlg } : {}),
-        ...(introspectionAlg !== undefined ? { introspection_signed_response_alg: introspectionAlg } : {}),
-      }),
     };
-    if (typeof meta.client_name === 'string') prev.metadata.client_name = meta.client_name;
-    if (newJwks) {
-      prev.metadata.jwks = newJwks;
-      record.jwks = newJwks;
+    if (typeof meta.client_name === 'string') metadata.client_name = meta.client_name;
+    for (const key of ['client_uri', 'logo_uri', 'tos_uri', 'policy_uri', 'jwks_uri', 'contacts']) {
+      if (meta[key] !== undefined && meta[key] !== null) metadata[key] = meta[key];
     }
+    for (const [wireKey, value] of Object.entries(logout.wire)) {
+      if (value !== undefined) metadata[wireKey] = value;
+    }
+    if (idTokenAlg !== undefined && idTokenAlg !== null) metadata.id_token_signed_response_alg = idTokenAlg;
+    if (introspectionAlg !== undefined && introspectionAlg !== null) metadata.introspection_signed_response_alg = introspectionAlg;
+    if (newJwks) metadata.jwks = newJwks;
+    else if (authMethod === 'private_key_jwt' && meta.jwks === undefined && prev.metadata.jwks !== undefined) {
+      metadata.jwks = prev.metadata.jwks;
+    }
+    prev.metadata = metadata;
+    if (newJwks) record.jwks = newJwks;
     record.registration = prev;
     record.tokenEndpointAuthMethod = authMethod;
     record.redirectUris = redirectUris;
     record.grantTypes = grantTypes;
     record.scopes = scope.split(' ').filter((s) => s !== '');
-    // Copy only the five validated logout-registration properties (explicitly absent
-    // ones are copied as `undefined` to clear a previously registered value).
-    if (Object.hasOwn(logout.record, 'postLogoutRedirectUris')) record.postLogoutRedirectUris = logout.record.postLogoutRedirectUris;
-    if (Object.hasOwn(logout.record, 'backchannelLogoutUri')) record.backchannelLogoutUri = logout.record.backchannelLogoutUri;
-    if (Object.hasOwn(logout.record, 'backchannelLogoutSessionRequired')) record.backchannelLogoutSessionRequired = logout.record.backchannelLogoutSessionRequired;
-    if (Object.hasOwn(logout.record, 'frontchannelLogoutUri')) record.frontchannelLogoutUri = logout.record.frontchannelLogoutUri;
-    if (Object.hasOwn(logout.record, 'frontchannelLogoutSessionRequired')) record.frontchannelLogoutSessionRequired = logout.record.frontchannelLogoutSessionRequired;
-    if (idTokenAlg !== undefined) {
-      if (idTokenAlg === null) delete record.idTokenSignedResponseAlg;
-      else record.idTokenSignedResponseAlg = idTokenAlg;
+    // Unconditional assignment clears any previous value when the field was omitted.
+    record.postLogoutRedirectUris = logout.record.postLogoutRedirectUris;
+    record.backchannelLogoutUri = logout.record.backchannelLogoutUri;
+    record.backchannelLogoutSessionRequired = logout.record.backchannelLogoutSessionRequired;
+    record.frontchannelLogoutUri = logout.record.frontchannelLogoutUri;
+    record.frontchannelLogoutSessionRequired = logout.record.frontchannelLogoutSessionRequired;
+    for (const prop of ['idTokenSignedResponseAlg', 'introspectionSignedResponseAlg'] as const) {
+      delete record[prop];
     }
-    if (introspectionAlg !== undefined) {
-      if (introspectionAlg === null) delete record.introspectionSignedResponseAlg;
-      else record.introspectionSignedResponseAlg = introspectionAlg;
+    for (const [prop, alg] of [['idTokenSignedResponseAlg', idTokenAlg], ['introspectionSignedResponseAlg', introspectionAlg]] as const) {
+      if (alg !== undefined && alg !== null) record[prop] = alg;
     }
     await deps.store.saveClient(record);
     return clientConfigHandler(req, reply);
@@ -742,9 +758,9 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
 
 async function authenticateRegToken(deps: ExtDeps, req: FastifyRequest, clientId: string): Promise<ClientRecord> {
   const token = bearerToken(req);
-  if (!token) throw new OAuthError('invalid_client', 'missing registration_access_token');
+  if (!token) throw new OAuthError('invalid_token', 'missing registration_access_token');
   const record = await deps.store.getClient(clientId);
-  const invalid = new OAuthError('invalid_client', 'invalid registration_access_token');
+  const invalid = new OAuthError('invalid_token', 'invalid registration_access_token');
   if (!record || !record.enabled || !record.registration) {
     await verifyClientSecret(token, await hashClientSecret('dummy'));
     throw invalid;

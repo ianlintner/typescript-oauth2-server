@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { generateKeyPair, exportJWK, exportPKCS8 } from 'jose';
-import { hashClientSecret } from '../src/client-auth.js';
+import { hashClientSecret, verifyClientSecret } from '../src/client-auth.js';
 import type { ClientRecord } from '../src/ports.js';
 import { cryptoRandom } from '../src/runtime.js';
 import { createJoseSigner } from '../src/signer.js';
@@ -355,8 +355,41 @@ test('registration access token rejects a wrong token', async () => {
   const { registration_client_uri: uri } = reg.json();
   const res = await s.server.inject({ method: 'GET', url: uri, headers: { authorization: 'Bearer wrong-token' } });
   assert.equal(res.statusCode, 401);
-  assert.equal(res.json().error, 'invalid_client');
+  assert.equal(res.json().error, 'invalid_token');
+  assert.equal(res.headers['www-authenticate'], 'Bearer error="invalid_token"');
   await s.server.close();
+});
+
+test('RFC 7592 GET/PUT/DELETE with a bogus Bearer token return a Bearer invalid_token challenge', async (t) => {
+  const s = await setup();
+  t.after(() => s.server.close());
+  const reg = (await regPost(s, { redirect_uris: [CB] })).json();
+  for (const method of ['GET', 'PUT', 'DELETE'] as const) {
+    const res = await s.server.inject({
+      method, url: reg.registration_client_uri,
+      headers: { authorization: 'Bearer wrong-token', ...(method === 'PUT' ? { 'content-type': 'application/json' } : {}) },
+      ...(method === 'PUT' ? { payload: JSON.stringify({ redirect_uris: [CB] }) } : {}),
+    });
+    assert.equal(res.statusCode, 401, method);
+    assert.equal(res.json().error, 'invalid_token', method);
+    assert.equal(res.headers['www-authenticate'], 'Bearer error="invalid_token"', method);
+  }
+});
+
+test('PAR rejects request_uri at push time and discovery advertises no required PAR', async (t) => {
+  const s = await setup();
+  t.after(() => s.server.close());
+  const evil = await pushPar(s, {
+    response_type: 'code', redirect_uri: CB, code_challenge: CHALLENGE, code_challenge_method: 'S256',
+    request_uri: 'urn:ietf:params:oauth:request_uri:evil',
+  });
+  assert.equal(evil.statusCode, 400);
+  assert.equal(evil.json().error, 'invalid_request');
+  for (const url of ['/.well-known/oauth-authorization-server', '/.well-known/openid-configuration']) {
+    const res = await s.server.inject({ method: 'GET', url });
+    assert.equal(res.statusCode, 200, url);
+    assert.equal(res.json().require_pushed_authorization_requests, false, url);
+  }
 });
 
 // -- review fixes: public registration, PAR push-time validation, user-code throttling --
@@ -702,7 +735,8 @@ test('DCR PUT requires the registration token of an enabled registered client', 
       payload: { redirect_uris: [CB], client_name: 'changed' },
     });
     assert.equal(res.statusCode, 401);
-    assert.equal(res.json().error, 'invalid_client');
+    assert.equal(res.json().error, 'invalid_token');
+    assert.equal(res.headers['www-authenticate'], 'Bearer error="invalid_token"');
     assert.deepEqual(await s.store.getClient(clientId), before);
   };
   await denied(id);
@@ -862,4 +896,86 @@ test('DCR PUT rejects invalid logout metadata without changing the stored client
   assert.equal(res.json().error, 'invalid_client_metadata');
   assert.equal(JSON.stringify(await s.store.getClient(created.client_id)), before);
   await s.server.close();
+});
+
+const LOGOUT_WIRE_KEYS = [
+  ['post_logout_redirect_uris', 'postLogoutRedirectUris'],
+  ['backchannel_logout_uri', 'backchannelLogoutUri'],
+  ['backchannel_logout_session_required', 'backchannelLogoutSessionRequired'],
+  ['frontchannel_logout_uri', 'frontchannelLogoutUri'],
+  ['frontchannel_logout_session_required', 'frontchannelLogoutSessionRequired'],
+] as const;
+
+async function assertClearedEverywhere(s: Awaited<ReturnType<typeof setup>>, id: string, uri: string, rat: string) {
+  const read = await s.server.inject({ method: 'GET', url: uri, headers: { authorization: `Bearer ${rat}` } });
+  assert.equal(read.statusCode, 200);
+  const stored = await s.store.getClient(id);
+  assert.ok(stored);
+  for (const [wire, prop] of LOGOUT_WIRE_KEYS) {
+    assert.equal(read.json()[wire], undefined, `GET ${wire}`);
+    assert.equal(stored[prop], undefined, `store ${prop}`);
+  }
+  assert.equal(read.json().client_name, undefined, 'GET client_name');
+  assert.equal(read.json().client_uri, undefined, 'GET client_uri');
+}
+
+for (const mode of ['omitted', 'null'] as const) {
+  test(`DCR PUT full replacement clears all optional fields when ${mode}`, async (t) => {
+    const s = await setup();
+    t.after(() => s.server.close());
+    const created = (await regPost(s, {
+      redirect_uris: [CB], client_name: 'Original', client_uri: 'https://app.example',
+      ...LOGOUT_METADATA, id_token_signed_response_alg: 'ES256',
+    })).json();
+    const put = (body: unknown) => s.server.inject({
+      method: 'PUT', url: created.registration_client_uri,
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${created.registration_access_token}` },
+      payload: JSON.stringify(body),
+    });
+    const cleared = Object.fromEntries(LOGOUT_WIRE_KEYS.map(([wire]) => [wire, mode === 'null' ? null : undefined]));
+    const res = await put({ redirect_uris: [CB], ...cleared });
+    assert.equal(res.statusCode, 200, JSON.stringify(res.json()));
+    for (const [wire] of LOGOUT_WIRE_KEYS) assert.equal(res.json()[wire], undefined, `PUT ${wire}`);
+    assert.equal(res.json().client_name, undefined, 'PUT client_name');
+    assert.equal(res.json().client_uri, undefined, 'PUT client_uri');
+    assert.equal(res.json().id_token_signed_response_alg, undefined, 'PUT signing alg');
+    await assertClearedEverywhere(s, created.client_id, created.registration_client_uri, created.registration_access_token);
+    const stored = (await s.store.getClient(created.client_id))!;
+    assert.equal(stored.idTokenSignedResponseAlg, undefined, 'store signing alg');
+    const followUp = await put({ redirect_uris: [CB], client_name: 'Restored', ...LOGOUT_METADATA });
+    assert.equal(followUp.statusCode, 200);
+    for (const [wire, value] of Object.entries(LOGOUT_METADATA)) assert.deepEqual(followUp.json()[wire], value, wire);
+  });
+}
+
+test('DCR POST still rejects null on both logout session-required flags', async (t) => {
+  const s = await setup();
+  t.after(() => s.server.close());
+  for (const key of ['backchannel_logout_session_required', 'frontchannel_logout_session_required']) {
+    const res = await regPost(s, { redirect_uris: [CB], ...LOGOUT_METADATA, [key]: null });
+    assert.equal(res.statusCode, 400, key);
+    assert.equal(res.json().error, 'invalid_client_metadata', key);
+  }
+});
+
+test('DCR PUT rejects a mismatched client_id and ignores a supplied client_secret', async (t) => {
+  const s = await setup();
+  t.after(() => s.server.close());
+  const createdRaw = await regPost(s, { redirect_uris: [CB] });
+  const created = createdRaw.json();
+  const put = (body: unknown) => s.server.inject({
+    method: 'PUT', url: created.registration_client_uri,
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${created.registration_access_token}` },
+    payload: JSON.stringify(body),
+  });
+  const mismatch = await put({ redirect_uris: [CB], client_id: 'someone-else' });
+  assert.equal(mismatch.statusCode, 400);
+  assert.equal(mismatch.json().error, 'invalid_client_metadata');
+  const original = await s.store.getClient(created.client_id);
+  assert.ok(original?.clientSecretHash);
+  const injected = await put({ redirect_uris: [CB], client_secret: 'injected-secret-value', client_id: created.client_id });
+  assert.equal(injected.statusCode, 200);
+  const after = await s.store.getClient(created.client_id);
+  assert.equal(after?.clientSecretHash, original.clientSecretHash);
+  assert.equal(await verifyClientSecret('injected-secret-value', after!.clientSecretHash!), false);
 });
