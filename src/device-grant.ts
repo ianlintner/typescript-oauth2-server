@@ -216,15 +216,6 @@ type LogoutRegistration = Pick<ClientRecord,
   'postLogoutRedirectUris' | 'backchannelLogoutUri' | 'backchannelLogoutSessionRequired' |
   'frontchannelLogoutUri' | 'frontchannelLogoutSessionRequired'>;
 
-const LOGOUT_URI_KEYS = {
-  backchannel_logout_uri: 'backchannelLogoutUri',
-  frontchannel_logout_uri: 'frontchannelLogoutUri',
-} as const;
-const LOGOUT_FLAG_KEYS = {
-  backchannel_logout_session_required: 'backchannelLogoutSessionRequired',
-  frontchannel_logout_session_required: 'frontchannelLogoutSessionRequired',
-} as const;
-
 /**
  * OIDC Registration 1.0 §2 / RFC 9701 §6. A value must be a currently
  * configured issuer signing alg; `none`, `HS*` and unknown values are refused
@@ -278,31 +269,54 @@ function normalizeLogoutRegistration(meta: Record<string, unknown>, { allowNullF
       record.postLogoutRedirectUris = [...(value as string[])];
     }
   }
-  for (const [wireKey, prop] of Object.entries(LOGOUT_URI_KEYS)) {
-    if (meta[wireKey] === undefined) continue;
-    const value = meta[wireKey];
-    if (value === null) {
-      wire[wireKey] = undefined;
-      record[prop] = undefined;
+  const backchannelUri = meta.backchannel_logout_uri;
+  if (backchannelUri !== undefined) {
+    if (backchannelUri === null) {
+      wire.backchannel_logout_uri = undefined;
+      record.backchannelLogoutUri = undefined;
     } else {
-      if (typeof value !== 'string') throw new OAuthError('invalid_client_metadata', `${wireKey} must be an absolute URI or null`);
-      const reason = logoutUriError(value);
-      if (reason) throw new OAuthError('invalid_client_metadata', `${wireKey}: ${reason}`);
-      wire[wireKey] = value;
-      record[prop] = value;
+      if (typeof backchannelUri !== 'string') throw new OAuthError('invalid_client_metadata', 'backchannel_logout_uri must be an absolute URI or null');
+      const reason = logoutUriError(backchannelUri);
+      if (reason) throw new OAuthError('invalid_client_metadata', `backchannel_logout_uri: ${reason}`);
+      wire.backchannel_logout_uri = backchannelUri;
+      record.backchannelLogoutUri = backchannelUri;
     }
   }
-  for (const [wireKey, prop] of Object.entries(LOGOUT_FLAG_KEYS)) {
-    if (meta[wireKey] === undefined) continue;
-    const value = meta[wireKey];
-    if (value === null && allowNullFlags) {
-      wire[wireKey] = undefined;
-      record[prop] = undefined;
-    } else if (typeof value !== 'boolean') {
-      throw new OAuthError('invalid_client_metadata', `${wireKey} must be a boolean`);
+  const frontchannelUri = meta.frontchannel_logout_uri;
+  if (frontchannelUri !== undefined) {
+    if (frontchannelUri === null) {
+      wire.frontchannel_logout_uri = undefined;
+      record.frontchannelLogoutUri = undefined;
     } else {
-      wire[wireKey] = value;
-      record[prop] = value;
+      if (typeof frontchannelUri !== 'string') throw new OAuthError('invalid_client_metadata', 'frontchannel_logout_uri must be an absolute URI or null');
+      const reason = logoutUriError(frontchannelUri);
+      if (reason) throw new OAuthError('invalid_client_metadata', `frontchannel_logout_uri: ${reason}`);
+      wire.frontchannel_logout_uri = frontchannelUri;
+      record.frontchannelLogoutUri = frontchannelUri;
+    }
+  }
+  const backchannelFlag = meta.backchannel_logout_session_required;
+  if (backchannelFlag !== undefined) {
+    if (backchannelFlag === null && allowNullFlags) {
+      wire.backchannel_logout_session_required = undefined;
+      record.backchannelLogoutSessionRequired = undefined;
+    } else if (typeof backchannelFlag !== 'boolean') {
+      throw new OAuthError('invalid_client_metadata', 'backchannel_logout_session_required must be a boolean');
+    } else {
+      wire.backchannel_logout_session_required = backchannelFlag;
+      record.backchannelLogoutSessionRequired = backchannelFlag;
+    }
+  }
+  const frontchannelFlag = meta.frontchannel_logout_session_required;
+  if (frontchannelFlag !== undefined) {
+    if (frontchannelFlag === null && allowNullFlags) {
+      wire.frontchannel_logout_session_required = undefined;
+      record.frontchannelLogoutSessionRequired = undefined;
+    } else if (typeof frontchannelFlag !== 'boolean') {
+      throw new OAuthError('invalid_client_metadata', 'frontchannel_logout_session_required must be a boolean');
+    } else {
+      wire.frontchannel_logout_session_required = frontchannelFlag;
+      record.frontchannelLogoutSessionRequired = frontchannelFlag;
     }
   }
   return { wire, record };
@@ -714,12 +728,17 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       scope,
     };
     if (typeof meta.client_name === 'string') metadata.client_name = meta.client_name;
-    for (const key of ['client_uri', 'logo_uri', 'tos_uri', 'policy_uri', 'jwks_uri', 'contacts']) {
-      if (meta[key] !== undefined && meta[key] !== null) metadata[key] = meta[key];
-    }
-    for (const [wireKey, value] of Object.entries(logout.wire)) {
-      if (value !== undefined) metadata[wireKey] = value;
-    }
+    if (meta.client_uri !== undefined && meta.client_uri !== null) metadata.client_uri = meta.client_uri;
+    if (meta.logo_uri !== undefined && meta.logo_uri !== null) metadata.logo_uri = meta.logo_uri;
+    if (meta.tos_uri !== undefined && meta.tos_uri !== null) metadata.tos_uri = meta.tos_uri;
+    if (meta.policy_uri !== undefined && meta.policy_uri !== null) metadata.policy_uri = meta.policy_uri;
+    if (meta.jwks_uri !== undefined && meta.jwks_uri !== null) metadata.jwks_uri = meta.jwks_uri;
+    if (meta.contacts !== undefined && meta.contacts !== null) metadata.contacts = meta.contacts;
+    if (logout.record.postLogoutRedirectUris !== undefined) metadata.post_logout_redirect_uris = logout.record.postLogoutRedirectUris;
+    if (logout.record.backchannelLogoutUri !== undefined) metadata.backchannel_logout_uri = logout.record.backchannelLogoutUri;
+    if (logout.record.backchannelLogoutSessionRequired !== undefined) metadata.backchannel_logout_session_required = logout.record.backchannelLogoutSessionRequired;
+    if (logout.record.frontchannelLogoutUri !== undefined) metadata.frontchannel_logout_uri = logout.record.frontchannelLogoutUri;
+    if (logout.record.frontchannelLogoutSessionRequired !== undefined) metadata.frontchannel_logout_session_required = logout.record.frontchannelLogoutSessionRequired;
     if (idTokenAlg !== undefined && idTokenAlg !== null) metadata.id_token_signed_response_alg = idTokenAlg;
     if (introspectionAlg !== undefined && introspectionAlg !== null) metadata.introspection_signed_response_alg = introspectionAlg;
     if (newJwks) metadata.jwks = newJwks;
@@ -739,12 +758,10 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     record.backchannelLogoutSessionRequired = logout.record.backchannelLogoutSessionRequired;
     record.frontchannelLogoutUri = logout.record.frontchannelLogoutUri;
     record.frontchannelLogoutSessionRequired = logout.record.frontchannelLogoutSessionRequired;
-    for (const prop of ['idTokenSignedResponseAlg', 'introspectionSignedResponseAlg'] as const) {
-      delete record[prop];
-    }
-    for (const [prop, alg] of [['idTokenSignedResponseAlg', idTokenAlg], ['introspectionSignedResponseAlg', introspectionAlg]] as const) {
-      if (alg !== undefined && alg !== null) record[prop] = alg;
-    }
+    delete record.idTokenSignedResponseAlg;
+    delete record.introspectionSignedResponseAlg;
+    if (idTokenAlg !== undefined && idTokenAlg !== null) record.idTokenSignedResponseAlg = idTokenAlg;
+    if (introspectionAlg !== undefined && introspectionAlg !== null) record.introspectionSignedResponseAlg = introspectionAlg;
     await deps.store.saveClient(record);
     return clientConfigHandler(req, reply);
   });
