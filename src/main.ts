@@ -11,12 +11,12 @@ import { MongoStore } from './mongo-store.js';
 import { Metrics } from './metrics.js';
 import { startSweeper, type Sweeper } from './sweep.js';
 import type { Store } from './ports.js';
-import type { ConsentHook, OAuthDeps } from './oauth.js';
+import { createConsentDecider, type AuthorizationDetailsPolicy, type ConsentHook, type OAuthDeps } from './oauth.js';
 import { assertSafeForConformance, conformanceModeFromEnv, sharedConformanceStore } from './sut/mode.js';
 import { buildConformanceControls } from './sut/capabilities.js';
 import { applySeed, assertSeedClientAlgs, loadSeed } from './sut/seed.js';
 import { buildConformanceSigningPlan, generateConformanceKeyMaterial, rsaKeyBitsFromEnv } from './conformance/signing.js';
-import { createTestRegistry, LOGIN_PATH, makeConsent, makeTestAcr, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, makeTestSessionId, registerTestLoginRoutes, rememberLoginRequest } from './sut/routes.js';
+import { createTestRegistry, LOGIN_PATH, makeTestAcr, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, makeTestSessionId, registerTestLoginRoutes, rememberLoginRequest } from './sut/routes.js';
 import { createBackchannelLogoutHandler } from './backchannel-logout.js';
 import { setNetGuard } from './net-guard.js';
 import { InMemorySessionParticipation } from './session.js';
@@ -68,6 +68,7 @@ export async function startServer(env: Record<string, string | undefined>): Prom
   const instances = env.OAUTH2_CONFORMANCE_INSTANCES?.split(',').map((s) => s.trim()).filter(Boolean);
   let registry: ReturnType<typeof createTestRegistry> | undefined;
   let consent: ConsentHook | undefined;
+  let authorizationDetailsPolicy: AuthorizationDetailsPolicy | undefined;
   let conformance: ConformanceReadiness | undefined;
   // Never registered outside conformance: the wildcard discovery route then
   // holds an empty lookup map and answers 404 for every path.
@@ -90,7 +91,18 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     await applySeed(seed, store, deriveClientHmacKey(config.sessionSecret), { idempotent: sharedStore });
     registry = createTestRegistry(seed.users, systemClock);
     protectedResources = seed.protectedResources;
-    consent = makeConsent(seed.users, seed.clients);
+    const d = createConsentDecider();
+    for (const u of seed.users) for (const c of u.autoApproveClients) {
+      const scopes = seed.clients.find((x) => x.clientId === c)?.scopes;
+      if (scopes) d.approve(u.username, c, scopes);
+    }
+    consent = d.consent;
+    // Conformance only (B-D4): approve allowlisted `openid` details for seeded clients; production is fail-closed.
+    const openidOnly = (x: readonly unknown[]) => x.length > 0 && x.every((z) => (z as { type?: unknown }).type === 'openid');
+    authorizationDetailsPolicy = {
+      authorize: (s, c, x) => openidOnly(x) && seed.users.some((u) => u.username === s && u.autoApproveClients.includes(c)),
+      clientCredentials: (c, x) => openidOnly(x) && seed.clients.some((y) => y.clientId === c && y.grantTypes.includes('client_credentials')),
+    };
     // Only the guarded conformance bootstrap publishes this detail. It carries
     // counts and key ids, never secrets, and disappears entirely outside mode.
     // The ids come from the signer's published JWKS: what the keyring can
@@ -112,9 +124,8 @@ export async function startServer(env: Record<string, string | undefined>): Prom
 
   // Conformance mode is the only bootstrap that enables dynamic registration and
   // a test login: let a self-registered client finish authorize -> code -> token.
-  // Carried on the deps object as-is (see buildServer's registerOAuthRoutes call);
-  // `Deps` does not declare it, so widen the variable type instead of the literal.
-  const serverDeps: Deps & Pick<OAuthDeps, 'autoApproveRegisteredClients'> = {
+  // Carried on deps as-is (buildServer forwards it); `Deps` does not declare it, so widen the type.
+  const serverDeps: Deps & Pick<OAuthDeps, 'autoApproveRegisteredClients' | 'authorizationDetailsPolicy'> = {
     autoApproveRegisteredClients: registry !== undefined,
     store,
     signer,
@@ -149,6 +160,7 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     loginPath: registry ? LOGIN_PATH : undefined,
     rememberLoginRequest: registry ? rememberLoginRequest : undefined,
     consent,
+    authorizationDetailsPolicy,
     authTime: registry ? makeTestAuthTime(registry) : undefined,
     acr: registry ? makeTestAcr(registry) : undefined,
     userClaims: registry ? (sub) => registry!.claimsFor(sub) : undefined,

@@ -42,6 +42,11 @@ export function parseAuthorizationDetails(raw: string | undefined, allowedTypes:
       throw new OAuthError('invalid_authorization_details', "authorization_details 'identifier' must be a string");
     }
   }
+  // The raw input can be compact JSON whose re-serialized form (what gets signed into the
+  // JWT claim) is far larger, e.g. 1e20 -> 100000000000000000000. Bound the serialized claim.
+  if (Buffer.byteLength(JSON.stringify(parsed), 'utf8') > RAR_MAX_BYTES) {
+    throw new OAuthError('invalid_authorization_details', 'authorization_details is too large');
+  }
   return parsed;
 }
 

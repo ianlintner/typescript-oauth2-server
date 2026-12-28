@@ -56,6 +56,13 @@ export interface ConsentRequest {
 }
 export type ConsentHook = (subject: string, clientId: string, request: ConsentRequest) => boolean;
 
+/** RFC 9396 §6: an allowlisted authorization_details type is not approval of its values. */
+export interface AuthorizationDetailsPolicy {
+  authorize?: ((subject: string, clientId: string, details: readonly unknown[]) => boolean) | undefined;
+  clientCredentials?: ((clientId: string, details: readonly unknown[]) => boolean) | undefined;
+  device?: ((subject: string, clientId: string, details: readonly unknown[]) => boolean) | undefined;
+}
+
 /** Canonical key for authorization_details (independent of JSON spelling). */
 export function authorizationDetailsKey(details: readonly unknown[] | undefined): string | undefined {
   if (details === undefined) return undefined;
@@ -70,13 +77,8 @@ export function authorizationDetailsKey(details: readonly unknown[] | undefined)
   return JSON.stringify(canonical(details));
 }
 
-/**
- * Embedder/test helper: records approved scope sets per (subject, client) and
- * answers authorization requests from them. A request is approved only when
- * every requested scope is in the recorded set and, when the request carries
- * authorization_details, the approved details key matches; `prompt=consent`
- * ignores the recorded decision so the caller can obtain and record a fresh one.
- */
+/** Embedder/test helper: records approved scope sets per (subject, client) and answers authorization
+ * requests from them (authorization_details needs a matching approved details key). */
 export function createConsentDecider(initial: Record<string, string[]> = {}) {
   const decisions = new Map<string, Set<string>>();
   const approvedDetails = new Map<string, string>();
@@ -101,16 +103,15 @@ export function createConsentDecider(initial: Record<string, string[]> = {}) {
     decisionsFor(subject: string, clientId: string): string[] {
       return [...(decisions.get(keyFor(subject, clientId)) ?? [])];
     },
+    approvedAuthorizationDetails: (subject: string, clientId: string): unknown[] | undefined => {
+      const key = approvedDetails.get(keyFor(subject, clientId));
+      return key === undefined ? undefined : JSON.parse(key) as unknown[];
+    },
     consent: decide,
   };
 }
 
-/**
- * Test helper that approves every requested scope for a fixed subject. Does
- * not cache decisions: each request is independently approved, including ones
- * with `prompt=consent`. Never use in production — it is for test servers that
- * deliberately focus on other protocol behaviour.
- */
+/** Test helper that approves every requested scope for a fixed subject (never for production). */
 export function consentAll(subject: string | null): ConsentHook {
   return (s) => subject !== null && s === subject;
 }
@@ -147,6 +148,8 @@ export interface OAuthDeps {
   hmacKey?: Buffer | undefined;
   /** RFC 9396 authorization_details types accepted globally; a client-level list overrides this. */
   authorizationDetailsTypesSupported?: string[] | undefined;
+  /** RFC 9396 §6: explicit per-site approval of parsed authorization_details values. Fails closed when absent. */
+  authorizationDetailsPolicy?: AuthorizationDetailsPolicy | undefined;
   /** RFC 9101: require a signed request object on every authorize request. */
   requireSignedRequestObject?: boolean | undefined;
   /**
@@ -922,18 +925,11 @@ export function registerOAuthRoutes(
       // unsigned (alg=none) or otherwise malformed JAR must always yield
       // invalid_request_object, never be preempted by an outer redirect_uri check.
       const claims = await verifyJar(requestObject, client, `${deps.issuer}/oauth/authorize`, deps.clock.now());
-      // mergeJarParams rejects a duplicate or mismatched outer redirect_uri with
-      // invalid_request_object (exact equality; loopback exception only for registration).
+      // mergeJarParams owns every JAR redirect_uri check (missing/duplicate/mismatched
+      // outer values, registration match) and reports them as invalid_request_object.
       params = mergeJarParams(params, claims, client);
-      const effectiveRedirect = single(params, 'redirect_uri');
-      // Missing effective redirect_uri is a malformed authorization request
-      // ('invalid_request'); a present but unregistered/mismatched JAR redirect
-      // is a request-object failure ('invalid_request_object').
-      if (!effectiveRedirect) throw new OAuthError('invalid_request', 'redirect_uri is required');
-      if (!redirectUriMatches(client.redirectUris, effectiveRedirect)) {
-        throw new OAuthError('invalid_request_object', 'JAR redirect_uri is not registered for this client');
-      }
-      effectiveRedirectUri = effectiveRedirect;
+      effectiveRedirectUri = single(params, 'redirect_uri');
+      if (!effectiveRedirectUri) throw new OAuthError('invalid_request', 'redirect_uri is required');
     } else if (requiredSigned) {
       throw new OAuthError('invalid_request', 'request object is required for this client');
     } else if (redirectUri !== undefined && !redirectUriMatches(client.redirectUris, redirectUri)) {
@@ -942,7 +938,7 @@ export function registerOAuthRoutes(
       }
       throw new OAuthError('invalid_request', 'unknown client or unregistered redirect_uri');
     }
-    if (!effectiveRedirectUri) throw new OAuthError('invalid_request', 'redirect_uri is required');
+    if (effectiveRedirectUri === undefined) throw new OAuthError('invalid_request', 'redirect_uri is required');
 
     // Resolve response_mode from the effective parameters: JAR/PAR values have
     // already replaced the query at this point, so their claim wins. An invalid
@@ -995,7 +991,9 @@ export function registerOAuthRoutes(
     const acrValues = (single(params, 'acr_values') ?? '').split(/\s+/).filter(Boolean);
     if (prompt.includes('none') && prompt.length > 1) return fail('invalid_request');
     const maxAgeRaw = single(params, 'max_age');
-    if (maxAgeRaw !== undefined && !/^\d+$/.test(maxAgeRaw)) return fail('invalid_request');
+    // RFC 9101 §4 / OIDC Core 3.1.2.1: max_age is a non-negative integer number
+    // of seconds; a value beyond the safe-integer range would lose precision.
+    if (maxAgeRaw !== undefined && (!/^\d+$/.test(maxAgeRaw) || !Number.isSafeInteger(Number(maxAgeRaw)))) return fail('invalid_request');
     const maxAge = maxAgeRaw === undefined ? null : Number(maxAgeRaw);
     // A post-login replay carries a marker (not the numeric max_age) when the
     // original request asked for max_age. OIDC Core 2 still requires auth_time
@@ -1036,14 +1034,21 @@ export function registerOAuthRoutes(
       scope: requested, prompt, fresh: prompt.includes('consent'),
       ...(authorizationDetails !== undefined ? { authorizationDetails } : {}),
     };
+    // RFC 9396 §6: an allowlisted details type is not approval of its values; the policy hook
+    // must approve them explicitly, and a missing or false hook fails closed.
+    if (authorizationDetails !== undefined && !deps.authorizationDetailsPolicy?.authorize?.(subject, client.clientId, authorizationDetails)) {
+      return fail(prompt.includes('none') ? 'consent_required' : 'access_denied');
+    }
     // Conformance mode only, and only for a client that registered itself through
     // RFC 7591: approved for the scopes it registered (the authorize endpoint has
     // already validated `requested` against `client.scopes`). Without this a
     // dynamically registered client could never obtain a code, so registration
     // would be management-only. `prompt=consent` still demands a fresh decision,
-    // seeded clients are never covered (they carry no `registration`), and the
-    // operator/subject hook is always consulted first.
+    // seeded clients are never covered (they carry no `registration`), requests
+    // carrying approval-gated authorization_details are excluded (RFC 9396 §6),
+    // and the operator/subject hook is always consulted first.
     const registeredApproved = deps.autoApproveRegisteredClients === true && !consentRequest.fresh
+      && authorizationDetails === undefined
       && client.registration !== undefined && client.registration !== null;
     if (!deps.consent(subject, client.clientId, consentRequest) && !registeredApproved) {
       if (prompt.includes('none')) return fail('consent_required');
@@ -1248,6 +1253,11 @@ export function registerOAuthRoutes(
 
       const authorizationDetails = parseAuthorizationDetails(single(form, 'authorization_details'),
         client.authorizationDetailsTypesSupported ?? deps.authorizationDetailsTypesSupported ?? []);
+      // RFC 9396 §6: client authentication does not grant the requested details; a
+      // policy decision is required and absent/false fails closed.
+      if (authorizationDetails !== undefined && !deps.authorizationDetailsPolicy?.clientCredentials?.(client.clientId, authorizationDetails)) {
+        throw new OAuthError('invalid_authorization_details', 'authorization_details are not authorized for this client');
+      }
       const iat = deps.clock.now();
       const atJti = deps.random.token(16);
       const accessToken = await signAccessToken(deps, client, { subject: client.clientId, iat, jti: atJti, scope, jkt, resources, x5t, authorizationDetails });
