@@ -993,7 +993,16 @@ export function registerOAuthRoutes(
       return fail('access_denied');
     }
     const consentRequest = { scope: requested, prompt, fresh: prompt.includes('consent') };
-    if (!deps.consent(subject, client.clientId, consentRequest)) {
+    // Conformance mode only (loginPath is never set in normal operation): a
+    // self-registered RFC 7591 client is approved for the scopes it registered,
+    // which the authorize endpoint has already validated against the client
+    // record. Without this a dynamically registered client could never obtain a
+    // code and registration would be management-only. prompt=consent still
+    // demands a fresh operator decision; the operator hook is always consulted.
+    const registeredApproved = deps.loginPath !== undefined && !consentRequest.fresh
+      && client.registration !== undefined && client.registration !== null
+      && requested.every((s) => client.scopes.includes(s));
+    if (!deps.consent(subject, client.clientId, consentRequest) && !registeredApproved) {
       if (prompt.includes('none')) return fail('consent_required');
       return fail('access_denied');
     }

@@ -144,8 +144,7 @@ test('conformance mode seeds, then drives login, auto-approval and the OAuth red
     const badScope = await fetch(authorizeUrl(base, 'client-public', { scope: 'admin' }), { redirect: 'manual', headers: { cookie } });
     assert.equal(new URL(badScope.headers.get('location') ?? '').searchParams.get('error'), 'invalid_scope');
 
-    // Consent is not auto-granted for clients outside auto_approve_clients (client-a has a secret
-    // but is not auto-approved here for loopback-less variants): client-localhost is unlisted.
+    // Consent is not auto-granted outside auto_approve_clients: client-localhost is unlisted.
     const noConsent = await fetch(
       authorizeUrl(base, 'client-localhost', { redirect_uri: 'http://localhost/cb' }),
       { redirect: 'manual', headers: { cookie } },
@@ -207,8 +206,7 @@ test('conformance login replays the authorize request that triggered it', async 
     const first = await fetch(authorize, { redirect: 'manual' });
     assert.equal(first.status, 302);
     assert.equal(first.headers.get('location'), '/auth/login');
-    // The login step must remember the request so the runner can replay it;
-    // a cookie is the only channel the contract helper passes back to POST.
+    // The login step remembers the request so the runner can replay it via the return cookie.
     const returnCookie = (first.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
     assert.match(returnCookie, /^oauth2_test_return_to=.+/);
 
@@ -237,8 +235,7 @@ test('conformance login replays the authorize request that triggered it', async 
 test('a max_age-triggered login replay still puts auth_time in the id_token', async () => {
   const env = { ...(await baseEnv()), OAUTH2_CONFORMANCE_MODE: '1', OAUTH2_CONFORMANCE_SEED: SEED_PATH };
   await withServer(env, async (base) => {
-    // No session: max_age=0 sends the browser to test login. OIDC Core 2/3.1.2.1
-    // requires auth_time on the ID token when max_age was requested.
+    // No session: max_age=0 sends the browser to test login (OIDC Core requires auth_time).
     const first = await fetch(authorizeUrl(base, 'client-a', { max_age: '0', state: 'replay-max-age' }), { redirect: 'manual' });
     assert.equal(first.status, 302);
     assert.equal(first.headers.get('location'), '/auth/login');
@@ -255,8 +252,7 @@ test('a max_age-triggered login replay still puts auth_time in the id_token', as
     const replay = ok.headers.get('location') ?? '';
     const replayParams = new URL(replay, base).searchParams;
     assert.match(replay, /^\/oauth\/authorize\?/);
-    // The numeric max_age must not be replayed: a fresh session is already
-    // valid, and a 0 value would re-trigger the stale check on clock drift.
+    // The numeric max_age must not be replayed: a fresh session is already valid.
     assert.equal(replayParams.get('max_age'), null);
     assert.equal(replayParams.get('state'), 'replay-max-age');
     const sessionCookie = (ok.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
@@ -340,10 +336,7 @@ async function failedTokenStatuses(base: string, attempts: number): Promise<numb
   for (let i = 0; i < attempts; i++) {
     const res = await fetch(`${base}/oauth/token`, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/x-www-form-urlencoded',
-        authorization: `Basic ${Buffer.from('client-cc:wrong').toString('base64')}`,
-      },
+      headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: `Basic ${Buffer.from('client-cc:wrong').toString('base64')}` },
       body: 'grant_type=client_credentials',
     });
     statuses.push(res.status);
@@ -358,10 +351,7 @@ test('conformance mode does not throttle repeated failures; normal mode does', a
     // A correct secret is still honoured after the failures.
     const ok = await fetch(`${base}/oauth/token`, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/x-www-form-urlencoded',
-        authorization: `Basic ${Buffer.from('client-cc:test-only-cc-secret').toString('base64')}`,
-      },
+      headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: `Basic ${Buffer.from('client-cc:test-only-cc-secret').toString('base64')}` },
       body: 'grant_type=client_credentials',
     });
     assert.equal(ok.status, 200);
@@ -400,36 +390,51 @@ test('startup aborts for unsafe configuration in conformance mode', async () => 
 
 test('conformance startup enables DCR lifecycle and advertises no required PAR; normal startup stays fail-closed', async () => {
   const conformance = { ...(await baseEnv()), OAUTH2_CONFORMANCE_MODE: '1', OAUTH2_CONFORMANCE_SEED: SEED_PATH };
+  const post = (base: string, body: unknown) => fetch(`${base}/connect/register`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
   await withServer(conformance, async (base) => {
     const discovery = await (await fetch(`${base}/.well-known/oauth-authorization-server`)).json() as Record<string, unknown>;
     assert.equal(discovery.require_pushed_authorization_requests, false);
-    const created = await fetch(`${base}/connect/register`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ redirect_uris: ['https://client.example/cb'] }),
-    });
+    const created = await post(base, { redirect_uris: ['https://client.example/cb'] });
     assert.equal(created.status, 201);
     const reg = await created.json() as { client_id: string; registration_access_token: string; registration_client_uri: string };
     assert.ok(reg.registration_access_token);
     const uri = new URL(reg.registration_client_uri);
     const regPath = uri.pathname + uri.search;
     const headers = { authorization: `Bearer ${reg.registration_access_token}` };
-    const read = await fetch(`${base}${regPath}`, { headers });
-    assert.equal(read.status, 200);
+    assert.equal((await fetch(`${base}${regPath}`, { headers })).status, 200);
     const put = await fetch(`${base}${regPath}`, {
       method: 'PUT', headers: { ...headers, 'content-type': 'application/json' },
       body: JSON.stringify({ redirect_uris: ['https://client.example/cb'], client_name: 'updated' }),
     });
     assert.equal(put.status, 200);
     assert.equal((await put.json() as { client_name: string }).client_name, 'updated');
-    const del = await fetch(`${base}${regPath}`, { method: 'DELETE', headers });
-    assert.equal(del.status, 204);
+    assert.equal((await fetch(`${base}${regPath}`, { method: 'DELETE', headers })).status, 204);
   });
   await withServer(await baseEnv(), async (base) => {
-    const denied = await fetch(`${base}/connect/register`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ redirect_uris: ['https://client.example/cb'] }),
-    });
+    const denied = await post(base, { redirect_uris: ['https://client.example/cb'] });
     assert.equal(denied.status, 403);
     assert.equal((await denied.json() as { error: string }).error, 'access_denied');
+  });
+});
+
+test('conformance mode: a dynamically registered client can complete authorize -> code -> token', async () => {
+  const env = { ...(await baseEnv()), OAUTH2_CONFORMANCE_MODE: '1', OAUTH2_CONFORMANCE_SEED: SEED_PATH };
+  await withServer(env, async (base) => {
+    const reg = await (await fetch(`${base}/connect/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: ['https://client.example/callback'], client_name: 'dcr-flow' }),
+    })).json() as { client_id: string; client_secret?: string };
+    const cookie = ((await login(base, 'alice', 'test-only-password')).headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+    const authorize = await fetch(authorizeUrl(base, reg.client_id), { redirect: 'manual', headers: { cookie } });
+    const code = new URL(authorize.headers.get('location') ?? '').searchParams.get('code') ?? '';
+    assert.ok(code.length >= 32, 'registered client must obtain an authorization code');
+    const basic = `Basic ${Buffer.from(`${reg.client_id}:${reg.client_secret ?? ''}`).toString('base64')}`;
+    const tok = await fetch(`${base}/oauth/token`, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basic },
+      body: new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: 'https://client.example/callback', code_verifier: 'v'.repeat(43) }).toString(),
+    });
+    assert.equal(tok.status, 200, JSON.stringify(await tok.clone().json()));
   });
 });

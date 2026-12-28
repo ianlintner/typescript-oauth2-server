@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { SignJWT, exportJWK, exportPKCS8, generateKeyPair, type CryptoKey, type JWK } from 'jose';
 import { hashClientSecret } from '../src/client-auth.js';
@@ -316,7 +316,16 @@ test('PAR JWT audience isolation: issuer, token and PAR audiences are accepted a
     iss: 'par-pk', sub: 'par-pk', aud, jti: randomUUID(), iat: T0, exp: T0 + 60,
   }).setProtectedHeader({ alg: 'ES256', kid: 'par-key' }).sign(es.privateKey)));
   for (const aud of [ISSUER, TOKEN_URL, `${ISSUER}/oauth/par`]) {
-    assert.equal((await par(aud)).statusCode, 201, `PAR aud ${aud}`);
+    const r = await par(aud);
+    assert.equal(r.statusCode, 201, `PAR aud ${aud}`);
+    if (aud === `${ISSUER}/oauth/par`) {
+      // Authentication credentials (the JWT assertion pair) are not persisted with the push.
+      const hash = createHash('sha256').update(r.json().request_uri as string).digest('hex');
+      const stored = await c.store.getPar(hash, T0);
+      assert.ok(stored);
+      assert.equal(stored.params.client_assertion, undefined);
+      assert.equal(stored.params.client_assertion_type, undefined);
+    }
   }
   const wrong = await par('https://wrong.example');
   assert.equal(wrong.statusCode, 401);

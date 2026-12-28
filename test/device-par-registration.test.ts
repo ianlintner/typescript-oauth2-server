@@ -914,6 +914,9 @@ async function assertClearedEverywhere(s: Awaited<ReturnType<typeof setup>>, id:
   for (const [wire, prop] of LOGOUT_WIRE_KEYS) {
     assert.equal(read.json()[wire], undefined, `GET ${wire}`);
     assert.equal(stored[prop], undefined, `store ${prop}`);
+    // Cleared must be ABSENT (deleted), not an own property holding undefined: a document
+    // store (Mongo) would persist an explicit undefined as BSON null.
+    assert.equal(Object.hasOwn(stored, prop), false, `store has no own ${prop}`);
   }
   assert.equal(read.json().client_name, undefined, 'GET client_name');
   assert.equal(read.json().client_uri, undefined, 'GET client_uri');
@@ -978,4 +981,33 @@ test('DCR PUT rejects a mismatched client_id and ignores a supplied client_secre
   const after = await s.store.getClient(created.client_id);
   assert.equal(after?.clientSecretHash, original.clientSecretHash);
   assert.equal(await verifyClientSecret('injected-secret-value', after!.clientSecretHash!), false);
+});
+
+test('DCR validates optional URL/contacts metadata and rejects jwks_uri beside inline jwks', async (t) => {
+  const s = await setup();
+  t.after(() => s.server.close());
+  for (const bad of [{ client_uri: 'not-a-url' }, { logo_uri: 'ftp://x/y' }, { tos_uri: 'https://a.example/#frag' }, { contacts: 'a@b' }]) {
+    const res = await regPost(s, { redirect_uris: [CB], ...bad });
+    assert.equal(res.statusCode, 400, JSON.stringify(bad));
+    assert.equal(res.json().error, 'invalid_client_metadata', JSON.stringify(bad));
+  }
+  const created = (await regPost(s, { redirect_uris: [CB], client_uri: 'https://app.example', contacts: ['a@b.example'] })).json();
+  const put = (body: unknown) => s.server.inject({
+    method: 'PUT', url: created.registration_client_uri,
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${created.registration_access_token}` },
+    payload: JSON.stringify(body),
+  });
+  assert.equal((await put({ redirect_uris: [CB], client_uri: 'javascript:alert(1)' })).statusCode, 400);
+  assert.equal((await put({ redirect_uris: [CB], token_endpoint_auth_method: 'private_key_jwt', jwks_uri: 'https://ks.example/jwks' })).statusCode, 400);
+});
+
+test('PAR never persists client authentication credentials with the pushed request', async (t) => {
+  const s = await setup();
+  t.after(() => s.server.close());
+  const pushed = await pushPar(s, { response_type: 'code', redirect_uri: CB, code_challenge: CHALLENGE, code_challenge_method: 'S256' });
+  assert.equal(pushed.statusCode, 201, JSON.stringify(pushed.json()));
+  const stored = await s.store.getPar(sha256(pushed.json().request_uri), 1_000_000);
+  assert.ok(stored);
+  assert.equal(stored.params.client_secret, undefined);
+  assert.equal(stored.params.client_id, undefined);
 });
