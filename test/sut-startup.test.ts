@@ -433,3 +433,38 @@ test('conformance mode: a dynamically registered client can complete authorize -
     assert.ok(body.access_token, 'token endpoint returns an access token');
   });
 });
+
+test('conformance startup advertises RAR openid support and validates client_credentials details', async () => {
+  const conformance = { ...(await baseEnv()), OAUTH2_CONFORMANCE_MODE: '1', OAUTH2_CONFORMANCE_SEED: SEED_PATH };
+  const basic = `Basic ${Buffer.from('client-cc:test-only-cc-secret').toString('base64')}`;
+  await withServer(conformance, async (base) => {
+    for (const path of ['/.well-known/oauth-authorization-server', '/.well-known/openid-configuration']) {
+      const discovery = await (await fetch(`${base}${path}`)).json() as Record<string, unknown>;
+      assert.deepEqual(discovery.authorization_details_types_supported, ['openid']);
+      assert.equal(discovery.require_pushed_authorization_requests, false);
+    }
+    const token = async (details: string) => fetch(`${base}/oauth/token`, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basic },
+      body: new URLSearchParams({ grant_type: 'client_credentials', authorization_details: details }).toString(),
+    });
+    const ok = await token(JSON.stringify([{ type: 'openid', actions: ['read'] }]));
+    const okBody = await ok.text();
+    assert.equal(ok.status, 200, okBody);
+    const body = JSON.parse(okBody) as { access_token: string; authorization_details: unknown[] };
+    assert.deepEqual(body.authorization_details, [{ type: 'openid', actions: ['read'] }]);
+    const intro = await fetch(`${base}/oauth/introspect`, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basic },
+      body: new URLSearchParams({ token: body.access_token }).toString(),
+    });
+    assert.equal(intro.status, 200);
+    assert.deepEqual((await intro.json() as { authorization_details: unknown[] }).authorization_details,
+      [{ type: 'openid', actions: ['read'] }]);
+    const bad = await token(JSON.stringify([{ type: 'unknown' }]));
+    assert.equal(bad.status, 400);
+    assert.equal((await bad.json() as { error: string }).error, 'invalid_authorization_details');
+  });
+  await withServer(await baseEnv(), async (base) => {
+    const discovery = await (await fetch(`${base}/.well-known/oauth-authorization-server`)).json() as Record<string, unknown>;
+    assert.deepEqual(discovery.authorization_details_types_supported, []);
+  });
+});
