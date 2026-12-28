@@ -51,31 +51,57 @@ export interface ConsentRequest {
   scope: string[];
   prompt: string[];
   fresh: boolean;
+  /** RFC 9396 §5-§6: parsed authorization_details; a recognised type is not approval. */
+  authorizationDetails?: unknown[] | undefined;
 }
 export type ConsentHook = (subject: string, clientId: string, request: ConsentRequest) => boolean;
+
+/** Canonical key for authorization_details (independent of JSON spelling). */
+export function authorizationDetailsKey(details: readonly unknown[] | undefined): string | undefined {
+  if (details === undefined) return undefined;
+  const canonical = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(canonical);
+    if (value !== null && typeof value === 'object') {
+      return Object.fromEntries(Object.keys(value as Record<string, unknown>).sort()
+        .map((k) => [k, canonical((value as Record<string, unknown>)[k])]));
+    }
+    return value;
+  };
+  return JSON.stringify(canonical(details));
+}
 
 /**
  * Embedder/test helper: records approved scope sets per (subject, client) and
  * answers authorization requests from them. A request is approved only when
- * every requested scope is in the recorded set; `prompt=consent` ignores the
- * recorded decision so the caller can obtain and record a fresh one.
+ * every requested scope is in the recorded set and, when the request carries
+ * authorization_details, the approved details key matches; `prompt=consent`
+ * ignores the recorded decision so the caller can obtain and record a fresh one.
  */
 export function createConsentDecider(initial: Record<string, string[]> = {}) {
   const decisions = new Map<string, Set<string>>();
+  const approvedDetails = new Map<string, string>();
   for (const [key, scopes] of Object.entries(initial)) decisions.set(key, new Set(scopes));
   const keyFor = (subject: string, clientId: string) => JSON.stringify([subject, clientId]);
+  const decide = (subject: string, clientId: string, request: ConsentRequest): boolean => {
+    if (request.fresh) return false;
+    const approved = decisions.get(keyFor(subject, clientId));
+    if (approved === undefined || !request.scope.every((s) => approved.has(s))) return false;
+    const wanted = authorizationDetailsKey(request.authorizationDetails);
+    return wanted === undefined || approvedDetails.get(keyFor(subject, clientId)) === wanted;
+  };
   return {
     approve(subject: string, clientId: string, scope: string[]): void {
       decisions.set(keyFor(subject, clientId), new Set(scope));
     },
+    /** Record the authorization_details set approved for this (subject, client). */
+    approveAuthorizationDetails(subject: string, clientId: string, details: readonly unknown[]): void {
+      const key = authorizationDetailsKey(details);
+      if (key !== undefined) approvedDetails.set(keyFor(subject, clientId), key);
+    },
     decisionsFor(subject: string, clientId: string): string[] {
       return [...(decisions.get(keyFor(subject, clientId)) ?? [])];
     },
-    consent(subject: string, clientId: string, request: ConsentRequest): boolean {
-      if (request.fresh) return false;
-      const approved = decisions.get(keyFor(subject, clientId));
-      return approved !== undefined && request.scope.every((s) => approved.has(s));
-    },
+    consent: decide,
   };
 }
 
@@ -888,20 +914,22 @@ export function registerOAuthRoutes(
       // the user agent and never redirected, because redirect_uri is not yet trusted.
       throw new OAuthError('invalid_client', 'unknown client');
     }
-    if (redirectUri !== undefined && !redirectUriMatches(client.redirectUris, redirectUri)) {
-      if (requestUri !== undefined) {
-        throw new OAuthError('invalid_request', 'redirect_uri not registered for this client');
-      }
-      throw new OAuthError('invalid_request', 'unknown client or unregistered redirect_uri');
-    }
-
     // RFC 9101: resolve the request object before trusting any authorization parameter.
     const requiredSigned = deps.requireSignedRequestObject === true || client.requireSignedRequestObject === true;
     let effectiveRedirectUri: string | undefined = redirectUri;
     if (requestObject !== undefined) {
+      // Verify the request object before judging any outer parameter: an
+      // unsigned (alg=none) or otherwise malformed JAR must always yield
+      // invalid_request_object, never be preempted by an outer redirect_uri check.
       const claims = await verifyJar(requestObject, client, `${deps.issuer}/oauth/authorize`, deps.clock.now());
+      // mergeJarParams compares the duplicate outer redirect_uri against the signed
+      // claim with exact equality (loopback exception applies only to registration).
+      const outerRedirect = redirectUri;
       params = mergeJarParams(params, claims, client);
       const effectiveRedirect = single(params, 'redirect_uri');
+      if (outerRedirect !== undefined && effectiveRedirect !== undefined && outerRedirect !== effectiveRedirect) {
+        throw new OAuthError('invalid_request_object', 'JAR redirect_uri does not match the outer request');
+      }
       // Missing effective redirect_uri is a malformed authorization request
       // ('invalid_request'); a present but unregistered/mismatched JAR redirect
       // is a request-object failure ('invalid_request_object').
@@ -912,6 +940,11 @@ export function registerOAuthRoutes(
       effectiveRedirectUri = effectiveRedirect;
     } else if (requiredSigned) {
       throw new OAuthError('invalid_request', 'request object is required for this client');
+    } else if (redirectUri !== undefined && !redirectUriMatches(client.redirectUris, redirectUri)) {
+      if (requestUri !== undefined) {
+        throw new OAuthError('invalid_request', 'redirect_uri not registered for this client');
+      }
+      throw new OAuthError('invalid_request', 'unknown client or unregistered redirect_uri');
     }
     if (!effectiveRedirectUri) throw new OAuthError('invalid_request', 'redirect_uri is required');
 
@@ -1003,7 +1036,10 @@ export function registerOAuthRoutes(
       if (prompt.includes('none')) return fail('consent_required');
       return fail('access_denied');
     }
-    const consentRequest = { scope: requested, prompt, fresh: prompt.includes('consent') };
+    const consentRequest: ConsentRequest = {
+      scope: requested, prompt, fresh: prompt.includes('consent'),
+      ...(authorizationDetails !== undefined ? { authorizationDetails } : {}),
+    };
     // Conformance mode only, and only for a client that registered itself through
     // RFC 7591: approved for the scopes it registered (the authorize endpoint has
     // already validated `requested` against `client.scopes`). Without this a

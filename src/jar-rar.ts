@@ -8,8 +8,13 @@ export const REQUEST_OBJECT_SIGNING_ALGS = ['RS256', 'ES256', 'ML-DSA-44', 'ML-D
 
 /** RFC 9396 §2/§5: authorization_details must be a JSON array of typed objects with well-formed common fields. */
 const RAR_STRING_ARRAY_FIELDS = ['locations', 'actions', 'datatypes', 'privileges'] as const;
+/** Bound serialized details: an oversized claim would mint a token over the server's 64 KiB limit. */
+const RAR_MAX_BYTES = 8 * 1024;
 export function parseAuthorizationDetails(raw: string | undefined, allowedTypes: readonly string[] | undefined): unknown[] | undefined {
   if (raw === undefined) return undefined;
+  if (Buffer.byteLength(raw, 'utf8') > RAR_MAX_BYTES) {
+    throw new OAuthError('invalid_authorization_details', 'authorization_details is too large');
+  }
   let parsed: unknown;
   try { parsed = JSON.parse(raw); } catch { throw new OAuthError('invalid_authorization_details', 'authorization_details is not valid JSON'); }
   if (!Array.isArray(parsed) || parsed.length === 0 ||
@@ -19,8 +24,7 @@ export function parseAuthorizationDetails(raw: string | undefined, allowedTypes:
         !allowedTypes?.includes((entry as { type: string }).type))) {
     throw new OAuthError('invalid_authorization_details', 'authorization_details contains an unsupported type');
   }
-  // RFC 9396 §2.2/§5: these common fields, when present, must have the specified
-  // JSON types. Reject malformed values rather than silently ignoring them.
+  // RFC 9396 §2.2/§5: common fields, when present, must have the specified JSON types.
   for (const entry of parsed as Record<string, unknown>[]) {
     for (const field of RAR_STRING_ARRAY_FIELDS) {
       const value = entry[field];
@@ -35,20 +39,23 @@ export function parseAuthorizationDetails(raw: string | undefined, allowedTypes:
   return parsed;
 }
 
+/** A parsed JSON object that is not null and not an array (a JOSE header or JWT claim set). */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 function decodeJar(request: string): { header: Record<string, unknown>; claims: Record<string, unknown>; signature: string } {
   const parts = request.split('.');
-  if (parts.length !== 3 || parts[0] === '' || parts[1] === '') {
-    throw new OAuthError('invalid_request_object', 'JAR request is not a valid JWT (expected header.payload.signature)');
-  }
+  const invalid = () => new OAuthError('invalid_request_object', 'JAR request is not a valid JWT (expected header.payload.signature)');
+  if (parts.length !== 3 || parts[0] === '' || parts[1] === '') throw invalid();
+  let header: unknown, claims: unknown;
   try {
-    return {
-      header: JSON.parse(Buffer.from(parts[0]!, 'base64url').toString('utf8')) as Record<string, unknown>,
-      claims: JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as Record<string, unknown>,
-      signature: parts[2]!,
-    };
-  } catch {
-    throw new OAuthError('invalid_request_object', 'JAR request is not a valid JWT (expected header.payload.signature)');
-  }
+    header = JSON.parse(Buffer.from(parts[0]!, 'base64url').toString('utf8'));
+    claims = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8'));
+  } catch { throw invalid(); }
+  // JSON `null`/arrays parse but are not objects: reject, never TypeError/500.
+  if (!isPlainObject(header) || !isPlainObject(claims)) throw invalid();
+  return { header, claims, signature: parts[2]! };
 }
 
 const JAR_CLAIM_KEYS = ['response_type', 'response_mode', 'client_id', 'redirect_uri', 'scope', 'state', 'nonce',
@@ -85,20 +92,30 @@ export async function verifyJar(request: string, client: ClientRecord, authoriza
   if (typeof iss !== 'string' || iss !== client.clientId) {
     throw new OAuthError('invalid_request_object', "JAR 'iss' claim must equal client_id");
   }
+  // RFC 9101 §4: exp is a NumericDate (an integer number of seconds since the epoch).
   const exp = claims.exp;
-  if (typeof exp !== 'number' || exp <= now) {
+  if (typeof exp !== 'number' || !Number.isSafeInteger(exp) || exp <= now) {
     throw new OAuthError('invalid_request_object', "JAR 'exp' claim is missing or expired");
   }
   // RFC 9101 §4.2: aud must identify the authorization endpoint, for every alg.
+  // Every audience entry must itself be a string: a mixed-type array is malformed.
   const aud = claims.aud;
+  if (aud !== undefined && typeof aud !== 'string' &&
+      (!Array.isArray(aud) || aud.some((entry) => typeof entry !== 'string'))) {
+    throw new OAuthError('invalid_request_object', "JAR 'aud' claim must be a string or an array of strings");
+  }
   const audiences = typeof aud === 'string' ? [aud] : Array.isArray(aud) ? aud : [];
   if (!audiences.includes(authorizationEndpoint)) {
     throw new OAuthError('invalid_request_object', "JAR 'aud' claim must be the authorization endpoint");
   }
 
   if (typeof alg === 'string' && (REQUEST_OBJECT_SIGNING_ALGS as readonly string[]).includes(alg)) {
-    const kid = typeof header.kid === 'string' ? header.kid : undefined;
-    const keys = candidateKeys(client.jwks ?? undefined, alg, kid);
+    // A `kid` that is present but not a string is not "no kid": it cannot select
+    // a key, so it is a malformed request object rather than a fallback search.
+    if (header.kid !== undefined && typeof header.kid !== 'string') {
+      throw new OAuthError('invalid_request_object', "JAR 'kid' header must be a string");
+    }
+    const keys = candidateKeys(client.jwks ?? undefined, alg, header.kid);
     if (keys.length === 0) throw new OAuthError('invalid_request_object', 'No matching kid in client JWKS for JAR');
     let verified = false;
     for (const key of keys) {
@@ -142,9 +159,11 @@ export async function verifyJar(request: string, client: ClientRecord, authoriza
       // check actually applies. Number.isSafeInteger rejects 1e21 (which would
       // stringify in exponent notation) and any fractional value, keeping the
       // decimal-string guarantee. A decimal-string form (outer query parameter)
-      // is also tolerated; anything else is malformed.
+      // is also tolerated only when the value is a safe integer: an oversized
+      // digit string (e.g. 400 digits) would otherwise pass the regex and become
+      // Infinity or lose precision when converted to a number.
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) merged[key] = String(value);
-      else if (typeof value === 'string' && /^\d+$/.test(value)) merged[key] = value;
+      else if (typeof value === 'string' && /^\d+$/.test(value) && Number.isSafeInteger(Number(value))) merged[key] = value;
       else throw new OAuthError('invalid_request_object', `JAR 'max_age' claim must be a non-negative integer`);
       continue;
     }
@@ -161,11 +180,8 @@ export async function verifyJar(request: string, client: ClientRecord, authoriza
 }
 
 /**
- * RFC 9101 §6.3: when a request object is used, the signed claims are the sole
- * source of authorization parameters. Only the outer client_id/redirect_uri
- * (needed to locate and validate the client) are carried over, and both must
- * agree with the signed values. Copying unsigned query parameters here would
- * let an attacker substitute PKCE challenges, escalate scope or inject RAR.
+ * RFC 9101 §6.3: signed claims are the sole source of authorization parameters.
+ * Outer client_id/redirect_uri locate the client and must agree with signed values.
  */
 export function mergeJarParams(params: URLSearchParams, jarClaims: Record<string, string>, client: ClientRecord): URLSearchParams {
   if (jarClaims.client_id !== undefined && jarClaims.client_id !== client.clientId) {
@@ -178,19 +194,30 @@ export function mergeJarParams(params: URLSearchParams, jarClaims: Record<string
   if (outerClientId !== undefined && outerClientId !== client.clientId) {
     throw new OAuthError('invalid_request', 'JAR client_id does not match the outer request');
   }
-  if (jarClaims.redirect_uri !== undefined && !redirectUriMatches(client.redirectUris, jarClaims.redirect_uri)) {
+  // RFC 9101 §4/§6.3: client_id is a required claim of the request object. The
+  // outer query parameter only selects which client must have signed the object;
+  // it never supplies a missing signed value.
+  const signedClientId = jarClaims.client_id;
+  if (signedClientId === undefined) {
+    throw new OAuthError('invalid_request', "JAR 'client_id' claim is required");
+  }
+  const signedRedirect = jarClaims.redirect_uri;
+  if (signedRedirect === undefined) {
+    throw new OAuthError('invalid_request', "JAR 'redirect_uri' claim is required");
+  }
+  // The loopback exception belongs only to matching the signed redirect_uri
+  // against the registered list. A duplicate supplied in the outer query must
+  // equal the signed value exactly, or two different ports would be accepted.
+  if (!redirectUriMatches(client.redirectUris, signedRedirect)) {
     throw new OAuthError('invalid_request_object', 'JAR redirect_uri is not registered for this client');
   }
   const outerRedirect = singleParam(params, 'redirect_uri');
-  if (outerRedirect !== undefined && jarClaims.redirect_uri !== undefined && !redirectUriMatches([jarClaims.redirect_uri], outerRedirect)) {
+  if (outerRedirect !== undefined && outerRedirect !== signedRedirect) {
     throw new OAuthError('invalid_request_object', 'JAR redirect_uri does not match the outer request');
   }
   const merged = new URLSearchParams();
-  // client_id is always required by the caller; take it from the signed claim
-  // when present so the value used downstream is the authenticated one.
-  merged.set('client_id', jarClaims.client_id ?? outerClientId ?? client.clientId);
-  if (jarClaims.redirect_uri !== undefined) merged.set('redirect_uri', jarClaims.redirect_uri);
-  else if (outerRedirect !== undefined) merged.set('redirect_uri', outerRedirect);
+  merged.set('client_id', signedClientId);
+  merged.set('redirect_uri', signedRedirect);
   for (const [key, value] of Object.entries(jarClaims)) merged.set(key, value);
   return merged;
 }
