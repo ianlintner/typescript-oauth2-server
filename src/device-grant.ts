@@ -216,6 +216,22 @@ type LogoutRegistration = Pick<ClientRecord,
   'postLogoutRedirectUris' | 'backchannelLogoutUri' | 'backchannelLogoutSessionRequired' |
   'frontchannelLogoutUri' | 'frontchannelLogoutSessionRequired'>;
 
+/** The five OIDC logout fields: wire name -> ClientRecord prop -> expected value shape. */
+const LOGOUT_FIELDS: ReadonlyArray<readonly [string, keyof LogoutRegistration, 'list' | 'uri' | 'flag']> = [
+  ['post_logout_redirect_uris', 'postLogoutRedirectUris', 'list'],
+  ['backchannel_logout_uri', 'backchannelLogoutUri', 'uri'],
+  ['backchannel_logout_session_required', 'backchannelLogoutSessionRequired', 'flag'],
+  ['frontchannel_logout_uri', 'frontchannelLogoutUri', 'uri'],
+  ['frontchannel_logout_session_required', 'frontchannelLogoutSessionRequired', 'flag'],
+];
+
+/** Drop every `undefined` own property (a document store would persist it as BSON null). */
+function stripUndefined<T extends object>(value: T): T {
+  const out: Record<string, unknown> = { ...(value as Record<string, unknown>) };
+  for (const key of Object.keys(out)) if (out[key] === undefined) delete out[key];
+  return out as T;
+}
+
 /**
  * OIDC Registration 1.0 §2 / RFC 9701 §6. A value must be a currently
  * configured issuer signing alg; `none`, `HS*` and unknown values are refused
@@ -232,24 +248,16 @@ function normalizeSigningAlg(meta: Record<string, unknown>, wireKey: string, ava
   return value;
 }
 
-function signingAlgWire(
-  wire: Record<string, unknown>, getters: Record<string, string | null | undefined>,
-): Record<string, unknown> {
-  for (const [key, value] of Object.entries(getters)) {
-    if (value !== undefined) wire[key] = value ?? undefined;
-  }
-  return wire;
-}
-
-/** OIDC Logout registration metadata (RP-Initiated §2, Back-/Front-Channel): `null` clears, omitted
- * leaves untouched, RFC 7592 full replacement sets `allowNullFlags` to also null booleans. */
+/**
+ * OIDC Logout registration metadata (RP-Initiated §2, Back-/Front-Channel). `null` clears
+ * a field; `allowNullFlags` (RFC 7592 full replacement) also accepts `null` boolean flags.
+ */
 function normalizeLogoutRegistration(meta: Record<string, unknown>, { allowNullFlags = false }: { allowNullFlags?: boolean } = {}): { wire: Record<string, unknown>; record: LogoutRegistration } {
-  const record: LogoutRegistration = {};
+  const record: Partial<Record<keyof LogoutRegistration, unknown>> = {};
   const wire: Record<string, unknown> = {};
   const list = (key: string): string[] | null | undefined => {
     const v = meta[key];
-    if (v === undefined) return undefined;
-    if (v === null) return null;
+    if (v === undefined || v === null) return v as null | undefined;
     if (!Array.isArray(v) || !v.every((u) => typeof u === 'string')) {
       throw new OAuthError('invalid_client_metadata', `${key} must be an array of absolute URIs`);
     }
@@ -261,8 +269,7 @@ function normalizeLogoutRegistration(meta: Record<string, unknown>, { allowNullF
   };
   const uri = (key: string): string | null | undefined => {
     const v = meta[key];
-    if (v === undefined) return undefined;
-    if (v === null) return null;
+    if (v === undefined || v === null) return v as null | undefined;
     if (typeof v !== 'string') throw new OAuthError('invalid_client_metadata', `${key} must be an absolute URI or null`);
     const reason = logoutUriError(v);
     if (reason) throw new OAuthError('invalid_client_metadata', `${key}: ${reason}`);
@@ -275,17 +282,14 @@ function normalizeLogoutRegistration(meta: Record<string, unknown>, { allowNullF
     if (typeof v !== 'boolean') throw new OAuthError('invalid_client_metadata', `${key} must be a boolean`);
     return v;
   };
-  const plru = list('post_logout_redirect_uris');
-  if (plru !== undefined) { wire.post_logout_redirect_uris = plru ?? undefined; record.postLogoutRedirectUris = plru ?? undefined; }
-  const bcu = uri('backchannel_logout_uri');
-  if (bcu !== undefined) { wire.backchannel_logout_uri = bcu ?? undefined; record.backchannelLogoutUri = bcu ?? undefined; }
-  const fcu = uri('frontchannel_logout_uri');
-  if (fcu !== undefined) { wire.frontchannel_logout_uri = fcu ?? undefined; record.frontchannelLogoutUri = fcu ?? undefined; }
-  const bcf = flag('backchannel_logout_session_required');
-  if (bcf !== undefined) { wire.backchannel_logout_session_required = bcf ?? undefined; record.backchannelLogoutSessionRequired = bcf ?? undefined; }
-  const fcf = flag('frontchannel_logout_session_required');
-  if (fcf !== undefined) { wire.frontchannel_logout_session_required = fcf ?? undefined; record.frontchannelLogoutSessionRequired = fcf ?? undefined; }
-  return { wire, record };
+  const parse = { list, uri, flag } as const;
+  for (const [wireKey, prop, kind] of LOGOUT_FIELDS) {
+    const value = parse[kind](wireKey);
+    // Omitted and cleared (null) are both ABSENT from the result: a cleared field must not
+    // become an own `undefined` property (a document store would persist it as BSON null).
+    if (value !== undefined && value !== null) { wire[wireKey] = value; record[prop] = value; }
+  }
+  return { wire, record: record as LogoutRegistration };
 }
 
 // RFC 7591 §2 optional metadata: five absolute http(s) URIs (no fragment/credentials) + string array contacts.
@@ -327,14 +331,16 @@ function assignOptionalMeta(target: Record<string, unknown>, m: OptionalMeta): v
 }
 
 /** RFC 7592 full-replacement rebuild: omitted/null optional members dropped (never spread
- * from prev); inline jwks kept when omitted on a private_key_jwt client. */
+ * from prev); an omitted private_key_jwt key set is the only carried-over value. */
 type RegMetaInput = {
   redirectUris: string[]; authMethod: string; grantTypes: string[]; responseTypes: string[]; scope: string;
   clientName: string | undefined; optional: OptionalMeta; logout: LogoutRegistration;
   idTokenAlg: string | null | undefined; introspectionAlg: string | null | undefined;
-  newJwks: { keys: Array<Record<string, unknown>> } | null; omittedJwks: boolean;
+  jwks: { keys: Array<Record<string, unknown>> } | null;
 };
-function buildRegistrationMetadata(prev: Record<string, unknown>, next: RegMetaInput): Record<string, unknown> {
+/** The client metadata for one request, from scratch: every cleared member is absent (so a
+ *  document store never persists a null and GET never echoes one). */
+function buildRegistrationMetadata(next: RegMetaInput): Record<string, unknown> {
   const m: Record<string, unknown> = {
     redirect_uris: next.redirectUris, token_endpoint_auth_method: next.authMethod, grant_types: next.grantTypes,
     response_types: next.responseTypes, scope: next.scope,
@@ -349,8 +355,7 @@ function buildRegistrationMetadata(prev: Record<string, unknown>, next: RegMetaI
   if (l.frontchannelLogoutSessionRequired !== undefined) m.frontchannel_logout_session_required = l.frontchannelLogoutSessionRequired;
   if (next.idTokenAlg != null) m.id_token_signed_response_alg = next.idTokenAlg;
   if (next.introspectionAlg != null) m.introspection_signed_response_alg = next.introspectionAlg;
-  if (next.newJwks) m.jwks = next.newJwks;
-  else if (next.authMethod === 'private_key_jwt' && next.omittedJwks && prev.jwks !== undefined) m.jwks = prev.jwks;
+  if (next.jwks) m.jwks = next.jwks;
   return m;
 }
 
@@ -668,11 +673,14 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       grant_types: grantTypes,
       response_types: responseTypes,
       scope,
-      ...signingAlgWire(logout.wire, {
-        ...(idTokenAlg !== undefined ? { id_token_signed_response_alg: idTokenAlg } : {}),
-        ...(introspectionAlg !== undefined ? { introspection_signed_response_alg: introspectionAlg } : {}),
-      }),
     };
+    // `null` clears a logout field (the POST body is the initial registration, not a full
+    // replacement): the cleared wire key is simply omitted from the echo.
+    for (const [wire, value] of Object.entries(logout.wire)) {
+      if (value !== undefined && value !== null) metadata[wire] = value;
+    }
+    if (idTokenAlg != null) metadata.id_token_signed_response_alg = idTokenAlg;
+    if (introspectionAlg != null) metadata.introspection_signed_response_alg = introspectionAlg;
     const optional = normalizeOptionalMetadata(meta);
     // RFC 7591 §2: `jwks_uri` is mutually exclusive with the inline `jwks` value.
     if (meta.jwks !== undefined && meta.jwks !== null && optional.jwks_uri !== undefined) {
@@ -681,6 +689,7 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
     if (jwks) metadata.jwks = jwks;
     assignOptionalMeta(metadata, optional);
 
+    const logoutRecord = stripUndefined(logout.record) as LogoutRegistration;
     const client: ClientRecord = {
       clientId,
       clientSecretHash,
@@ -691,7 +700,7 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       tokenEndpointAuthMethod: authMethod,
       // D-TALG-5: snapshot once, outside wire metadata so PUT cannot change it.
       defaultSigningAlg: deps.signer.legacyDefaultAlg,
-      ...logout.record,
+      ...logoutRecord,
       ...(idTokenAlg ? { idTokenSignedResponseAlg: idTokenAlg } : {}),
       ...(introspectionAlg ? { introspectionSignedResponseAlg: introspectionAlg } : {}),
       ...(jwks ? { tokenEndpointAuthMethod: 'private_key_jwt', jwks } : {}),
@@ -755,17 +764,26 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       if ((authMethod === 'none') !== wasPublic) throw new OAuthError('invalid_client_metadata', 'token_endpoint_auth_method cannot switch between public and confidential');
       const grantTypes = normalizeGrantTypes(meta.grant_types, authMethod, policy);
       const scope = normalizeScope(meta.scope, policy);
-      const newJwks = authMethod === 'private_key_jwt' ? requestedJwks : null; // rotation: null keeps stored keys
+      const responseTypes = normalizeResponseTypes(meta.response_types);
+      // `null` (or omission) clears inline keys; only a private_key_jwt update keeps them.
+      const suppliedJwks = meta.jwks !== undefined && meta.jwks !== null;
+      const newJwks = authMethod === 'private_key_jwt' && suppliedJwks ? requestedJwks : null;
       const prev = record.registration ?? { tokenHash: '', issuedAt: 0, metadata: {} as Record<string, unknown> };
-      const metadata = buildRegistrationMetadata(prev.metadata, {
-        redirectUris, authMethod, grantTypes, responseTypes: normalizeResponseTypes(meta.response_types), scope,
+      const retainedJwks = authMethod === 'private_key_jwt' && !suppliedJwks ? (prev.metadata.jwks ?? record.jwks) : undefined;
+      const committedJwks = newJwks ?? retainedJwks;
+      // RFC 7591 §2: jwks_uri must not coexist with inline jwks. Any supplied inline jwks (for
+      // any auth method, as on POST) or a retained private_key_jwt key set is a conflict.
+      const inlineKeys = newJwks !== null || retainedJwks !== undefined || (meta.jwks !== undefined && meta.jwks !== null);
+      if (inlineKeys && optional.jwks_uri !== undefined) throw new OAuthError('invalid_client_metadata', 'jwks and jwks_uri must not both be registered');
+      const input: RegMetaInput = {
+        redirectUris, authMethod, grantTypes, responseTypes, scope,
         clientName: typeof meta.client_name === 'string' ? meta.client_name : undefined,
-        optional, logout: logout.record, idTokenAlg, introspectionAlg, newJwks, omittedJwks: meta.jwks === undefined,
-      });
-      const keepsJwks = authMethod === 'private_key_jwt' && (newJwks !== null || prev.metadata.jwks !== undefined);
-      if (keepsJwks && optional.jwks_uri !== undefined) throw new OAuthError('invalid_client_metadata', 'jwks and jwks_uri must not both be registered');
+        optional, logout: logout.record, idTokenAlg, introspectionAlg,
+        jwks: (committedJwks ?? null) as RegMetaInput['jwks'],
+      };
+      const metadata = buildRegistrationMetadata(input);
       prev.metadata = metadata;
-      if (newJwks) record.jwks = newJwks;
+      if (committedJwks) record.jwks = committedJwks as ClientRecord['jwks']; else delete record.jwks;
       record.registration = prev;
       record.tokenEndpointAuthMethod = authMethod;
       record.redirectUris = redirectUris;
@@ -776,11 +794,13 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       delete record.introspectionSignedResponseAlg;
       if (idTokenAlg !== undefined && idTokenAlg !== null) record.idTokenSignedResponseAlg = idTokenAlg;
       if (introspectionAlg !== undefined && introspectionAlg !== null) record.introspectionSignedResponseAlg = introspectionAlg;
-      await tx.saveClient(record);
-      return record;
+      // One record feeds both the store and the response: the PUT echoes exactly what it commits.
+      const committed = { ...stripUndefined(record), registration: { ...prev, metadata } };
+      await tx.saveClient(committed);
+      return { record: committed, metadata: committed.registration.metadata };
     });
     return reply.header('cache-control', 'no-store')
-      .send({ client_id: updated.clientId, client_id_issued_at: updated.registration?.issuedAt, ...(updated.registration?.metadata ?? {}) });
+      .send({ client_id: updated.record.clientId, client_id_issued_at: updated.record.registration?.issuedAt, ...updated.metadata });
   });
   app.delete('/connect/register/:client_id', async (req, reply) => {
     const clientId = (req.params as { client_id: string }).client_id;

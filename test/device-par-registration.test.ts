@@ -132,12 +132,12 @@ test('device token grant reports access_denied when the device is denied', async
 
 // -- RFC 9126 Pushed Authorization Request --
 
+const PAR_OK = { client_id: 'conf', client_secret: 'conf-secret', redirect_uri: CB, response_type: 'code',
+  code_challenge: 'x'.repeat(43), code_challenge_method: 'S256' };
+
 test('PAR returns 201 with request_uri and expires_in', async () => {
   const s = await setup();
-  const res = await rawPar(s, {
-    client_id: 'conf', client_secret: 'conf-secret', redirect_uri: CB, response_type: 'code',
-    code_challenge: 'x'.repeat(43), code_challenge_method: 'S256', state: 'st1',
-  });
+  const res = await rawPar(s, { ...PAR_OK, state: 'st1' });
   assert.equal(res.statusCode, 201);
   const body = res.json();
   assert.match(body.request_uri, /^urn:ietf:params:oauth:request_uri:/);
@@ -147,11 +147,7 @@ test('PAR returns 201 with request_uri and expires_in', async () => {
 
 test('PAR request_uri is single-use and bound to the pushing client', async () => {
   const s = await setup();
-  const push = await rawPar(s, {
-    client_id: 'conf', client_secret: 'conf-secret', redirect_uri: CB, response_type: 'code',
-    code_challenge: 'x'.repeat(43), code_challenge_method: 'S256',
-  });
-  const { request_uri: requestUri } = push.json();
+  const { request_uri: requestUri } = (await rawPar(s, PAR_OK)).json();
   const q = (cid: string) => `/oauth/authorize?request_uri=${encodeURIComponent(requestUri)}&client_id=${cid}`;
 
   // Another client cannot use it, and the failed attempt must not burn it.
@@ -169,10 +165,7 @@ test('PAR request_uri is single-use and bound to the pushing client', async () =
 
 test('PAR request_uri expires after 60 seconds', async () => {
   const s = await setup();
-  const push = await rawPar(s, {
-    client_id: 'conf', client_secret: 'conf-secret', redirect_uri: CB, response_type: 'code',
-    code_challenge: 'x'.repeat(43), code_challenge_method: 'S256',
-  });
+  const push = await rawPar(s, PAR_OK);
   s.advance(61);
   const res = await s.server.inject({
     method: 'GET', url: `/oauth/authorize?request_uri=${encodeURIComponent(push.json().request_uri)}&client_id=conf`,
@@ -210,11 +203,7 @@ function putReg(s: Awaited<ReturnType<typeof setup>>, reg: { registration_client
 
 test('dynamic registration creates a client with registration access token', async () => {
   const s = await setup({ dynamicRegistration: true });
-  const res = await s.server.inject({
-    method: 'POST', url: '/connect/register',
-    headers: { 'content-type': 'application/json' },
-    payload: JSON.stringify({ redirect_uris: ['https://new.example/cb'], token_endpoint_auth_method: 'client_secret_basic' }),
-  });
+  const res = await regPost(s, { redirect_uris: ['https://new.example/cb'], token_endpoint_auth_method: 'client_secret_basic' });
   assert.equal(res.statusCode, 201);
   const body = res.json();
   assert.ok(body.client_id);
@@ -235,11 +224,7 @@ test('dynamic registration creates a client with registration access token', asy
 
 test('dynamic registration is disabled by default', async () => {
   const s = await setup({ dynamicRegistration: false });
-  const res = await s.server.inject({
-    method: 'POST', url: '/connect/register',
-    headers: { 'content-type': 'application/json' },
-    payload: JSON.stringify({ redirect_uris: ['https://new.example/cb'] }),
-  });
+  const res = await regPost(s, { redirect_uris: ['https://new.example/cb'] });
   assert.equal(res.statusCode, 403);
   assert.equal(res.json().error, 'access_denied');
   await s.server.close();
@@ -247,11 +232,7 @@ test('dynamic registration is disabled by default', async () => {
 
 test('dynamic registration rejects privileged scopes', async () => {
   const s = await setup({ dynamicRegistration: true });
-  const res = await s.server.inject({
-    method: 'POST', url: '/connect/register',
-    headers: { 'content-type': 'application/json' },
-    payload: JSON.stringify({ redirect_uris: ['https://new.example/cb'], scope: 'openid admin' }),
-  });
+  const res = await regPost(s, { redirect_uris: ['https://new.example/cb'], scope: 'openid admin' });
   assert.equal(res.statusCode, 400); assert.equal(res.json().error, 'invalid_client_metadata');
   await s.server.close();
 });
@@ -259,11 +240,7 @@ test('dynamic registration rejects privileged scopes', async () => {
 test('dynamic registration accepts the jwt-bearer grant type when the policy allows it', async () => {
   const GT = 'urn:ietf:params:oauth:grant-type:jwt-bearer';
   const s = await setup({ dynamicRegistration: true, registrationPolicy: { allowedGrantTypes: [GT] } });
-  const res = await s.server.inject({
-    method: 'POST', url: '/connect/register',
-    headers: { 'content-type': 'application/json' },
-    payload: JSON.stringify({ redirect_uris: ['https://new.example/cb'], token_endpoint_auth_method: 'client_secret_basic', grant_types: [GT] }),
-  });
+  const res = await regPost(s, { redirect_uris: ['https://new.example/cb'], token_endpoint_auth_method: 'client_secret_basic', grant_types: [GT] });
   assert.equal(res.statusCode, 201, res.body);
   assert.deepEqual(res.json().grant_types, [GT]);
   const stored = await s.store.getClient(res.json().client_id);
@@ -274,11 +251,7 @@ test('dynamic registration accepts the jwt-bearer grant type when the policy all
 
 test('registration access token reads, updates and deletes the client', async () => {
   const s = await setup({ dynamicRegistration: true });
-  const reg = await s.server.inject({
-    method: 'POST', url: '/connect/register',
-    headers: { 'content-type': 'application/json' },
-    payload: JSON.stringify({ redirect_uris: ['https://new.example/cb'], client_name: 'My App' }),
-  });
+  const reg = await regPost(s, { redirect_uris: ['https://new.example/cb'], client_name: 'My App' });
   const { client_id: cid, registration_access_token: rat, registration_client_uri: uri } = reg.json();
 
   // READ
@@ -303,11 +276,7 @@ test('registration access token reads, updates and deletes the client', async ()
 
 test('registration access token rejects a wrong token', async () => {
   const s = await setup({ dynamicRegistration: true });
-  const reg = await s.server.inject({
-    method: 'POST', url: '/connect/register',
-    headers: { 'content-type': 'application/json' },
-    payload: JSON.stringify({ redirect_uris: ['https://new.example/cb'] }),
-  });
+  const reg = await regPost(s, { redirect_uris: ['https://new.example/cb'] });
   const { registration_client_uri: uri } = reg.json();
   const res = await s.server.inject({ method: 'GET', url: uri, headers: { authorization: 'Bearer wrong-token' } });
   assert.equal(res.statusCode, 401);
@@ -351,10 +320,7 @@ test('PAR rejects request_uri at push time and discovery advertises no required 
 
 test('dynamic registration with auth method none yields a public client without a secret', async () => {
   const s = await setup();
-  const res = await s.server.inject({
-    method: 'POST', url: '/connect/register', headers: { 'content-type': 'application/json' },
-    payload: JSON.stringify({ redirect_uris: [CB], token_endpoint_auth_method: 'none' }),
-  });
+  const res = await regPost(s, { redirect_uris: [CB], token_endpoint_auth_method: 'none' });
   assert.equal(res.statusCode, 201);
   const body = res.json();
   assert.equal(body.client_secret, undefined);
@@ -849,15 +815,19 @@ async function assertClearedEverywhere(s: Awaited<ReturnType<typeof setup>>, id:
   assert.equal(read.statusCode, 200);
   const stored = await s.store.getClient(id);
   assert.ok(stored);
-  for (const [wire, prop] of LOGOUT_WIRE_KEYS) {
-    assert.equal(read.json()[wire], undefined, `GET ${wire}`);
+  const wire = stored.registration?.metadata ?? {};
+  for (const [wireKey, prop] of LOGOUT_WIRE_KEYS) {
+    assert.equal(read.json()[wireKey], undefined, `GET ${wireKey}`);
     assert.equal(stored[prop], undefined, `store ${prop}`);
     // Cleared must be ABSENT (deleted), not an own property holding undefined: a document
     // store (Mongo) would persist an explicit undefined as BSON null.
     assert.equal(Object.hasOwn(stored, prop), false, `store has no own ${prop}`);
+    assert.equal(Object.hasOwn(wire, wireKey), false, `metadata has no ${wireKey}`);
   }
-  assert.equal(read.json().client_name, undefined, 'GET client_name');
-  assert.equal(read.json().client_uri, undefined, 'GET client_uri');
+  for (const key of ['client_name', 'client_uri']) {
+    assert.equal(read.json()[key], undefined, `GET ${key}`);
+    assert.equal(Object.hasOwn(wire, key), false, `metadata has no ${key}`);
+  }
 }
 
 for (const mode of ['omitted', 'null'] as const) {
@@ -868,12 +838,11 @@ for (const mode of ['omitted', 'null'] as const) {
       redirect_uris: [CB], client_name: 'Original', client_uri: 'https://app.example',
       ...LOGOUT_METADATA, id_token_signed_response_alg: 'ES256',
     })).json();
-    const cleared = Object.fromEntries(LOGOUT_WIRE_KEYS.map(([wire]) => [wire, mode === 'null' ? null : undefined]));
+    const clearedFields = ['client_name', 'client_uri', ...LOGOUT_WIRE_KEYS.map(([wire]) => wire)];
+    const cleared = Object.fromEntries(clearedFields.map((k) => [k, mode === 'null' ? null : undefined]));
     const res = await putReg(s, created, { redirect_uris: [CB], ...cleared });
     assert.equal(res.statusCode, 200, JSON.stringify(res.json()));
-    for (const [wire] of LOGOUT_WIRE_KEYS) assert.equal(res.json()[wire], undefined, `PUT ${wire}`);
-    assert.equal(res.json().client_name, undefined, 'PUT client_name');
-    assert.equal(res.json().client_uri, undefined, 'PUT client_uri');
+    for (const key of clearedFields) assert.equal(res.json()[key], undefined, `PUT ${key}`);
     assert.equal(res.json().id_token_signed_response_alg, undefined, 'PUT signing alg');
     await assertClearedEverywhere(s, created.client_id, created.registration_client_uri, created.registration_access_token);
     const stored = (await s.store.getClient(created.client_id))!;
@@ -894,19 +863,31 @@ test('DCR POST still rejects null on both logout session-required flags', async 
 });
 
 test('DCR PUT rejects a mismatched client_id and ignores a supplied client_secret', async (t) => {
-  const s = await setup();
+  const s = await setup({ registrationPolicy: { allowedGrantTypes: ['authorization_code', 'client_credentials'] } });
   t.after(() => s.server.close());
-  const createdRaw = await regPost(s, { redirect_uris: [CB] });
-  const created = createdRaw.json();
+  const opts = { redirect_uris: [CB], grant_types: ['authorization_code', 'client_credentials'] };
+  const created = (await regPost(s, opts)).json();
+  assert.ok(created.registration_client_uri && created.registration_access_token, JSON.stringify(created));
   const mismatch = await putReg(s, created, { redirect_uris: [CB], client_id: 'someone-else' });
   assert.equal(mismatch.statusCode, 400); assert.equal(mismatch.json().error, 'invalid_client_metadata');
   const original = await s.store.getClient(created.client_id);
   assert.ok(original?.clientSecretHash);
-  const injected = await putReg(s, created, { redirect_uris: [CB], client_secret: 'injected-secret-value', client_id: created.client_id });
+  const injected = await putReg(s, created, { ...opts, client_secret: 'injected-secret-value', client_id: created.client_id });
   assert.equal(injected.statusCode, 200);
   const after = await s.store.getClient(created.client_id);
   assert.equal(after?.clientSecretHash, original.clientSecretHash);
   assert.equal(await verifyClientSecret('injected-secret-value', after!.clientSecretHash!), false);
+  // HTTP proof: the original secret still authenticates, the injected one does not.
+  const basic = (secret: string) => ({ authorization: `Basic ${Buffer.from(`${created.client_id}:${secret}`).toString('base64')}` });
+  const tokenCall = (headers: Record<string, string>) => s.server.inject({
+    method: 'POST', url: '/oauth/token', headers: { 'content-type': 'application/x-www-form-urlencoded', ...headers },
+    payload: 'grant_type=client_credentials',
+  });
+  const rejected = await tokenCall(basic('injected-secret-value'));
+  assert.equal(rejected.statusCode, 401); assert.equal(rejected.json().error, 'invalid_client');
+  const accepted = await tokenCall(basic(created.client_secret));
+  assert.equal(accepted.statusCode, 200, JSON.stringify(accepted.json()));
+  assert.ok(accepted.json().access_token);
 });
 
 test('DCR validates optional URL/contacts metadata and rejects jwks_uri beside inline jwks', async (t) => {
@@ -931,6 +912,16 @@ test('DCR validates optional URL/contacts metadata and rejects jwks_uri beside i
     payload: JSON.stringify({ redirect_uris: [CB], token_endpoint_auth_method: 'private_key_jwt', jwks_uri: 'https://ks.example/jwks' }),
   });
   assert.equal(jwtPut.statusCode, 400, 'kept inline jwks + jwks_uri'); assert.equal(jwtPut.json().error, 'invalid_client_metadata');
+  // POST and PUT agree for a non-private_key_jwt client too: jwks + jwks_uri is refused on both
+  // (there is no inline-key retention to erase the conflict).
+  const plain = (await regPost(s, { redirect_uris: [CB], client_uri: 'https://app.example' })).json();
+  const plainPut = await putReg(s, plain, { redirect_uris: [CB], jwks: { keys: [jwk] }, jwks_uri: 'https://ks.example/jwks' });
+  assert.equal(plainPut.statusCode, 400, 'PUT jwks + jwks_uri');
+  assert.equal(plainPut.json().error, 'invalid_client_metadata');
+  // jwks: null is still an inline-key member: it conflicts with jwks_uri on PUT too.
+  const nullPair = await putReg(s, jwtReg, { redirect_uris: [CB], token_endpoint_auth_method: 'private_key_jwt', jwks: null, jwks_uri: 'https://ks.example/jwks' });
+  assert.equal(nullPair.statusCode, 400, 'jwks: null + jwks_uri');
+  assert.equal(nullPair.json().error, 'invalid_client_metadata');
 });
 
 test('PAR never persists client authentication credentials with the pushed request', async (t) => {

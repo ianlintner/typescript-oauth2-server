@@ -337,4 +337,16 @@ test('PAR JWT audience isolation: issuer, token and PAR audiences are accepted a
   }).toString());
   assert.equal(atToken.statusCode, 401);
   assert.equal(atToken.json().error, 'invalid_client');
+  // The PAR audience is endpoint-specific: no other endpoint accepts it either.
+  for (const [url, grantType] of [
+    ['/oauth/introspect', 'access_token=x&token_type_hint=access_token'],
+    ['/oauth/revoke', 'token=x'],
+    ['/oauth/device_authorization', 'scope=read'],
+  ] as const) {
+    const assertion = await new SignJWT({ iss: 'par-pk', sub: 'par-pk', aud: `${ISSUER}/oauth/par`,
+      jti: randomUUID(), iat: T0, exp: T0 + 60 }).setProtectedHeader({ alg: 'ES256', kid: 'par-key' }).sign(es.privateKey);
+    const r = await post(url, new URLSearchParams({ client_assertion_type: AT, client_assertion: assertion }).toString() + `&${grantType}`);
+    assert.equal(r.statusCode, 401, `${url} must reject the PAR audience`);
+    assert.equal(r.json().error, 'invalid_client', url);
+  }
 });
