@@ -122,6 +122,7 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     random: cryptoRandom,
     issuer: config.issuer,
     acrValuesSupported: config.acrValuesSupported,
+    authorizationDetailsTypesSupported: mode.enabled ? ['openid'] : undefined,
     dynamicRegistration: mode.enabled,
     protectedResources,
     // The operations conformance profile scrapes /metrics; conformance mode is

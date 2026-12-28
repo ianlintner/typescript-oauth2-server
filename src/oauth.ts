@@ -876,16 +876,19 @@ export function registerOAuthRoutes(
       params = pushedParams;
     }
 
+    // RFC 9101 §5: when a JAR is supplied, the outer redirect_uri may be omitted;
+    // the signed claim is the authoritative source. Resolve requestObject first.
+    const requestObject = single(params, 'request');
     const clientId = single(params, 'client_id') ?? parClientId;
     const redirectUri = single(params, 'redirect_uri') ?? parRedirectUri;
-    if (!clientId || !redirectUri) throw new OAuthError('invalid_request', 'client_id and redirect_uri are required');
+    if (!clientId || (requestObject === undefined && !redirectUri)) throw new OAuthError('invalid_request', 'client_id and redirect_uri are required');
     const client = await deps.store.getClient(clientId);
     if (!client || !client.enabled) {
       // RFC 6749 §4.1.1 / contract: an unknown client is invalid_client (401). It is shown to
       // the user agent and never redirected, because redirect_uri is not yet trusted.
       throw new OAuthError('invalid_client', 'unknown client');
     }
-    if (!redirectUriMatches(client.redirectUris, redirectUri)) {
+    if (redirectUri !== undefined && !redirectUriMatches(client.redirectUris, redirectUri)) {
       if (requestUri !== undefined) {
         throw new OAuthError('invalid_request', 'redirect_uri not registered for this client');
       }
@@ -893,25 +896,21 @@ export function registerOAuthRoutes(
     }
 
     // RFC 9101: resolve the request object before trusting any authorization parameter.
-    const requestObject = single(params, 'request');
     const requiredSigned = deps.requireSignedRequestObject === true || client.requireSignedRequestObject === true;
-    if (requestObject !== undefined && requiredSigned) {
-      let alg: string | undefined;
-      try { alg = decodeProtectedHeader(requestObject).alg; } catch { alg = undefined; }
-      if (!(REQUEST_OBJECT_SIGNING_ALGS as readonly string[]).includes(alg ?? '')) throw new OAuthError('invalid_request', 'a signed request object is required');
-    }
-    let effectiveRedirectUri = redirectUri;
+    let effectiveRedirectUri: string | undefined = redirectUri;
     if (requestObject !== undefined) {
       const claims = await verifyJar(requestObject, client, `${deps.issuer}/oauth/authorize`, deps.clock.now());
       params = mergeJarParams(params, claims, client);
       const effectiveRedirect = single(params, 'redirect_uri');
-      if (effectiveRedirect !== undefined && !redirectUriMatches(client.redirectUris, effectiveRedirect)) {
-        throw new OAuthError('invalid_request', 'JAR redirect_uri is not registered for this client');
+      if (!effectiveRedirect) throw new OAuthError('invalid_request', 'redirect_uri is required');
+      if (!redirectUriMatches(client.redirectUris, effectiveRedirect)) {
+        throw new OAuthError('invalid_request_object', 'JAR redirect_uri is not registered for this client');
       }
-      if (effectiveRedirect !== undefined) effectiveRedirectUri = effectiveRedirect;
+      effectiveRedirectUri = effectiveRedirect;
     } else if (requiredSigned) {
       throw new OAuthError('invalid_request', 'request object is required for this client');
     }
+    if (!effectiveRedirectUri) throw new OAuthError('invalid_request', 'redirect_uri is required');
 
     // Resolve response_mode from the effective parameters: JAR/PAR values have
     // already replaced the query at this point, so their claim wins. An invalid
@@ -1212,9 +1211,11 @@ export function registerOAuthRoutes(
       const resources = extractResources(form);
       checkResources(client, resources);
 
+      const authorizationDetails = parseAuthorizationDetails(single(form, 'authorization_details'),
+        client.authorizationDetailsTypesSupported ?? deps.authorizationDetailsTypesSupported ?? []);
       const iat = deps.clock.now();
       const atJti = deps.random.token(16);
-      const accessToken = await signAccessToken(deps, client, { subject: client.clientId, iat, jti: atJti, scope, jkt, resources, x5t });
+      const accessToken = await signAccessToken(deps, client, { subject: client.clientId, iat, jti: atJti, scope, jkt, resources, x5t, authorizationDetails });
 
       await deps.store.saveAccessToken({
         jti: atJti, clientId: client.clientId, subject: client.clientId,
@@ -1226,6 +1227,7 @@ export function registerOAuthRoutes(
         token_type: jkt ? 'DPoP' : 'Bearer',
         expires_in: ACCESS_TOKEN_TTL_SECONDS,
         ...(scope ? { scope } : {}),
+        ...(authorizationDetails ? { authorization_details: authorizationDetails } : {}),
       });
     }
 

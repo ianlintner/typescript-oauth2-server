@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import type { FastifyInstance } from 'fastify';
-import { createLocalJWKSet, exportPKCS8, generateKeyPair, jwtVerify } from 'jose';
+import { SignJWT, createLocalJWKSet, exportJWK, exportPKCS8, generateKeyPair, jwtVerify } from 'jose';
 import { consentAll } from '../src/oauth.js';
 import type { ClientRecord, Clock } from '../src/ports.js';
 import { cryptoRandom } from '../src/runtime.js';
@@ -23,11 +23,19 @@ async function setup() {
   const base: Omit<ClientRecord, 'clientId' | 'clientSecretHash'> = {
     redirectUris: [CB], grantTypes: ['authorization_code'], scopes: ['read', 'openid'], enabled: true,
   };
-  await store.saveClient({ ...base, clientId: 'pub', clientSecretHash: null });
+  const { privateKey: jarPrivateKey, publicKey: jarPublicKey } = await generateKeyPair('ES256', { extractable: true });
+  const jarJwk = await exportJWK(jarPublicKey);
+  await store.saveClient({ ...base, clientId: 'pub', clientSecretHash: null,
+    jwks: { keys: [{ ...jarJwk, kid: 'pub-key', use: 'sig' }] } });
+  const jar = async (extra: Record<string, unknown> = {}) => new SignJWT({
+    iss: 'pub', aud: `${ISSUER}/oauth/authorize`, exp: 2_000_000, iat: 1_000_000,
+    response_type: 'code', client_id: 'pub', redirect_uri: CB,
+    code_challenge: CHALLENGE, code_challenge_method: 'S256', ...extra,
+  }).setProtectedHeader({ alg: 'ES256', kid: 'pub-key' }).sign(jarPrivateKey);
   const clock: Clock = { now: () => 1_000_000 };
   const server = buildServer({ store, signer, clock, random: cryptoRandom, issuer: ISSUER,
     authenticate: async () => 'user-1', consent: consentAll('user-1') });
-  return { server, store, signer };
+  return { server, store, signer, jar };
 }
 
 function authz(server: FastifyInstance, extra: Record<string, string> = {}) {
@@ -142,14 +150,9 @@ test('unknown response_mode is a direct 400 invalid_request with no redirect', a
 
 test('JAR response_mode claim overrides the query parameter, including for errors and PAR', async () => {
   const s = await setup();
-  const jar = async (mode: string, responseType = 'code') => {
-    const enc = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
-    return `${enc({ alg: 'none' })}.${enc({
-      iss: 'pub', aud: `${ISSUER}/oauth/authorize`, exp: 2_000_000,
-      response_type: responseType, client_id: 'pub', redirect_uri: CB, state: 'jar-state',
-      code_challenge: CHALLENGE, code_challenge_method: 'S256', response_mode: mode,
-    })}.`;
-  };
+  const jar = async (mode: string, responseType = 'code') => s.jar({
+    response_type: responseType, state: 'jar-state', response_mode: mode,
+  });
   const ok = await authz(s.server, { request: await jar('fragment'), response_mode: 'query' });
   assert.equal(ok.statusCode, 302, ok.body);
   assert.equal(fragmentParams(ok).get('state'), 'jar-state');
@@ -217,18 +220,10 @@ test('discovery advertises all supported response modes and RFC 9207 iss', async
 
 test('a non-string JAR response_mode claim is rejected, never silently dropped to query', async () => {
   const s = await setup();
-  const enc = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
-  // RFC 9101 §4: authorization parameters in the request object are strings. A
-  // JSON array or number must be a malformed request, not a fallback to query.
   for (const mode of [['form_post'], 123]) {
-    const jar = `${enc({ alg: 'none' })}.${enc({
-      iss: 'pub', aud: `${ISSUER}/oauth/authorize`, exp: 2_000_000,
-      response_type: 'code', client_id: 'pub', redirect_uri: CB, state: 'jar-state',
-      code_challenge: CHALLENGE, code_challenge_method: 'S256', response_mode: mode,
-    })}.`;
-    const res = await authz(s.server, { request: jar });
+    const res = await authz(s.server, { request: await s.jar({ response_mode: mode }) });
     assert.equal(res.statusCode, 400, `mode=${JSON.stringify(mode)}`);
-    assert.equal(res.json().error, 'invalid_request');
+    assert.equal(res.json().error, 'invalid_request_object');
     assert.equal(res.headers.location, undefined, 'must not redirect to a query delivery');
   }
   await done(s);
@@ -239,21 +234,22 @@ test('a numeric max_age JAR claim is normalized and honored; unsupported native 
   const signer = await createJoseSigner(await exportPKCS8(privateKey), 'k1');
   const store2 = new SqliteStore(':memory:');
   await store2.init();
-  await store2.saveClient({ redirectUris: [CB], grantTypes: ['authorization_code'], scopes: ['read', 'openid'], enabled: true, clientId: 'pub', clientSecretHash: null });
-  const enc = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
-  const jar = (extra: Record<string, unknown>) => `${enc({ alg: 'none' })}.${enc({
-    iss: 'pub', aud: `${ISSUER}/oauth/authorize`, exp: 2_000_000,
+  const { privateKey: jarPrivateKey, publicKey: jarPublicKey } = await generateKeyPair('ES256', { extractable: true });
+  const jarJwk = await exportJWK(jarPublicKey);
+  await store2.saveClient({ redirectUris: [CB], grantTypes: ['authorization_code'], scopes: ['read', 'openid'], enabled: true, clientId: 'pub', clientSecretHash: null,
+    jwks: { keys: [{ ...jarJwk, kid: 'pub-key', use: 'sig' }] } });
+  const jar = (extra: Record<string, unknown>) => new SignJWT({
+    iss: 'pub', aud: `${ISSUER}/oauth/authorize`, exp: 2_000_000, iat: 1_000_000,
     response_type: 'code', client_id: 'pub', redirect_uri: CB, state: 'typed-state',
-    code_challenge: CHALLENGE, code_challenge_method: 'S256', response_mode: 'fragment',
-    ...extra,
-  })}.`;
+    code_challenge: CHALLENGE, code_challenge_method: 'S256', response_mode: 'fragment', ...extra,
+  }).setProtectedHeader({ alg: 'ES256', kid: 'pub-key' }).sign(jarPrivateKey);
 
   // RFC 9101 §4: max_age is a JSON number. With a fresh session (authTime ==
   // clock) it is honored (a code is issued and redeems), proving the number was
   // normalized to a valid decimal string that the session-age check accepted.
   const fresh = buildServer({ store: store2, signer, clock: { now: () => 1_000_000 }, random: cryptoRandom, issuer: ISSUER,
     authenticate: async () => 'user-1', consent: consentAll('user-1'), authTime: () => 1_000_000 });
-  const ok = await authz(fresh, { request: jar({ max_age: 86400 }) });
+  const ok = await authz(fresh, { request: await jar({ max_age: 86400 }) });
   assert.equal(ok.statusCode, 302, ok.body);
   assert.equal(fragmentParams(ok).get('state'), 'typed-state');
   assert.equal(fragmentParams(ok).get('iss'), ISSUER);
@@ -266,18 +262,18 @@ test('a numeric max_age JAR claim is normalized and honored; unsupported native 
   // A number that would stringify in exponent notation is not a valid max_age;
   // it must be rejected outright rather than normalized to "1e+21" and then
   // surfacing as a mismatched /^\d+$/ redirect error.
-  const exp = await authz(fresh, { request: jar({ max_age: 1e21 }) });
+  const exp = await authz(fresh, { request: await jar({ max_age: 1e21 }) });
   assert.equal(exp.statusCode, 400, exp.body);
-  assert.equal(exp.json().error, 'invalid_request');
+  assert.equal(exp.json().error, 'invalid_request_object');
 
   // claims (OIDC Core §5.5, an object) and resource (RFC 8707 §2.1, an array)
   // have no consumer in this SUT's authorize pipeline, so their native forms are
   // rejected loudly rather than silently dropped (a code must never be issued
   // while ignoring a requested resource or claim).
   for (const bad of [{ claims: { id_token: { email: null } } }, { resource: ['https://api.example'] }]) {
-    const res = await authz(fresh, { request: jar(bad) });
+    const res = await authz(fresh, { request: await jar(bad) });
     assert.equal(res.statusCode, 400, `${JSON.stringify(bad)} must be rejected, got ${res.statusCode}: ${res.body}`);
-    assert.equal(res.json().error, 'invalid_request');
+    assert.equal(res.json().error, 'invalid_request_object');
     assert.equal(res.headers.location, undefined);
   }
 
@@ -287,17 +283,14 @@ test('a numeric max_age JAR claim is normalized and honored; unsupported native 
 
 test('a native authorization_details object in a JAR is reported as invalid_authorization_details', async () => {
   const s = await setup();
-  const enc = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
   // RFC 9396 §2: authorization_details must be a JSON array. A native object
   // must yield invalid_authorization_details delivered through the selected
   // response mode (parity with a pre-serialized string that fails parsing),
-  // not a bare invalid_request.
-  const jar = `${enc({ alg: 'none' })}.${enc({
-    iss: 'pub', aud: `${ISSUER}/oauth/authorize`, exp: 2_000_000,
-    response_type: 'code', client_id: 'pub', redirect_uri: CB, state: 'rar-state',
-    code_challenge: CHALLENGE, code_challenge_method: 'S256', response_mode: 'fragment',
+  // not a bare invalid_request_object.
+  const jar = await s.jar({
+    state: 'rar-state', response_mode: 'fragment',
     authorization_details: { type: 'not-an-array' },
-  })}.`;
+  });
   const res = await authz(s.server, { request: jar });
   assert.equal(res.statusCode, 302, res.body);
   const frag = fragmentParams(res);
@@ -338,15 +331,10 @@ test('an unsupported top-level response_mode is rejected at PAR push time with 4
 
 test('a nested JAR inside a PAR push is rejected at push time with 400', async () => {
   const s = await setup();
-  const enc = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
   // This port does not support JAR-inside-PAR (RFC 9126 §4) because push-time
   // validation needs top-level response_type/redirect_uri/code_challenge. The
   // nested request is rejected explicitly, not dropped or deferred.
-  const jar = `${enc({ alg: 'none' })}.${enc({
-    iss: 'pub', aud: `${ISSUER}/oauth/authorize`, exp: 2_000_000,
-    response_type: 'code', client_id: 'pub', redirect_uri: CB, state: 'jar-in-par-state',
-    code_challenge: CHALLENGE, code_challenge_method: 'S256', response_mode: 'fragment',
-  })}.`;
+  const jar = await s.jar({ state: 'jar-in-par-state', response_mode: 'fragment' });
   // Complete outer authorization parameters, so that without the nested-JAR
   // guard the push would succeed (201). The rejection below can therefore only
   // come from the explicit `request`-inside-PAR guard, not a missing-parameter
