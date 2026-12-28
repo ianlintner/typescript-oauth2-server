@@ -922,14 +922,10 @@ export function registerOAuthRoutes(
       // unsigned (alg=none) or otherwise malformed JAR must always yield
       // invalid_request_object, never be preempted by an outer redirect_uri check.
       const claims = await verifyJar(requestObject, client, `${deps.issuer}/oauth/authorize`, deps.clock.now());
-      // mergeJarParams compares the duplicate outer redirect_uri against the signed
-      // claim with exact equality (loopback exception applies only to registration).
-      const outerRedirect = redirectUri;
+      // mergeJarParams rejects a duplicate or mismatched outer redirect_uri with
+      // invalid_request_object (exact equality; loopback exception only for registration).
       params = mergeJarParams(params, claims, client);
       const effectiveRedirect = single(params, 'redirect_uri');
-      if (outerRedirect !== undefined && effectiveRedirect !== undefined && outerRedirect !== effectiveRedirect) {
-        throw new OAuthError('invalid_request_object', 'JAR redirect_uri does not match the outer request');
-      }
       // Missing effective redirect_uri is a malformed authorization request
       // ('invalid_request'); a present but unregistered/mismatched JAR redirect
       // is a request-object failure ('invalid_request_object').

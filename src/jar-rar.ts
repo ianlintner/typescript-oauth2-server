@@ -8,7 +8,13 @@ export const REQUEST_OBJECT_SIGNING_ALGS = ['RS256', 'ES256', 'ML-DSA-44', 'ML-D
 
 /** RFC 9396 §2/§5: authorization_details must be a JSON array of typed objects with well-formed common fields. */
 const RAR_STRING_ARRAY_FIELDS = ['locations', 'actions', 'datatypes', 'privileges'] as const;
-/** Bound serialized details: an oversized claim would mint a token over the server's 64 KiB limit. */
+/**
+ * Cap on the serialized authorization_details (8 KiB). Deliberately well under
+ * the server's 64 KiB request-body limit (src/server.ts DEFAULT_BODY_LIMIT):
+ * the details are embedded as a JWT claim (base64url expands them ~4/3) and
+ * echoed in the token response, so bounding them keeps every minted access
+ * token presentable back to /oauth/introspect and /oauth/revoke.
+ */
 const RAR_MAX_BYTES = 8 * 1024;
 export function parseAuthorizationDetails(raw: string | undefined, allowedTypes: readonly string[] | undefined): unknown[] | undefined {
   if (raw === undefined) return undefined;
@@ -82,12 +88,7 @@ export async function verifyJar(request: string, client: ClientRecord, authoriza
   if (claims.request !== undefined || claims.request_uri !== undefined) {
     throw new OAuthError('invalid_request_object', 'a request object must not contain nested request or request_uri claims');
   }
-  // RFC 9101 §4/§6.2: exp is the replay bound. `iat` and `typ` remain optional
-  // for backwards compatibility with existing request-object senders (RFC 9101
-  // does not require them); the signed iss/aud/exp checks below still bind each
-  // object to this client and endpoint. A captured request= URL is therefore
-  // valid only until exp, and an object with nested request/request_uri is
-  // never accepted (checked above).
+  // exp is the replay bound; iat/typ stay optional for existing senders.
   const iss = claims.iss;
   if (typeof iss !== 'string' || iss !== client.clientId) {
     throw new OAuthError('invalid_request_object', "JAR 'iss' claim must equal client_id");
@@ -131,16 +132,9 @@ export async function verifyJar(request: string, client: ClientRecord, authoriza
     throw new OAuthError('invalid_request_object', `Unsupported alg '${String(alg)}' for JAR`);
   }
 
-  // Authorization parameters carried in a request object have per-claim JSON
-  // types (RFC 9101 §4). Most are strings. Two claims need special handling:
-  //   max_age                -> JSON number  (RFC 9101 §4, e.g. 86400), normalized
-  //                             to its decimal string so the session-age check in
-  //                             oauth.ts applies.
-  //   authorization_details  -> JSON array (RFC 9396 §2), also accepted as a
-  //                             pre-serialized string (the outer query form).
-  // Everything else — including `resource` (RFC 8707 §2.1) and `claims` (OIDC
-  // Core §5.5) — has no consumer in this SUT's authorize pipeline, so a native
-  // array/object form is rejected loudly rather than silently dropped.
+  // RFC 9101 §4 per-claim JSON types. max_age is a JSON number (normalized to
+  // decimal string); authorization_details is a JSON array or pre-serialized
+  // string; every other claim must be a string (native arrays/objects rejected).
   const merged: Record<string, string> = {};
   for (const key of JAR_CLAIM_KEYS) {
     const value = claims[key];
@@ -167,10 +161,8 @@ export async function verifyJar(request: string, client: ClientRecord, authoriza
       else throw new OAuthError('invalid_request_object', `JAR 'max_age' claim must be a non-negative integer`);
       continue;
     }
-    // Everything else is a plain string authorization parameter. A non-string
-    // claim (e.g. response_mode=["form_post"] or =123, claims={}, resource=[..])
-    // is a malformed request, not a value to silently drop — dropping it would
-    // fall back to query delivery and expose codes through an unintended channel.
+    // Non-string claim (e.g. response_mode=[..], claims={}, resource=[..]) is
+    // malformed, not silently dropped (dropping could fall back to query delivery).
     if (typeof value !== 'string') {
       throw new OAuthError('invalid_request_object', `JAR '${key}' claim must be a string`);
     }
@@ -194,16 +186,16 @@ export function mergeJarParams(params: URLSearchParams, jarClaims: Record<string
   if (outerClientId !== undefined && outerClientId !== client.clientId) {
     throw new OAuthError('invalid_request', 'JAR client_id does not match the outer request');
   }
-  // RFC 9101 §4/§6.3: client_id is a required claim of the request object. The
-  // outer query parameter only selects which client must have signed the object;
-  // it never supplies a missing signed value.
+  // RFC 9101 §4/§6.3: client_id and redirect_uri are required signed claims; the
+  // outer query never supplies them. A missing required claim is a request-object
+  // failure like any verifyJar rejection: non-redirectable invalid_request_object.
   const signedClientId = jarClaims.client_id;
   if (signedClientId === undefined) {
-    throw new OAuthError('invalid_request', "JAR 'client_id' claim is required");
+    throw new OAuthError('invalid_request_object', "JAR 'client_id' claim is required");
   }
   const signedRedirect = jarClaims.redirect_uri;
   if (signedRedirect === undefined) {
-    throw new OAuthError('invalid_request', "JAR 'redirect_uri' claim is required");
+    throw new OAuthError('invalid_request_object', "JAR 'redirect_uri' claim is required");
   }
   // The loopback exception belongs only to matching the signed redirect_uri
   // against the registered list. A duplicate supplied in the outer query must
@@ -211,8 +203,11 @@ export function mergeJarParams(params: URLSearchParams, jarClaims: Record<string
   if (!redirectUriMatches(client.redirectUris, signedRedirect)) {
     throw new OAuthError('invalid_request_object', 'JAR redirect_uri is not registered for this client');
   }
-  const outerRedirect = singleParam(params, 'redirect_uri');
-  if (outerRedirect !== undefined && outerRedirect !== signedRedirect) {
+  const outerRedirects = params.getAll('redirect_uri');
+  if (outerRedirects.length > 1) {
+    throw new OAuthError('invalid_request_object', 'duplicate redirect_uri in the outer request');
+  }
+  if (outerRedirects.length === 1 && outerRedirects[0] !== signedRedirect) {
     throw new OAuthError('invalid_request_object', 'JAR redirect_uri does not match the outer request');
   }
   const merged = new URLSearchParams();
@@ -226,3 +221,5 @@ function singleParam(params: URLSearchParams, key: string): string | undefined {
   const values = params.getAll(key);
   return values.length === 1 ? values[0] : undefined;
 }
+
+
