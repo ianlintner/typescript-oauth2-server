@@ -902,6 +902,9 @@ export function registerOAuthRoutes(
       const claims = await verifyJar(requestObject, client, `${deps.issuer}/oauth/authorize`, deps.clock.now());
       params = mergeJarParams(params, claims, client);
       const effectiveRedirect = single(params, 'redirect_uri');
+      // Missing effective redirect_uri is a malformed authorization request
+      // ('invalid_request'); a present but unregistered/mismatched JAR redirect
+      // is a request-object failure ('invalid_request_object').
       if (!effectiveRedirect) throw new OAuthError('invalid_request', 'redirect_uri is required');
       if (!redirectUriMatches(client.redirectUris, effectiveRedirect)) {
         throw new OAuthError('invalid_request_object', 'JAR redirect_uri is not registered for this client');

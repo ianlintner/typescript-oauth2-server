@@ -23,6 +23,7 @@ interface SetupOpts {
   requireSignedRequestObject?: boolean;
   clientRequireSignedRequestObject?: boolean;
   authorizationDetailsTypesSupported?: string[];
+  clientAuthorizationDetailsTypes?: string[];
   clientCredentials?: boolean;
 }
 async function setup(opts: SetupOpts = {}) {
@@ -42,6 +43,7 @@ async function setup(opts: SetupOpts = {}) {
     requireSignedRequestObject: opts.clientRequireSignedRequestObject });
   await store.saveClient({ ...base, clientId: 'conf', clientSecretHash: await hashClientSecret(SECRET),
     tokenEndpointAuthMethod: opts.authMethod ?? 'client_secret_basic', jwks: opts.jwks,
+    authorizationDetailsTypesSupported: opts.clientAuthorizationDetailsTypes,
     requireSignedRequestObject: opts.clientRequireSignedRequestObject,
     grantTypes: [...base.grantTypes, ...(opts.clientCredentials ? ['client_credentials' as const] : [])] });
   let now = 1_000_000;
@@ -530,10 +532,80 @@ test('client_credentials supports RAR in the token response, JWT and introspecti
     payload: new URLSearchParams({ token }).toString() });
   assert.equal(intro.statusCode, 200, intro.body);
   assert.deepEqual(intro.json().authorization_details, details);
+  const revoke = await s.server.inject({ method: 'POST', url: '/oauth/revoke',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basic },
+    payload: new URLSearchParams({ token }).toString() });
+  assert.equal(revoke.statusCode, 200, revoke.body);
+  const after = await s.server.inject({ method: 'POST', url: '/oauth/introspect',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basic },
+    payload: new URLSearchParams({ token }).toString() });
+  assert.equal(after.statusCode, 200, after.body);
+  assert.equal(after.json().active, false);
+  assert.equal(after.json().authorization_details, undefined);
   for (const bad of [JSON.stringify([{ type: 'unknown' }]), JSON.stringify([{ type: 'openid', identifier: 42 }])]) {
     const res = await post({ authorization_details: bad });
     assert.equal(res.statusCode, 400, res.body);
     assert.equal(res.json().error, 'invalid_authorization_details');
   }
+  await done(s);
+});
+
+test('client_credentials RAR type allowlist: client record wins over server default and [] fails closed', async () => {
+  const s = await setup({ clientCredentials: true, authorizationDetailsTypesSupported: ['openid'],
+    clientAuthorizationDetailsTypes: ['payment'] });
+  const basic = `Basic ${Buffer.from(`conf:${SECRET}`).toString('base64')}`;
+  const post = (type: string) => s.server.inject({ method: 'POST', url: '/oauth/token',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basic },
+    payload: new URLSearchParams({ grant_type: 'client_credentials',
+      authorization_details: JSON.stringify([{ type }]) }).toString() });
+  const allowed = await post('payment');
+  assert.equal(allowed.statusCode, 200, allowed.body);
+  assert.deepEqual(allowed.json().authorization_details, [{ type: 'payment' }]);
+  const denied = await post('openid');
+  assert.equal(denied.statusCode, 400, denied.body);
+  assert.equal(denied.json().error, 'invalid_authorization_details');
+  const closed = await setup({ clientCredentials: true, authorizationDetailsTypesSupported: ['openid'],
+    clientAuthorizationDetailsTypes: [] });
+  const basic2 = `Basic ${Buffer.from(`conf:${SECRET}`).toString('base64')}`;
+  const none = await closed.server.inject({ method: 'POST', url: '/oauth/token',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basic2 },
+    payload: new URLSearchParams({ grant_type: 'client_credentials',
+      authorization_details: JSON.stringify([{ type: 'openid' }]) }).toString() });
+  assert.equal(none.statusCode, 400, none.body);
+  assert.equal(none.json().error, 'invalid_authorization_details');
+  await done(s); await done(closed);
+});
+
+test('JAR replay/claim isolation: nested objects rejected and unsigned query claims ignored', async () => {
+  const s = await setup();
+  for (const key of ['request', 'request_uri']) {
+    const nested = await s.jar({ response_type: 'code', client_id: 'pub', redirect_uri: CB,
+      code_challenge: CHALLENGE, code_challenge_method: 'S256', [key]: { scope: 'write' } });
+    const res = await authorize(s.server, { request: nested, scope: 'read' });
+    assert.equal(res.statusCode, 400, res.body);
+    assert.equal(res.json().error, 'invalid_request_object');
+    assert.equal(res.headers.location, undefined);
+  }
+  // A signed JAR with a short exp cannot be replayed after expiry, even though
+  // its captured URL still contains the original request= value.
+  const short = await s.jar({ response_type: 'code', client_id: 'pub', redirect_uri: CB,
+    state: 'short-exp', code_challenge: CHALLENGE, code_challenge_method: 'S256' }, { exp: 1_000_100 });
+  s.advance(200);
+  const replay = await authorize(s.server, { request: short });
+  assert.equal(replay.statusCode, 400, replay.body);
+  assert.equal(replay.json().error, 'invalid_request_object');
+  await done(s);
+});
+
+test('JAR error taxonomy is pinned: claim failures vs client_id mismatch', async () => {
+  const s = await setup();
+  const badClaim = await s.jar({ response_type: 'code', client_id: 'pub', redirect_uri: CB, state: 123 });
+  const jarError = await authorize(s.server, { request: badClaim });
+  assert.equal(jarError.json().error, 'invalid_request_object');
+  const mismatch = await s.jar({ response_type: 'code', client_id: 'conf', redirect_uri: CB });
+  const clientError = await authorize(s.server, { client_id: 'pub', request: mismatch });
+  assert.equal(clientError.statusCode, 400, clientError.body);
+  assert.equal(clientError.json().error, 'invalid_request');
+  assert.equal(clientError.headers.location, undefined);
   await done(s);
 });

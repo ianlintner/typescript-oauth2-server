@@ -75,6 +75,12 @@ export async function verifyJar(request: string, client: ClientRecord, authoriza
   if (claims.request !== undefined || claims.request_uri !== undefined) {
     throw new OAuthError('invalid_request_object', 'a request object must not contain nested request or request_uri claims');
   }
+  // RFC 9101 §4/§6.2: exp is the replay bound. `iat` and `typ` remain optional
+  // for backwards compatibility with existing request-object senders (RFC 9101
+  // does not require them); the signed iss/aud/exp checks below still bind each
+  // object to this client and endpoint. A captured request= URL is therefore
+  // valid only until exp, and an object with nested request/request_uri is
+  // never accepted (checked above).
   const iss = claims.iss;
   if (typeof iss !== 'string' || iss !== client.clientId) {
     throw new OAuthError('invalid_request_object', "JAR 'iss' claim must equal client_id");
@@ -163,6 +169,9 @@ export async function verifyJar(request: string, client: ClientRecord, authoriza
  */
 export function mergeJarParams(params: URLSearchParams, jarClaims: Record<string, string>, client: ClientRecord): URLSearchParams {
   if (jarClaims.client_id !== undefined && jarClaims.client_id !== client.clientId) {
+    // Deliberately 'invalid_request': RFC 9101 §6.3 and the pinned conformance
+    // scenario extended-grants.jar/client-id-match require this class; only
+    // malformed/unsigned JAR claim failures use 'invalid_request_object'.
     throw new OAuthError('invalid_request', "JAR 'iss' claim must equal client_id");
   }
   const outerClientId = singleParam(params, 'client_id');
