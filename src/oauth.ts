@@ -60,7 +60,6 @@ export type ConsentHook = (subject: string, clientId: string, request: ConsentRe
 export interface AuthorizationDetailsPolicy {
   authorize?: ((subject: string, clientId: string, details: readonly unknown[]) => boolean) | undefined;
   clientCredentials?: ((clientId: string, details: readonly unknown[]) => boolean) | undefined;
-  device?: ((subject: string, clientId: string, details: readonly unknown[]) => boolean) | undefined;
 }
 
 /** Canonical key for authorization_details (independent of JSON spelling). */

@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import { SignJWT, exportPKCS8, generateKeyPair, type JWK } from 'jose';
 import { hashClientSecret } from '../src/client-auth.js';
-import { consentAll, type AuthorizationDetailsPolicy } from '../src/oauth.js';
+import { consentAll, type AuthorizationDetailsPolicy, type ConsentHook } from '../src/oauth.js';
 import type { ClientRecord } from '../src/ports.js';
 import { cryptoRandom } from '../src/runtime.js';
 import { createJoseSigner } from '../src/signer.js';
@@ -28,6 +28,8 @@ interface SetupOpts {
   clientCredentials?: boolean;
   authorizationDetailsPolicy?: AuthorizationDetailsPolicy;
   registered?: boolean;
+  consent?: ConsentHook;
+  device?: boolean;
 }
 async function setup(opts: SetupOpts = {}) {
   const { privateKey } = await generateKeyPair('ES256', { extractable: true });
@@ -46,18 +48,20 @@ async function setup(opts: SetupOpts = {}) {
     authorizationDetailsTypesSupported: opts.clientAuthorizationDetailsTypes,
     requireSignedRequestObject: opts.clientRequireSignedRequestObject,
     ...(opts.registered ? { registration: { tokenHash: 'h', issuedAt: 1_000_000, metadata: {} } } : {}),
-    grantTypes: [...base.grantTypes, ...(opts.clientCredentials ? ['client_credentials' as const] : [])] });
+    grantTypes: [...base.grantTypes, ...(opts.clientCredentials ? ['client_credentials' as const] : []),
+      ...(opts.device ? ['urn:ietf:params:oauth:grant-type:device_code' as const] : [])] });
   // RFC 9396 §6: an allowlisted type is not approval of its values; the default policy approves only these fixtures.
   const j = (d: readonly unknown[]) => JSON.stringify(d);
   const approve = opts.authorizationDetailsPolicy ?? {
     authorize: (_s: string, _c: string, d: readonly unknown[]) => j(d) === j(RAR) || j(d) === j([{ type: 'openid', actions: ['read'] }]),
-    clientCredentials: (_c: string, d: readonly unknown[]) => /^\[\{"type":"(payment|openid)"/.test(j(d)),
+    clientCredentials: (_c: string, d: readonly unknown[]) => j(d) === j([{ type: 'payment' }])
+      || j(d) === j([{ type: 'openid', actions: ['read'] }]) || j(d) === j([{ type: 'openid', actions: ['x'.repeat(7_900)] }]),
   };
   let now = 1_000_000;
   // Deps (server.ts) is outside the write allowlist: buildServer forwards these verbatim to registerOAuthRoutes.
   const deps: Parameters<typeof buildServer>[0] & { authorizationDetailsPolicy?: AuthorizationDetailsPolicy;
     autoApproveRegisteredClients?: boolean | undefined } = { store, signer, clock: { now: () => now }, random: cryptoRandom,
-    issuer: ISSUER, authenticate: async () => 'user-1', consent: consentAll('user-1'), authorizationDetailsPolicy: approve,
+    issuer: ISSUER, authenticate: async () => 'user-1', consent: opts.consent ?? consentAll('user-1'), authorizationDetailsPolicy: approve,
     authorizationDetailsTypesSupported: opts.authorizationDetailsTypesSupported, autoApproveRegisteredClients: opts.registered,
     requireSignedRequestObject: opts.requireSignedRequestObject };
   const server = buildServer(deps);
@@ -77,8 +81,7 @@ function authorize(server: FastifyInstance, extra: Record<string, string> = {}) 
 
 async function codeFrom(res: { statusCode: number; headers: Record<string, unknown>; body: string }): Promise<string> {
   assert.equal(res.statusCode, 302, res.body);
-  const code = new URL(res.headers.location as string).searchParams.get('code');
-  assert.ok(code);
+  const code = new URL(res.headers.location as string).searchParams.get('code'); assert.ok(code);
   return code;
 }
 
@@ -126,14 +129,11 @@ test('JAR request object is the sole source of authorization parameters (RFC 910
     nonce: 'query-nonce', login_hint: 'attacker@example.test',
   });
   assert.equal(res.statusCode, 302, res.body);
-  const loc = new URL(res.headers.location as string);
-  assert.equal(loc.searchParams.get('state'), 'jar-state', 'unsigned state must not override the JAR');
-  const code = loc.searchParams.get('code');
-  assert.ok(code);
+  const loc = new URL(res.headers.location as string); assert.equal(loc.searchParams.get('state'), 'jar-state', 'unsigned state must not override the JAR');
+  const code = loc.searchParams.get('code'); assert.ok(code);
   const record = await s.store.consumeAuthorizationCode(
     createHash('sha256').update(code).digest('hex'), 1_000_000 + 1);
-  assert.equal(record?.scope, 'read', 'unsigned query scope must not be merged');
-  assert.equal(record?.nonce, null, 'unsigned query nonce must not be merged');
+  assert.equal(record?.scope, 'read', 'unsigned query scope must not be merged'); assert.equal(record?.nonce, null, 'unsigned query nonce must not be merged');
   assert.deepEqual(record?.authorizationDetails, RAR, 'unsigned query RAR must not be merged');
   await done(s);
 });
@@ -147,14 +147,11 @@ test('JAR signed request object still succeeds when query adds unsigned extras',
   const res = await authorize(s.server, { request: jar, prompt: 'login', max_age: '0',
     login_hint: 'attacker@example.test' });
   assert.equal(res.statusCode, 302, res.body);
-  const loc = new URL(res.headers.location as string);
-  assert.equal(loc.searchParams.get('state'), 'jar-state');
-  const code = loc.searchParams.get('code');
-  assert.ok(code);
+  const loc = new URL(res.headers.location as string); assert.equal(loc.searchParams.get('state'), 'jar-state');
+  const code = loc.searchParams.get('code'); assert.ok(code);
   const record = await s.store.consumeAuthorizationCode(
     createHash('sha256').update(code).digest('hex'), 1_000_000 + 1);
-  assert.deepEqual(record?.authorizationDetails, RAR);
-  assert.equal(record?.nonce, 'jar-nonce');
+  assert.deepEqual(record?.authorizationDetails, RAR); assert.equal(record?.nonce, 'jar-nonce');
   await done(s);
 });
 
@@ -165,11 +162,9 @@ test('RAR authorization_details are returned in the token response and survive r
     headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: confBasic() },
     payload: new URLSearchParams(params).toString() });
   const exchanged = await post({ grant_type: 'authorization_code', code, redirect_uri: CB, code_verifier: VERIFIER });
-  assert.equal(exchanged.statusCode, 200, exchanged.body);
-  assert.deepEqual(exchanged.json().authorization_details, RAR);
+  assert.equal(exchanged.statusCode, 200, exchanged.body); assert.deepEqual(exchanged.json().authorization_details, RAR);
   const refresh = await post({ grant_type: 'refresh_token', refresh_token: exchanged.json().refresh_token });
-  assert.equal(refresh.statusCode, 200, refresh.body);
-  assert.deepEqual(refresh.json().authorization_details, RAR);
+  assert.equal(refresh.statusCode, 200, refresh.body); assert.deepEqual(refresh.json().authorization_details, RAR);
   await done(s);
 });
 
@@ -184,11 +179,8 @@ test('RAR refresh rotation is revoked when the grant is revoked by a replayed pa
     payload: new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: CB, code_verifier: VERIFIER }).toString() });
   assert.equal(exchange.statusCode, 200, exchange.body);
   const originalRt = exchange.json().refresh_token;
-  const rotated = await post(originalRt);
-  assert.equal(rotated.statusCode, 200, rotated.body);
-  assert.deepEqual(rotated.json().authorization_details, RAR);
-  assert.equal((await post(originalRt)).statusCode, 400);
-  assert.equal((await post(rotated.json().refresh_token)).statusCode, 400);
+  const rotated = await post(originalRt); assert.equal(rotated.statusCode, 200, rotated.body); assert.deepEqual(rotated.json().authorization_details, RAR);
+  assert.equal((await post(originalRt)).statusCode, 400); assert.equal((await post(rotated.json().refresh_token)).statusCode, 400);
   await done(s);
 });
 
@@ -196,8 +188,7 @@ test('JAR rejects tampered signed request objects and wrong client issuer', asyn
   const s = await setup();
   const bad = await s.jar({ response_type: 'code', redirect_uri: CB });
   const tampered = bad.slice(0, -3) + (bad.at(-3) === 'A' ? 'B' : 'A') + bad.slice(-2);
-  const res = await authorize(s.server, { request: tampered });
-  assert.equal(res.statusCode, 400, res.body); assert.equal(res.json().error, 'invalid_request_object');
+  const res = await authorize(s.server, { request: tampered }); assert.equal(res.statusCode, 400, res.body); assert.equal(res.json().error, 'invalid_request_object');
   const res2 = await authorize(s.server, { request: await s.jar({ response_type: 'code', redirect_uri: CB }, { iss: 'attacker' }) });
   assert.equal(res2.statusCode, 400, res2.body); assert.equal(res2.json().error, 'invalid_request_object');
   await done(s);
@@ -224,8 +215,7 @@ test('JAR RS256 verifies against registered client JWKS using kid', async () => 
   const res = await s.server.inject({ method: 'GET', url: `/oauth/authorize?${new URLSearchParams({
     response_type: 'code', client_id: 'conf', redirect_uri: CB, code_challenge: CHALLENGE,
     code_challenge_method: 'S256', request: jar })}` });
-  assert.equal(res.statusCode, 302, res.body);
-  assert.equal(new URL(res.headers.location as string).searchParams.get('state'), 'rs');
+  assert.equal(res.statusCode, 302, res.body); assert.equal(new URL(res.headers.location as string).searchParams.get('state'), 'rs');
   await done(s);
 });
 
@@ -246,13 +236,11 @@ test('RAR authorization_details survive authorize to tokens and introspection', 
     payload: new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: CB, code_verifier: VERIFIER }).toString() });
   assert.equal(exchanged.statusCode, 200, exchanged.body);
   const body = exchanged.json();
-  const claims = JSON.parse(Buffer.from(String(body.access_token).split('.')[1] ?? '', 'base64url').toString('utf8'));
-  assert.deepEqual(claims.authorization_details, RAR);
+  const claims = JSON.parse(Buffer.from(String(body.access_token).split('.')[1] ?? '', 'base64url').toString('utf8')); assert.deepEqual(claims.authorization_details, RAR);
   const intro = await s.server.inject({ method: 'POST', url: '/oauth/introspect',
     headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: confBasic() },
     payload: new URLSearchParams({ token: body.access_token }).toString() });
-  assert.equal(intro.statusCode, 200, intro.body);
-  assert.deepEqual(intro.json().authorization_details, RAR);
+  assert.equal(intro.statusCode, 200, intro.body); assert.deepEqual(intro.json().authorization_details, RAR);
   await done(s);
 });
 
@@ -287,16 +275,14 @@ test('JAR rejects a signature whose kid is not registered for the client', async
   const jwk = await exportJwkPublic(publicKey);
   const s = await setup({ authMethod: 'private_key_jwt', jwks: { keys: [{ ...jwk, kid: 'known-key', use: 'sig' }] } });
   const jar = await rsJar({ response_type: 'code', redirect_uri: CB }, 'unknown-key', privateKey);
-  const res = await authorize(s.server, { client_id: 'conf', request: jar });
-  assert.equal(res.statusCode, 400, res.body); assert.equal(res.json().error, 'invalid_request_object');
+  const res = await authorize(s.server, { client_id: 'conf', request: jar }); assert.equal(res.statusCode, 400, res.body); assert.equal(res.json().error, 'invalid_request_object');
   await done(s);
 });
 
 test('client-level require_signed_request_object rejects unsigned JARs', async () => {
   const s = await setup({ clientRequireSignedRequestObject: true });
   const jar = noneJar({ iss: 'pub', exp: 2_000_000, response_type: 'code', redirect_uri: CB });
-  const res = await authorize(s.server, { request: jar });
-  assert.equal(res.statusCode, 400, res.body); assert.equal(res.json().error, 'invalid_request_object');
+  const res = await authorize(s.server, { request: jar }); assert.equal(res.statusCode, 400, res.body); assert.equal(res.json().error, 'invalid_request_object');
   await done(s);
 });
 
@@ -308,8 +294,7 @@ test('RAR authorization_details survive a PAR request_uri at the authorization e
       code_challenge: CHALLENGE, code_challenge_method: 'S256',
       authorization_details: JSON.stringify(RAR) }).toString() });
   assert.equal(pushed.statusCode, 201, pushed.body);
-  const res = await authorize(s.server, { client_id: 'pub', request_uri: pushed.json().request_uri });
-  assert.equal(res.statusCode, 302, res.body);
+  const res = await authorize(s.server, { client_id: 'pub', request_uri: pushed.json().request_uri }); assert.equal(res.statusCode, 302, res.body);
   await done(s);
 });
 
@@ -330,8 +315,7 @@ test('required signed JAR verifies AKP request objects only with matching public
     await codeFrom(await submit());
     if (alg === 'ML-DSA-65') {
       for (const bad of [{ priv: 'private' }, { d: 'private' }, { alg: undefined }, { alg: 'ML-DSA-87' }, { key_ops: ['sign'] }, { pub: 'AA' }]) {
-        const res = await submit(bad);
-        assert.equal(res.statusCode, 400); assert.equal(res.json().error, 'invalid_request_object');
+        const res = await submit(bad); assert.equal(res.statusCode, 400); assert.equal(res.json().error, 'invalid_request_object');
       }
     }
   }
@@ -339,12 +323,9 @@ test('required signed JAR verifies AKP request objects only with matching public
 
 test('discovery advertises JAR and RAR metadata', async () => {
   const s = await setup({ authorizationDetailsTypesSupported: ['payment'] });
-  const res = await s.server.inject({ method: 'GET', url: '/.well-known/oauth-authorization-server' });
-  assert.equal(res.statusCode, 200);
-  const meta = res.json();
-  assert.deepEqual(meta.request_object_signing_alg_values_supported, ['RS256', 'ES256', 'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']);
-  assert.ok(meta.authorization_details_types_supported.includes('payment'));
-  assert.equal(meta.require_signed_request_object, false);
+  const res = await s.server.inject({ method: 'GET', url: '/.well-known/oauth-authorization-server' }); assert.equal(res.statusCode, 200);
+  const meta = res.json(); assert.deepEqual(meta.request_object_signing_alg_values_supported, ['RS256', 'ES256', 'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']);
+  assert.ok(meta.authorization_details_types_supported.includes('payment')); assert.equal(meta.require_signed_request_object, false);
   await done(s);
 });
 
@@ -359,8 +340,7 @@ test('JAR accepts an ES256 signed request object with a registered EC key', asyn
   const s = await setup({ authMethod: 'private_key_jwt', jwks: { keys: [{ ...jwk, kid: 'ec-1', use: 'sig' }] } });
   const jar = await esJar({ response_type: 'code', redirect_uri: CB, state: 'es' }, 'ec-1', privateKey);
   const res = await authorize(s.server, { client_id: 'conf', request: jar });
-  assert.equal(res.statusCode, 302, res.body);
-  assert.equal(new URL(res.headers.location as string).searchParams.get('state'), 'es');
+  assert.equal(res.statusCode, 302, res.body); assert.equal(new URL(res.headers.location as string).searchParams.get('state'), 'es');
   await done(s);
 });
 
@@ -409,8 +389,7 @@ test('JAR alg=none is rejected unconditionally for public clients (case-insensit
     for (const outer of [false, true]) {
       const q = new URLSearchParams({ response_type: 'code', client_id: 'pub', code_challenge: CHALLENGE,
         code_challenge_method: 'S256', request: noneJar(claims, alg, signature), ...(outer ? { redirect_uri: CB } : {}) });
-      const res = await s.server.inject({ method: 'GET', url: `/oauth/authorize?${q}` });
-      assert.equal(res.statusCode, 400, `${alg}/${signature}/${outer}: ${res.body}`);
+      const res = await s.server.inject({ method: 'GET', url: `/oauth/authorize?${q}` }); assert.equal(res.statusCode, 400, `${alg}/${signature}/${outer}: ${res.body}`);
       assert.equal(res.json().error, 'invalid_request_object', res.body); assert.equal(res.headers.location, undefined);
     }
   }
@@ -423,10 +402,8 @@ test('JAR allows an omitted outer redirect_uri and a confidential client redeems
   const s = await setup({ jwks: { keys: [{ ...(await exportJwkPublic(publicKey)), kid: 'conf-key', use: 'sig' }] } });
   const conf = await new SignJWT({ iss: 'conf', aud: `${ISSUER}/oauth/authorize`, exp: 2_000_000, response_type: 'code', client_id: 'conf',
     redirect_uri: CB, state: 'no-outer', code_challenge: CHALLENGE, code_challenge_method: 'S256' }).setProtectedHeader({ alg: 'ES256', kid: 'conf-key' }).sign(k);
-  const ok = await s.server.inject({ method: 'GET', url: `/oauth/authorize?${new URLSearchParams({ client_id: 'conf', request: conf })}` });
-  assert.equal(ok.statusCode, 302, ok.body);
-  const loc = new URL(ok.headers.location as string);
-  assert.equal(loc.searchParams.get('state'), 'no-outer'); const code = loc.searchParams.get('code'); assert.ok(code);
+  const ok = await s.server.inject({ method: 'GET', url: `/oauth/authorize?${new URLSearchParams({ client_id: 'conf', request: conf })}` }); assert.equal(ok.statusCode, 302, ok.body);
+  const loc = new URL(ok.headers.location as string); assert.equal(loc.searchParams.get('state'), 'no-outer'); const code = loc.searchParams.get('code'); assert.ok(code);
   const tok = await s.server.inject({ method: 'POST', url: '/oauth/token',
     headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: confBasic() },
     payload: new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: CB, code_verifier: VERIFIER }).toString() });
@@ -442,8 +419,7 @@ test('JAR rejects nested request and request_uri claims (RFC 9101 §4)', async (
     const jar = await s.jar({ response_type: 'code', client_id: 'pub', redirect_uri: CB,
       code_challenge: CHALLENGE, code_challenge_method: 'S256', [key]: 'https://attacker.example/jar' });
     const res = await authorize(s.server, { request: jar });
-    assert.equal(res.statusCode, 400, res.body); assert.equal(res.json().error, 'invalid_request_object', res.body);
-    assert.equal(res.headers.location, undefined);
+    assert.equal(res.statusCode, 400, res.body); assert.equal(res.json().error, 'invalid_request_object', res.body); assert.equal(res.headers.location, undefined);
   }
   await done(s);
 });
@@ -452,8 +428,7 @@ test('RAR common fields must have the RFC 9396 §5 JSON types', async () => {
   const s = await setup({ authorizationDetailsTypesSupported: ['payment'] });
   for (const f of [{ locations: 'not-array' }, { actions: [123] }, { datatypes: {} }, { privileges: [true] }, { identifier: 42 }]) {
     const res = await authorize(s.server, { authorization_details: JSON.stringify([{ type: 'payment', ...f }]) });
-    assert.equal(res.statusCode, 302, res.body);
-    assert.equal(new URL(res.headers.location as string).searchParams.get('error'), 'invalid_authorization_details');
+    assert.equal(res.statusCode, 302, res.body); assert.equal(new URL(res.headers.location as string).searchParams.get('error'), 'invalid_authorization_details');
   }
   await done(s);
 });
@@ -464,24 +439,18 @@ test('client_credentials supports RAR in the token response, JWT and introspecti
     headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: confBasic() },
     payload: new URLSearchParams({ grant_type: 'client_credentials', ...extra }).toString() });
   const details = [{ type: 'openid', actions: ['read'] }];
-  const ok = await post({ authorization_details: JSON.stringify(details) });
-  assert.equal(ok.statusCode, 200, ok.body); assert.deepEqual(ok.json().authorization_details, details);
+  const ok = await post({ authorization_details: JSON.stringify(details) }); assert.equal(ok.statusCode, 200, ok.body); assert.deepEqual(ok.json().authorization_details, details);
   const token = ok.json().access_token as string;
-  const claims = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8'));
-  assert.deepEqual(claims.authorization_details, details);
+  const claims = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8')); assert.deepEqual(claims.authorization_details, details);
   const form = (url: string, params: Record<string, string>) => s.server.inject({ method: 'POST', url,
     headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: confBasic() },
     payload: new URLSearchParams(params).toString() });
   const intro = await form('/oauth/introspect', { token });
-  assert.equal(intro.statusCode, 200, intro.body); assert.deepEqual(intro.json().authorization_details, details);
-  assert.equal((await form('/oauth/revoke', { token })).statusCode, 200);
-  const after = await form('/oauth/introspect', { token });
-  assert.equal(after.json().active, false);
-  assert.equal(after.json().authorization_details, undefined);
+  assert.equal(intro.statusCode, 200, intro.body); assert.deepEqual(intro.json().authorization_details, details); assert.equal((await form('/oauth/revoke', { token })).statusCode, 200);
+  const after = await form('/oauth/introspect', { token }); assert.equal(after.json().active, false); assert.equal(after.json().authorization_details, undefined);
   const tooBig = JSON.stringify([{ type: 'openid', actions: ['x'.repeat(9_000)] }]);
   for (const bad of [JSON.stringify([{ type: 'unknown' }]), JSON.stringify([{ type: 'openid', identifier: 42 }]), tooBig]) {
-    const res = await post({ authorization_details: bad });
-    assert.equal(res.statusCode, 400, res.body); assert.equal(res.json().error, 'invalid_authorization_details');
+    const res = await post({ authorization_details: bad }); assert.equal(res.statusCode, 400, res.body); assert.equal(res.json().error, 'invalid_authorization_details');
   }
   // Size bound is 8 KiB: just under is accepted; parity path (PAR) applies the same bound.
   const expanding = `[{"type":"openid","actions":[${Array.from({ length: 1_600 }, () => '1e20').join(',')}]}]`; // compact raw < 8 KiB, re-serialized >> 8 KiB
@@ -501,20 +470,15 @@ test('client_credentials RAR type allowlist: client record wins over server defa
     headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: confBasic() },
     payload: new URLSearchParams({ grant_type: 'client_credentials',
       authorization_details: JSON.stringify([{ type }]) }).toString() });
-  const allowed = await post('payment');
-  assert.equal(allowed.statusCode, 200, allowed.body);
-  assert.deepEqual(allowed.json().authorization_details, [{ type: 'payment' }]);
-  const denied = await post('openid');
-  assert.equal(denied.statusCode, 400, denied.body);
-  assert.equal(denied.json().error, 'invalid_authorization_details');
+  const allowed = await post('payment'); assert.equal(allowed.statusCode, 200, allowed.body); assert.deepEqual(allowed.json().authorization_details, [{ type: 'payment' }]);
+  const denied = await post('openid'); assert.equal(denied.statusCode, 400, denied.body); assert.equal(denied.json().error, 'invalid_authorization_details');
   const closed = await setup({ clientCredentials: true, authorizationDetailsTypesSupported: ['openid'],
     clientAuthorizationDetailsTypes: [] });
   const none = await closed.server.inject({ method: 'POST', url: '/oauth/token',
     headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: confBasic() },
     payload: new URLSearchParams({ grant_type: 'client_credentials',
       authorization_details: JSON.stringify([{ type: 'openid' }]) }).toString() });
-  assert.equal(none.statusCode, 400, none.body);
-  assert.equal(none.json().error, 'invalid_authorization_details');
+  assert.equal(none.statusCode, 400, none.body); assert.equal(none.json().error, 'invalid_authorization_details');
   await done(s); await done(closed);
 });
 
@@ -523,28 +487,22 @@ test('JAR replay: a short-lived request object cannot be replayed after expiry',
   const short = await s.jar({ response_type: 'code', client_id: 'pub', redirect_uri: CB,
     state: 'short-exp', code_challenge: CHALLENGE, code_challenge_method: 'S256' }, { exp: 1_000_100 });
   s.advance(200);
-  const replay = await authorize(s.server, { request: short });
-  assert.equal(replay.statusCode, 400, replay.body); assert.equal(replay.json().error, 'invalid_request_object');
+  const replay = await authorize(s.server, { request: short }); assert.equal(replay.statusCode, 400, replay.body); assert.equal(replay.json().error, 'invalid_request_object');
   await done(s);
 });
 
 test('JAR error taxonomy is pinned: claim failures vs client_id mismatch', async () => {
   const s = await setup();
   const badClaim = await s.jar({ response_type: 'code', client_id: 'pub', redirect_uri: CB, state: 123 });
-  const jarError = await authorize(s.server, { request: badClaim });
-  assert.equal(jarError.json().error, 'invalid_request_object');
+  const jarError = await authorize(s.server, { request: badClaim }); assert.equal(jarError.json().error, 'invalid_request_object');
   const mismatch = await s.jar({ response_type: 'code', client_id: 'conf', redirect_uri: CB });
   const clientError = await authorize(s.server, { client_id: 'pub', request: mismatch });
-  assert.equal(clientError.statusCode, 400, clientError.body);
-  assert.equal(clientError.json().error, 'invalid_request');
-  assert.equal(clientError.headers.location, undefined);
+  assert.equal(clientError.statusCode, 400, clientError.body); assert.equal(clientError.json().error, 'invalid_request'); assert.equal(clientError.headers.location, undefined);
   await done(s);
 });
 
 const jar400 = async (s: Awaited<ReturnType<typeof setup>>, extra: Record<string, string>, code = 'invalid_request_object') => {
-  const res = await authorize(s.server, extra);
-  assert.equal(res.statusCode, 400, res.body);
-  assert.match(res.body, new RegExp(`"error":"${code}"`), JSON.stringify(extra));
+  const res = await authorize(s.server, extra); assert.equal(res.statusCode, 400, res.body); assert.match(res.body, new RegExp(`"error":"${code}"`), JSON.stringify(extra));
   assert.equal(res.headers.location, undefined, 'must not redirect');
 };
 
@@ -588,19 +546,15 @@ test('createConsentDecider gates authorization_details; canonical key ignores ob
   const reordered = [{ locations: ['https://a.example'], actions: ['read'], type: 'openid' }];
   const write = [{ type: 'openid', actions: ['write'] }];
   const req = (authorizationDetails?: unknown[]) => ({ scope: ['read'], prompt: [], fresh: false, ...(authorizationDetails ? { authorizationDetails } : {}) });
-  assert.equal(authorizationDetailsKey(details), authorizationDetailsKey(reordered));
-  assert.notEqual(authorizationDetailsKey(details), authorizationDetailsKey(write));
+  assert.equal(authorizationDetailsKey(details), authorizationDetailsKey(reordered)); assert.notEqual(authorizationDetailsKey(details), authorizationDetailsKey(write));
   // Approved scope without details does not authorize a details-bearing request.
-  assert.equal(d.consent('user-1', 'conf', req()), true);
-  assert.equal(d.consent('user-1', 'conf', req(details)), false);
+  assert.equal(d.consent('user-1', 'conf', req()), true); assert.equal(d.consent('user-1', 'conf', req(details)), false);
   d.approveAuthorizationDetails('user-1', 'conf', details);
-  assert.equal(d.consent('user-1', 'conf', req(details)), true);
-  assert.equal(d.consent('user-1', 'conf', req(reordered)), true);
+  assert.equal(d.consent('user-1', 'conf', req(details)), true); assert.equal(d.consent('user-1', 'conf', req(reordered)), true);
   assert.equal(d.consent('user-1', 'conf', req(write)), false);
   // Re-approving overwrites the previous details approval.
   d.approveAuthorizationDetails('user-1', 'conf', write);
-  assert.equal(d.consent('user-1', 'conf', req(details)), false);
-  assert.equal(d.consent('user-1', 'conf', req(write)), true);
+  assert.equal(d.consent('user-1', 'conf', req(details)), false); assert.equal(d.consent('user-1', 'conf', req(write)), true);
 });
 test('authorize-time authorization_details need explicit policy approval (fail closed)', async () => {
   const s = await setup({ authorizationDetailsTypesSupported: ['payment'], authorizationDetailsPolicy: {}, registered: true });
@@ -608,16 +562,27 @@ test('authorize-time authorization_details need explicit policy approval (fail c
     code_challenge: CHALLENGE, code_challenge_method: 'S256', authorization_details: JSON.stringify(RAR) });
   // Empty policy denies JAR and plain details alike, even for a registered client.
   for (const extra of [{ request: jar }, { client_id: 'conf', authorization_details: JSON.stringify(RAR) }]) {
-    const res = await authorize(s.server, extra);
-    assert.equal(res.statusCode, 302, res.body); assert.equal(new URL(res.headers.location as string).searchParams.get('error'), 'access_denied');
+    const res = await authorize(s.server, extra); assert.equal(res.statusCode, 302, res.body);
+    assert.equal(new URL(res.headers.location as string).searchParams.get('error'), 'access_denied');
   }
   assert.ok(codeFrom(await authorize(s.server, { client_id: 'conf' }))); // registered, details-free: still auto-approved
   for (const [policy, code] of [[{ authorize: () => false }, false], [{ authorize: () => true }, true]] as const) {
     const p = await setup({ authorizationDetailsTypesSupported: ['payment'], authorizationDetailsPolicy: policy });
     const res = await authorize(p.server, { client_id: 'conf', authorization_details: JSON.stringify(RAR) });
-    assert.equal(res.statusCode, 302, res.body); assert.equal(new URL(res.headers.location as string).searchParams.get('code') !== null, code); await done(p);
+    assert.equal(new URL(res.headers.location as string).searchParams.get('code') !== null, code); await done(p);
   }
   await done(s);
+});
+test('max_age beyond Number.MAX_SAFE_INTEGER is redirect-level invalid_request; a permissive details policy still needs consent', async () => {
+  const s = await setup({ authorizationDetailsTypesSupported: ['payment'], authorizationDetailsPolicy: { authorize: () => true } });
+  const err = async (server: FastifyInstance, extra: Record<string, string>) =>
+    new URL((await authorize(server, extra)).headers.location as string).searchParams.get('error');
+  assert.equal(await err(s.server, { max_age: '9'.repeat(30) }), 'invalid_request'); assert.notEqual(await err(s.server, { max_age: String(Number.MAX_SAFE_INTEGER) }), 'invalid_request');
+  // autoApproveRegisteredClients never substitutes for consent when details are present.
+  const reg = await setup({ authorizationDetailsTypesSupported: ['payment'], authorizationDetailsPolicy: { authorize: () => true }, registered: true, consent: () => false });
+  assert.equal(await err(reg.server, { client_id: 'conf', authorization_details: JSON.stringify(RAR) }), 'access_denied');
+  assert.ok(codeFrom(await authorize(reg.server, { client_id: 'conf' }))); // without details, registration auto-approves
+  await done(reg); await done(s);
 });
 test('client_credentials authorization_details need explicit policy approval (fail closed)', async () => {
   const post = (s: Awaited<ReturnType<typeof setup>>) => s.server.inject({ method: 'POST', url: '/oauth/token',
@@ -626,10 +591,26 @@ test('client_credentials authorization_details need explicit policy approval (fa
       authorization_details: JSON.stringify([{ type: 'openid', actions: ['read'] }]) }).toString() });
   for (const policy of [{}, { clientCredentials: () => false }]) {
     const s = await setup({ clientCredentials: true, authorizationDetailsTypesSupported: ['openid'], authorizationDetailsPolicy: policy });
-    const res = await post(s); assert.equal(res.statusCode, 400, res.body); assert.equal(res.json().error, 'invalid_authorization_details');
-    await done(s);
+    const res = await post(s); assert.equal(res.statusCode, 400, res.body); assert.equal(res.json().error, 'invalid_authorization_details'); await done(s);
   }
   const allows = await setup({ clientCredentials: true, authorizationDetailsTypesSupported: ['openid'], authorizationDetailsPolicy: { clientCredentials: () => true } });
-  assert.equal((await post(allows)).statusCode, 200);
-  await done(allows);
+  assert.equal((await post(allows)).statusCode, 200); await done(allows);
+});
+
+test('device grant ignores authorization_details: no details policy hook, no details claim', async () => {
+  const s = await setup({ authorizationDetailsTypesSupported: ['payment'], device: true });
+  const form = { 'content-type': 'application/x-www-form-urlencoded', authorization: confBasic() };
+  const dev = await s.server.inject({ method: 'POST', url: '/oauth/device_authorization', headers: form,
+    payload: new URLSearchParams({ scope: 'read', authorization_details: JSON.stringify(RAR) }).toString() });
+  assert.equal(dev.statusCode, 200, dev.body);
+  const { device_code: deviceCode, user_code: userCode } = dev.json();
+  const csrf = /name="csrf" value="([^"]+)"/.exec((await s.server.inject({ method: 'GET', url: `/oauth/device/verify?user_code=${userCode}` })).body)?.[1]; assert.ok(csrf);
+  const approve = await s.server.inject({ method: 'POST', url: '/oauth/device/verify', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    payload: new URLSearchParams({ user_code: userCode, action: 'approve', csrf }).toString() });
+  assert.equal(approve.statusCode, 200, approve.body);
+  const tok = await s.server.inject({ method: 'POST', url: '/oauth/token', headers: form,
+    payload: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:device_code', device_code: deviceCode }).toString() });
+  assert.equal(tok.statusCode, 200, tok.body); assert.equal(tok.json().authorization_details, undefined);
+  const claims = JSON.parse(Buffer.from((tok.json().access_token as string).split('.')[1] ?? '', 'base64url').toString('utf8'));
+  assert.equal(claims.authorization_details, undefined); await done(s);
 });

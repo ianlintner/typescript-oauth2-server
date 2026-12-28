@@ -11,12 +11,12 @@ import { MongoStore } from './mongo-store.js';
 import { Metrics } from './metrics.js';
 import { startSweeper, type Sweeper } from './sweep.js';
 import type { Store } from './ports.js';
-import { createConsentDecider, type AuthorizationDetailsPolicy, type ConsentHook, type OAuthDeps } from './oauth.js';
+import type { AuthorizationDetailsPolicy, ConsentHook, OAuthDeps } from './oauth.js';
 import { assertSafeForConformance, conformanceModeFromEnv, sharedConformanceStore } from './sut/mode.js';
 import { buildConformanceControls } from './sut/capabilities.js';
 import { applySeed, assertSeedClientAlgs, loadSeed } from './sut/seed.js';
 import { buildConformanceSigningPlan, generateConformanceKeyMaterial, rsaKeyBitsFromEnv } from './conformance/signing.js';
-import { createTestRegistry, LOGIN_PATH, makeTestAcr, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, makeTestSessionId, registerTestLoginRoutes, rememberLoginRequest } from './sut/routes.js';
+import { createTestRegistry, LOGIN_PATH, makeConsent, makeTestAcr, makeTestAuthenticate, makeTestAuthTime, makeTestEndSession, makeTestSessionId, registerTestLoginRoutes, rememberLoginRequest } from './sut/routes.js';
 import { createBackchannelLogoutHandler } from './backchannel-logout.js';
 import { setNetGuard } from './net-guard.js';
 import { InMemorySessionParticipation } from './session.js';
@@ -91,12 +91,7 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     await applySeed(seed, store, deriveClientHmacKey(config.sessionSecret), { idempotent: sharedStore });
     registry = createTestRegistry(seed.users, systemClock);
     protectedResources = seed.protectedResources;
-    const d = createConsentDecider();
-    for (const u of seed.users) for (const c of u.autoApproveClients) {
-      const scopes = seed.clients.find((x) => x.clientId === c)?.scopes;
-      if (scopes) d.approve(u.username, c, scopes);
-    }
-    consent = d.consent;
+    consent = makeConsent(seed.users, seed.clients);
     // Conformance only (B-D4): approve allowlisted `openid` details for seeded clients; production is fail-closed.
     const openidOnly = (x: readonly unknown[]) => x.length > 0 && x.every((z) => (z as { type?: unknown }).type === 'openid');
     authorizationDetailsPolicy = {
