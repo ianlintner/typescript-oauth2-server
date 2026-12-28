@@ -241,11 +241,9 @@ function signingAlgWire(
   return wire;
 }
 
-/** OIDC Logout registration metadata (RP-Initiated §2, Back-/Front-Channel §2.2/§2). `null` clears;
- * omitted leaves untouched; RFC 7592 full replacement sets `allowNullFlags` to also null booleans. */
-function normalizeLogoutRegistration(meta: Record<string, unknown>, { allowNullFlags = false }: { allowNullFlags?: boolean } = {}): {
-  wire: Record<string, unknown>; record: LogoutRegistration;
-} {
+/** OIDC Logout registration metadata (RP-Initiated §2, Back-/Front-Channel): `null` clears, omitted
+ * leaves untouched, RFC 7592 full replacement sets `allowNullFlags` to also null booleans. */
+function normalizeLogoutRegistration(meta: Record<string, unknown>, { allowNullFlags = false }: { allowNullFlags?: boolean } = {}): { wire: Record<string, unknown>; record: LogoutRegistration } {
   const record: LogoutRegistration = {};
   const wire: Record<string, unknown> = {};
   const list = (key: string): string[] | null | undefined => {
@@ -290,8 +288,7 @@ function normalizeLogoutRegistration(meta: Record<string, unknown>, { allowNullF
   return { wire, record };
 }
 
-/** RFC 7591 §2 optional metadata: five URIs must be absolute http(s) URLs (no fragment/credentials);
- * `contacts` an array of strings. `null`/omission clears; only present members are returned. */
+// RFC 7591 §2 optional metadata: five absolute http(s) URIs (no fragment/credentials) + string array contacts.
 type OptionalUriKey = 'client_uri' | 'logo_uri' | 'tos_uri' | 'policy_uri' | 'jwks_uri';
 type OptionalMeta = Partial<Record<OptionalUriKey | 'contacts', string | string[]>>;
 function normalizeOptionalMetadata(meta: Record<string, unknown>): OptionalMeta {
@@ -307,11 +304,10 @@ function normalizeOptionalMetadata(meta: Record<string, unknown>): OptionalMeta 
     }
     return value;
   };
-  const cu = check('client_uri'); if (cu !== undefined) out.client_uri = cu;
-  const lu = check('logo_uri'); if (lu !== undefined) out.logo_uri = lu;
-  const tu = check('tos_uri'); if (tu !== undefined) out.tos_uri = tu;
-  const pu = check('policy_uri'); if (pu !== undefined) out.policy_uri = pu;
-  const ju = check('jwks_uri'); if (ju !== undefined) out.jwks_uri = ju;
+  for (const key of ['client_uri', 'logo_uri', 'tos_uri', 'policy_uri', 'jwks_uri'] as const) {
+    const v = check(key);
+    if (v !== undefined) out[key] = v;
+  }
   const contacts = meta.contacts;
   if (contacts !== undefined && contacts !== null && (!Array.isArray(contacts) || !contacts.every((c) => typeof c === 'string'))) {
     throw new OAuthError('invalid_client_metadata', 'contacts must be an array of strings');
@@ -330,14 +326,15 @@ function assignOptionalMeta(target: Record<string, unknown>, m: OptionalMeta): v
   if (m.contacts !== undefined) target.contacts = m.contacts;
 }
 
-/** RFC 7592 full-replacement metadata rebuild: omitted/null optional members are dropped (never
- * spread from prev); inline jwks is kept when omitted on a private_key_jwt client. */
-function buildRegistrationMetadata(prev: Record<string, unknown>, next: {
+/** RFC 7592 full-replacement rebuild: omitted/null optional members dropped (never spread
+ * from prev); inline jwks kept when omitted on a private_key_jwt client. */
+type RegMetaInput = {
   redirectUris: string[]; authMethod: string; grantTypes: string[]; responseTypes: string[]; scope: string;
   clientName: string | undefined; optional: OptionalMeta; logout: LogoutRegistration;
   idTokenAlg: string | null | undefined; introspectionAlg: string | null | undefined;
   newJwks: { keys: Array<Record<string, unknown>> } | null; omittedJwks: boolean;
-}): Record<string, unknown> {
+};
+function buildRegistrationMetadata(prev: Record<string, unknown>, next: RegMetaInput): Record<string, unknown> {
   const m: Record<string, unknown> = {
     redirect_uris: next.redirectUris, token_endpoint_auth_method: next.authMethod, grant_types: next.grantTypes,
     response_types: next.responseTypes, scope: next.scope,
@@ -350,15 +347,14 @@ function buildRegistrationMetadata(prev: Record<string, unknown>, next: {
   if (l.backchannelLogoutSessionRequired !== undefined) m.backchannel_logout_session_required = l.backchannelLogoutSessionRequired;
   if (l.frontchannelLogoutUri !== undefined) m.frontchannel_logout_uri = l.frontchannelLogoutUri;
   if (l.frontchannelLogoutSessionRequired !== undefined) m.frontchannel_logout_session_required = l.frontchannelLogoutSessionRequired;
-  if (next.idTokenAlg !== undefined && next.idTokenAlg !== null) m.id_token_signed_response_alg = next.idTokenAlg;
-  if (next.introspectionAlg !== undefined && next.introspectionAlg !== null) m.introspection_signed_response_alg = next.introspectionAlg;
+  if (next.idTokenAlg != null) m.id_token_signed_response_alg = next.idTokenAlg;
+  if (next.introspectionAlg != null) m.introspection_signed_response_alg = next.introspectionAlg;
   if (next.newJwks) m.jwks = next.newJwks;
   else if (next.authMethod === 'private_key_jwt' && next.omittedJwks && prev.jwks !== undefined) m.jwks = prev.jwks;
   return m;
 }
 
-/** Copy logout fields onto the stored record, DELETING a cleared one (assigning `undefined` would
- * become BSON null in Mongo); `delete` makes every backend read it back as absent. */
+// Copy logout fields, DELETING a cleared one (`undefined` would persist as BSON null in Mongo).
 function applyLogoutRecord(record: ClientRecord, l: LogoutRegistration): void {
   if (l.postLogoutRedirectUris !== undefined) record.postLogoutRedirectUris = l.postLogoutRedirectUris; else delete record.postLogoutRedirectUris;
   if (l.backchannelLogoutUri !== undefined) record.backchannelLogoutUri = l.backchannelLogoutUri; else delete record.backchannelLogoutUri;
@@ -716,7 +712,7 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
 
   const clientConfigHandler = async (req: FastifyRequest, reply: FastifyReply) => {
     const clientId = (req.params as { client_id: string }).client_id;
-    const record = await authenticateRegToken(deps, req, clientId);
+    const { record } = await authenticateRegToken(deps, req, clientId);
     return reply.header('cache-control', 'no-store').send({
       client_id: record.clientId,
       client_id_issued_at: record.registration?.issuedAt,
@@ -726,24 +722,30 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
   app.get('/connect/register/:client_id', clientConfigHandler);
   app.put('/connect/register/:client_id', async (req, reply) => {
     const clientId = (req.params as { client_id: string }).client_id;
-    // Authorization and mutation share one store transaction: a concurrent DELETE cannot be
-    // resurrected by an in-flight PUT, nor a concurrent PUT overwritten from a stale read.
+    // Authenticate and validate/normalize the body BEFORE the transaction: a wrong
+    // token or a bad body must never take a store write lock / serialized queue slot.
+    const { token } = await authenticateRegToken(deps, req, clientId);
+    const body = req.body;
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new OAuthError('invalid_client_metadata', 'request body must be a JSON object');
+    const meta = body as Record<string, unknown>;
+    if (meta.client_id !== undefined && meta.client_id !== clientId) throw new OAuthError('invalid_client_metadata', 'client_id does not match the registration URI');
+    const logout = normalizeLogoutRegistration(meta, { allowNullFlags: true });
+    const idTokenAlg = normalizeSigningAlg(meta, 'id_token_signed_response_alg', deps.signer.algs());
+    const introspectionAlg = normalizeSigningAlg(meta, 'introspection_signed_response_alg', deps.signer.algs());
+    const redirectUris = normalizeRedirectUris(meta.redirect_uris, policy);
+    if (redirectUris.length === 0) throw new OAuthError('invalid_redirect_uri', 'redirect_uris must not be empty');
+    const optional = normalizeOptionalMetadata(meta);
+    const omittedMethod = !Object.hasOwn(meta, 'token_endpoint_auth_method') || meta.token_endpoint_auth_method === undefined;
+    // Only a private_key_jwt update can rotate keys; jwks is not normalized when the
+    // body names another method (the transition check rejects that inside the tx).
+    const jwksForPrivateKey = meta.jwks !== undefined && (omittedMethod || meta.token_endpoint_auth_method === 'private_key_jwt');
+    const requestedJwks = jwksForPrivateKey ? await normalizeJwks(meta.jwks) : null;
+    // Pin the mutation to one transaction snapshot (token re-checked against the record
+    // it reads): a concurrent DELETE cannot be resurrected nor a PUT overwritten.
     const updated = await deps.store.transaction(async (tx) => {
-      const record = await authenticateRegToken(deps, req, clientId, tx);
-      const body = req.body;
-      if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new OAuthError('invalid_client_metadata', 'request body must be a JSON object');
-      const meta = body as Record<string, unknown>;
-      if (meta.client_id !== undefined && meta.client_id !== clientId) throw new OAuthError('invalid_client_metadata', 'client_id does not match the registration URI');
-      const logout = normalizeLogoutRegistration(meta, { allowNullFlags: true });
-      const idTokenAlg = normalizeSigningAlg(meta, 'id_token_signed_response_alg', deps.signer.algs());
-      const introspectionAlg = normalizeSigningAlg(meta, 'introspection_signed_response_alg', deps.signer.algs());
-      const redirectUris = normalizeRedirectUris(meta.redirect_uris, policy);
-      if (redirectUris.length === 0) throw new OAuthError('invalid_redirect_uri', 'redirect_uris must not be empty');
-      const optional = normalizeOptionalMetadata(meta);
+      const record = recheckRegToken(await tx.getClient(clientId), token);
       const storedMethod = normalizeAuthMethod(record.tokenEndpointAuthMethod ?? record.registration?.metadata.token_endpoint_auth_method);
-      // Only omission preserves the stored method. Explicit null must fail validation.
-      const omitted = !Object.hasOwn(meta, 'token_endpoint_auth_method') || meta.token_endpoint_auth_method === undefined;
-      const authMethod = normalizeAuthMethod(omitted ? storedMethod : meta.token_endpoint_auth_method);
+      const authMethod = normalizeAuthMethod(omittedMethod ? storedMethod : meta.token_endpoint_auth_method);
       // Switching public<->confidential would need a new secret; not supported on update.
       const wasJwtMethod = storedMethod === 'private_key_jwt' || storedMethod === 'client_secret_jwt';
       const isJwtMethod = authMethod === 'private_key_jwt' || authMethod === 'client_secret_jwt';
@@ -753,8 +755,7 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       if ((authMethod === 'none') !== wasPublic) throw new OAuthError('invalid_client_metadata', 'token_endpoint_auth_method cannot switch between public and confidential');
       const grantTypes = normalizeGrantTypes(meta.grant_types, authMethod, policy);
       const scope = normalizeScope(meta.scope, policy);
-      // Key rotation: a supplied jwks replaces the stored set; omitted keeps the current keys.
-      const newJwks = authMethod === 'private_key_jwt' && meta.jwks !== undefined ? await normalizeJwks(meta.jwks) : null;
+      const newJwks = authMethod === 'private_key_jwt' ? requestedJwks : null; // rotation: null keeps stored keys
       const prev = record.registration ?? { tokenHash: '', issuedAt: 0, metadata: {} as Record<string, unknown> };
       const metadata = buildRegistrationMetadata(prev.metadata, {
         redirectUris, authMethod, grantTypes, responseTypes: normalizeResponseTypes(meta.response_types), scope,
@@ -762,7 +763,6 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
         optional, logout: logout.record, idTokenAlg, introspectionAlg, newJwks, omittedJwks: meta.jwks === undefined,
       });
       const keepsJwks = authMethod === 'private_key_jwt' && (newJwks !== null || prev.metadata.jwks !== undefined);
-      // RFC 7591 §2: jwks_uri cannot stand alongside inline jwks (kept or replaced).
       if (keepsJwks && optional.jwks_uri !== undefined) throw new OAuthError('invalid_client_metadata', 'jwks and jwks_uri must not both be registered');
       prev.metadata = metadata;
       if (newJwks) record.jwks = newJwks;
@@ -779,28 +779,23 @@ export function registerExtensionRoutes(app: FastifyInstance, deps: ExtDeps): vo
       await tx.saveClient(record);
       return record;
     });
-    return reply.header('cache-control', 'no-store').send({
-      client_id: updated.clientId,
-      client_id_issued_at: updated.registration?.issuedAt,
-      ...(updated.registration?.metadata ?? {}),
-    });
+    return reply.header('cache-control', 'no-store')
+      .send({ client_id: updated.clientId, client_id_issued_at: updated.registration?.issuedAt, ...(updated.registration?.metadata ?? {}) });
   });
   app.delete('/connect/register/:client_id', async (req, reply) => {
     const clientId = (req.params as { client_id: string }).client_id;
+    const { token } = await authenticateRegToken(deps, req, clientId);
     await deps.store.transaction(async (tx) => {
-      await authenticateRegToken(deps, req, clientId, tx);
+      recheckRegToken(await tx.getClient(clientId), token);
       await tx.deleteClient(clientId);
     });
     return reply.status(204).send();
   });
 }
 
-// Precomputed so every eligibility branch does the same digest work: a missing, disabled,
-// unregistered or wrong-token client cannot be told apart by response timing.
+// Fixed dummy digest keeps every eligibility branch's work equal (no timing leak).
 const DUMMY_REG_TOKEN_HASH = sha256('dummy-registration-token');
 
-/** Check the registration access token; the comparison runs for every record shape
- * against a fixed dummy digest when ineligible, so the branch never leaks via timing. */
 function regTokenMatches(record: ClientRecord | null, token: string): record is ClientRecord & { registration: NonNullable<ClientRecord['registration']> } {
   const eligible = record !== null && record.enabled && record.registration !== undefined && record.registration !== null;
   const target = eligible ? record.registration!.tokenHash : DUMMY_REG_TOKEN_HASH;
@@ -808,13 +803,19 @@ function regTokenMatches(record: ClientRecord | null, token: string): record is 
   return eligible && matches;
 }
 
-async function authenticateRegToken(deps: ExtDeps, req: FastifyRequest, clientId: string, store: Pick<Store, 'getClient'> = deps.store): Promise<ClientRecord> {
+// Verify the bearer registration token against the stored record; returns it with the token.
+async function authenticateRegToken(deps: ExtDeps, req: FastifyRequest, clientId: string): Promise<{ record: ClientRecord; token: string }> {
   const token = bearerToken(req);
   if (!token) throw new OAuthError('invalid_token', 'missing registration_access_token');
-  const record = await store.getClient(clientId);
-  const invalid = new OAuthError('invalid_token', 'invalid registration_access_token');
-  if (!regTokenMatches(record, token)) throw invalid;
-  return record;
+  const record = await deps.store.getClient(clientId);
+  if (!regTokenMatches(record, token)) throw new OAuthError('invalid_token', 'invalid registration_access_token');
+  return { record, token };
+}
+
+// Re-check the token inside a write tx (caller authenticated before opening it).
+function recheckRegToken(txRecord: ClientRecord | null, token: string): ClientRecord {
+  if (!regTokenMatches(txRecord, token)) throw new OAuthError('invalid_token', 'invalid registration_access_token');
+  return txRecord;
 }
 
 function normalizeRedirectUris(value: unknown, policy: ResolvedRegistrationPolicy): string[] {

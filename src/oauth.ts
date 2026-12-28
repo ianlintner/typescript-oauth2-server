@@ -142,6 +142,15 @@ export interface OAuthDeps {
    */
   rememberLoginRequest?: ((req: FastifyRequest, reply: FastifyReply) => void) | undefined;
   consent?: ConsentHook | undefined;
+  /**
+   * Conformance/test mode only: approve a self-registered (RFC 7591) client for
+   * the scopes it registered, which the authorize endpoint has already validated
+   * against the client record. Only consulted after `consent` declines, never for
+   * a seeded client (no `registration`), never for `prompt=consent`, and capped by
+   * the client's own registered scopes. Without it a registered client can never
+   * obtain a code, so registration would be management-only. Default off.
+   */
+  autoApproveRegisteredClients?: boolean | undefined;
   /** Epoch seconds at which the request's session authenticated; null when unknown. Feeds auth_time / max_age. */
   authTime?: ((req: FastifyRequest) => number | null) | undefined;
   acr?: ((req: FastifyRequest) => string | null) | undefined;
@@ -993,15 +1002,15 @@ export function registerOAuthRoutes(
       return fail('access_denied');
     }
     const consentRequest = { scope: requested, prompt, fresh: prompt.includes('consent') };
-    // Conformance mode only (loginPath is never set in normal operation): a
-    // self-registered RFC 7591 client is approved for the scopes it registered,
-    // which the authorize endpoint has already validated against the client
-    // record. Without this a dynamically registered client could never obtain a
-    // code and registration would be management-only. prompt=consent still
-    // demands a fresh operator decision; the operator hook is always consulted.
-    const registeredApproved = deps.loginPath !== undefined && !consentRequest.fresh
-      && client.registration !== undefined && client.registration !== null
-      && requested.every((s) => client.scopes.includes(s));
+    // Conformance mode only, and only for a client that registered itself through
+    // RFC 7591: approved for the scopes it registered (the authorize endpoint has
+    // already validated `requested` against `client.scopes`). Without this a
+    // dynamically registered client could never obtain a code, so registration
+    // would be management-only. `prompt=consent` still demands a fresh decision,
+    // seeded clients are never covered (they carry no `registration`), and the
+    // operator/subject hook is always consulted first.
+    const registeredApproved = deps.autoApproveRegisteredClients === true && !consentRequest.fresh
+      && client.registration !== undefined && client.registration !== null;
     if (!deps.consent(subject, client.clientId, consentRequest) && !registeredApproved) {
       if (prompt.includes('none')) return fail('consent_required');
       return fail('access_denied');

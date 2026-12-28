@@ -33,14 +33,8 @@ async function baseEnv(): Promise<Record<string, string>> {
 
 function authorizeUrl(base: string, clientId: string, extra: Record<string, string> = {}): string {
   const q = new URLSearchParams({
-    response_type: 'code',
-    client_id: clientId,
-    redirect_uri: 'https://client.example/callback',
-    code_challenge: CHALLENGE,
-    code_challenge_method: 'S256',
-    state: 'st',
-    scope: 'openid',
-    ...extra,
+    response_type: 'code', client_id: clientId, redirect_uri: 'https://client.example/callback',
+    code_challenge: CHALLENGE, code_challenge_method: 'S256', state: 'st', scope: 'openid', ...extra,
   });
   return `${base}/oauth/authorize?${q.toString()}`;
 }
@@ -145,10 +139,7 @@ test('conformance mode seeds, then drives login, auto-approval and the OAuth red
     assert.equal(new URL(badScope.headers.get('location') ?? '').searchParams.get('error'), 'invalid_scope');
 
     // Consent is not auto-granted outside auto_approve_clients: client-localhost is unlisted.
-    const noConsent = await fetch(
-      authorizeUrl(base, 'client-localhost', { redirect_uri: 'http://localhost/cb' }),
-      { redirect: 'manual', headers: { cookie } },
-    );
+    const noConsent = await fetch(authorizeUrl(base, 'client-localhost', { redirect_uri: 'http://localhost/cb' }), { redirect: 'manual', headers: { cookie } });
     const denied = new URL(noConsent.headers.get('location') ?? '');
     assert.equal(denied.searchParams.get('error'), 'access_denied');
     assert.equal(denied.searchParams.get('code'), null);
@@ -400,14 +391,11 @@ test('conformance startup enables DCR lifecycle and advertises no required PAR; 
     assert.equal(created.status, 201);
     const reg = await created.json() as { client_id: string; registration_access_token: string; registration_client_uri: string };
     assert.ok(reg.registration_access_token);
-    const uri = new URL(reg.registration_client_uri);
-    const regPath = uri.pathname + uri.search;
+    const u = new URL(reg.registration_client_uri);
+    const regPath = u.pathname + u.search;
     const headers = { authorization: `Bearer ${reg.registration_access_token}` };
     assert.equal((await fetch(`${base}${regPath}`, { headers })).status, 200);
-    const put = await fetch(`${base}${regPath}`, {
-      method: 'PUT', headers: { ...headers, 'content-type': 'application/json' },
-      body: JSON.stringify({ redirect_uris: ['https://client.example/cb'], client_name: 'updated' }),
-    });
+    const put = await fetch(`${base}${regPath}`, { method: 'PUT', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ redirect_uris: ['https://client.example/cb'], client_name: 'updated' }) });
     assert.equal(put.status, 200);
     assert.equal((await put.json() as { client_name: string }).client_name, 'updated');
     assert.equal((await fetch(`${base}${regPath}`, { method: 'DELETE', headers })).status, 204);
@@ -422,12 +410,16 @@ test('conformance startup enables DCR lifecycle and advertises no required PAR; 
 test('conformance mode: a dynamically registered client can complete authorize -> code -> token', async () => {
   const env = { ...(await baseEnv()), OAUTH2_CONFORMANCE_MODE: '1', OAUTH2_CONFORMANCE_SEED: SEED_PATH };
   await withServer(env, async (base) => {
-    const reg = await (await fetch(`${base}/connect/register`, {
+    const created = await fetch(`${base}/connect/register`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ redirect_uris: ['https://client.example/callback'], client_name: 'dcr-flow' }),
-    })).json() as { client_id: string; client_secret?: string };
+    });
+    assert.equal(created.status, 201);
+    const reg = await created.json() as { client_id: string; client_secret?: string };
+    assert.ok(reg.client_id && reg.client_secret, 'DCR returns a confidential client');
     const cookie = ((await login(base, 'alice', 'test-only-password')).headers.get('set-cookie') ?? '').split(';')[0] ?? '';
     const authorize = await fetch(authorizeUrl(base, reg.client_id), { redirect: 'manual', headers: { cookie } });
+    assert.equal(authorize.status, 302);
     const code = new URL(authorize.headers.get('location') ?? '').searchParams.get('code') ?? '';
     assert.ok(code.length >= 32, 'registered client must obtain an authorization code');
     const basic = `Basic ${Buffer.from(`${reg.client_id}:${reg.client_secret ?? ''}`).toString('base64')}`;
@@ -435,6 +427,9 @@ test('conformance mode: a dynamically registered client can complete authorize -
       method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basic },
       body: new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: 'https://client.example/callback', code_verifier: 'v'.repeat(43) }).toString(),
     });
-    assert.equal(tok.status, 200, JSON.stringify(await tok.clone().json()));
+    const body = await tok.json() as { token_type?: string; access_token?: string; error?: string };
+    assert.equal(tok.status, 200, JSON.stringify(body));
+    assert.equal(body.token_type, 'Bearer');
+    assert.ok(body.access_token, 'token endpoint returns an access token');
   });
 });
