@@ -142,6 +142,15 @@ export interface OAuthDeps {
    */
   rememberLoginRequest?: ((req: FastifyRequest, reply: FastifyReply) => void) | undefined;
   consent?: ConsentHook | undefined;
+  /**
+   * Conformance/test mode only: approve a self-registered (RFC 7591) client for
+   * the scopes it registered, which the authorize endpoint has already validated
+   * against the client record. Only consulted after `consent` declines, never for
+   * a seeded client (no `registration`), never for `prompt=consent`, and capped by
+   * the client's own registered scopes. Without it a registered client can never
+   * obtain a code, so registration would be management-only. Default off.
+   */
+  autoApproveRegisteredClients?: boolean | undefined;
   /** Epoch seconds at which the request's session authenticated; null when unknown. Feeds auth_time / max_age. */
   authTime?: ((req: FastifyRequest) => number | null) | undefined;
   acr?: ((req: FastifyRequest) => string | null) | undefined;
@@ -253,7 +262,7 @@ export const isPublicClient = (c: ClientRecord): boolean =>
 
 /** private_key_jwt (RFC 7523 §2.2 / OIDC Core 9): every failure is the same opaque invalid_client. */
 async function authenticateByAssertion(deps: OAuthDeps, assertion: string, claimedId: string | undefined,
-  lookup: ClientLookup = { registered: false }): Promise<ClientRecord> {
+  lookup: ClientLookup = { registered: false }, extraAudiences: readonly string[] = []): Promise<ClientRecord> {
   const invalid = new OAuthError('invalid_client', 'client authentication failed');
   let iss: unknown, alg: string, kid: string | undefined;
   try {
@@ -273,7 +282,7 @@ async function authenticateByAssertion(deps: OAuthDeps, assertion: string, claim
     try {
       const { payload } = await jwtVerify(assertion, await importJWK(jwk, alg), {
         algorithms: [alg], issuer: client.clientId, subject: client.clientId,
-        audience: [`${deps.issuer}/oauth/token`, deps.issuer], currentDate: new Date(now * 1000), requiredClaims: ['exp', 'jti'],
+        audience: [`${deps.issuer}/oauth/token`, deps.issuer, ...extraAudiences], currentDate: new Date(now * 1000), requiredClaims: ['exp', 'jti'],
       });
       if (typeof payload.jti !== 'string' || payload.jti === '') continue;
       exp = payload.exp; jti = payload.jti;
@@ -295,7 +304,7 @@ export const DEFAULT_CLIENT_AUTH_LIMIT = { maxFailures: 10, windowSeconds: 300 }
  * sealed key material are accepted; every failure is the same opaque invalid_client.
  */
 async function authenticateByClientSecretJwt(deps: OAuthDeps, assertion: string, claimedId: string | undefined,
-  lookup: ClientLookup): Promise<ClientRecord> {
+  lookup: ClientLookup, extraAudiences: readonly string[] = []): Promise<ClientRecord> {
   const invalid = new OAuthError('invalid_client', 'client authentication failed');
   let iss: unknown, alg: string;
   try {
@@ -316,7 +325,7 @@ async function authenticateByClientSecretJwt(deps: OAuthDeps, assertion: string,
   try {
     const { payload } = await jwtVerify(assertion, new TextEncoder().encode(secret), {
       algorithms: [alg], issuer: client.clientId, subject: client.clientId,
-      audience: [`${deps.issuer}/oauth/token`, deps.issuer], currentDate: new Date(now * 1000),
+      audience: [`${deps.issuer}/oauth/token`, deps.issuer, ...extraAudiences], currentDate: new Date(now * 1000),
       requiredClaims: ['exp', 'iss', 'sub', 'aud', 'jti'],
     });
     if (typeof payload.jti !== 'string' || payload.jti === '' || typeof payload.exp !== 'number') throw invalid;
@@ -364,7 +373,7 @@ function clientAuthFailureKey(req: FastifyRequest, form: URLSearchParams): strin
  * lockout (`clientAuthLimit`). An invalid_client failure increments both.
  * Assertion replay protection remains in the underlying credential checks.
  */
-export async function authenticateClient(deps: OAuthDeps, req: FastifyRequest, form: URLSearchParams): Promise<ClientRecord> {
+export async function authenticateClient(deps: OAuthDeps, req: FastifyRequest, form: URLSearchParams, extraAudiences: readonly string[] = []): Promise<ClientRecord> {
   const limits = resolveThrottle(deps);
   // `throttle: false` disables every failure bound, including RFC 9700's
   // invalid-client lockout (conformance mode relies on unbounded retries).
@@ -385,7 +394,7 @@ export async function authenticateClient(deps: OAuthDeps, req: FastifyRequest, f
   if (clientWindow && limits && clientWindow.count >= limits.maxFailuresPerClient) throw tooManyRequests(clientWindow.resetAt, now);
   const lookup: ClientLookup = { registered: false };
   try {
-    return await authenticateClientUnthrottled(deps, req, form, lookup);
+    return await authenticateClientUnthrottled(deps, req, form, lookup, extraAudiences);
   } catch (err) {
     if (err instanceof OAuthError && err.code === 'invalid_client') {
       if (authKey !== undefined && authLimit) await deps.store.recordWindowHit(authKey, authLimit.windowSeconds, now);
@@ -404,7 +413,7 @@ const DUMMY_SECRET_HASH = hashClientSecret('dummy-secret');
 /** Filled in by the credential check: whether the presented id resolved to a stored client. */
 interface ClientLookup { registered: boolean }
 
-async function authenticateClientUnthrottled(deps: OAuthDeps, req: FastifyRequest, form: URLSearchParams, lookup: ClientLookup = { registered: false }): Promise<ClientRecord> {
+async function authenticateClientUnthrottled(deps: OAuthDeps, req: FastifyRequest, form: URLSearchParams, lookup: ClientLookup = { registered: false }, extraAudiences: readonly string[] = []): Promise<ClientRecord> {
   let id = single(form, 'client_id');
   let secret = single(form, 'client_secret');
   const assertionType = single(form, 'client_assertion_type');
@@ -416,9 +425,9 @@ async function authenticateClientUnthrottled(deps: OAuthDeps, req: FastifyReques
     let alg: string | undefined;
     try { alg = String(decodeProtectedHeader(assertion).alg); } catch { /* handled by verifier */ }
     if (alg !== undefined && (CLIENT_SECRET_JWT_ALGS as readonly string[]).includes(alg)) {
-      return authenticateByClientSecretJwt(deps, assertion, id, lookup);
+      return authenticateByClientSecretJwt(deps, assertion, id, lookup, extraAudiences);
     }
-    return authenticateByAssertion(deps, assertion, id, lookup);
+    return authenticateByAssertion(deps, assertion, id, lookup, extraAudiences);
   }
   const header = req.headers.authorization;
   let mechanism: 'basic' | 'post' | 'none' = secret === undefined ? 'none' : 'post';
@@ -993,7 +1002,16 @@ export function registerOAuthRoutes(
       return fail('access_denied');
     }
     const consentRequest = { scope: requested, prompt, fresh: prompt.includes('consent') };
-    if (!deps.consent(subject, client.clientId, consentRequest)) {
+    // Conformance mode only, and only for a client that registered itself through
+    // RFC 7591: approved for the scopes it registered (the authorize endpoint has
+    // already validated `requested` against `client.scopes`). Without this a
+    // dynamically registered client could never obtain a code, so registration
+    // would be management-only. `prompt=consent` still demands a fresh decision,
+    // seeded clients are never covered (they carry no `registration`), and the
+    // operator/subject hook is always consulted first.
+    const registeredApproved = deps.autoApproveRegisteredClients === true && !consentRequest.fresh
+      && client.registration !== undefined && client.registration !== null;
+    if (!deps.consent(subject, client.clientId, consentRequest) && !registeredApproved) {
       if (prompt.includes('none')) return fail('consent_required');
       return fail('access_denied');
     }
@@ -1569,6 +1587,7 @@ export function registerOAuthRoutes(
     introspection_endpoint: `${deps.issuer}/oauth/introspect`,
     device_authorization_endpoint: `${deps.issuer}/oauth/device_authorization`,
     pushed_authorization_request_endpoint: `${deps.issuer}/oauth/par`,
+    require_pushed_authorization_requests: false,
     registration_endpoint: `${deps.issuer}/connect/register`,
     scopes_supported: ['openid', 'profile', 'email'],
     response_types_supported: ['code'],

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { SignJWT, exportJWK, exportPKCS8, generateKeyPair, type CryptoKey, type JWK } from 'jose';
 import { hashClientSecret } from '../src/client-auth.js';
@@ -295,4 +295,58 @@ test('RFC 7592 PUT: rotation to a key without verify usage is rejected and keeps
   assert.equal(r.statusCode, 400);
   assert.equal(r.json().error, 'invalid_client_metadata');
   assert.deepEqual((await store.getClient(pk.client_id))!.jwks, { keys: [k] }); // working keys preserved
+});
+
+test('PAR JWT audience isolation: issuer, token and PAR audiences are accepted at PAR only', async (t) => {
+  const c = await setup();
+  t.after(async () => { await c.server.close(); await c.store.close(); });
+  const es = await generateKeyPair('ES256', { extractable: true });
+  const jwk = { ...await exportJWK(es.publicKey), kid: 'par-key' };
+  await c.store.saveClient({ clientId: 'par-pk', clientSecretHash: null, tokenEndpointAuthMethod: 'private_key_jwt',
+    jwks: { keys: [jwk] }, redirectUris: ['https://client.example/cb'],
+    grantTypes: ['authorization_code', 'client_credentials'], scopes: ['read'], enabled: true });
+  const parForm = (jwt: string) => new URLSearchParams({
+    client_assertion_type: AT, client_assertion: jwt, response_type: 'code',
+    redirect_uri: 'https://client.example/cb', code_challenge: 'c'.repeat(43), code_challenge_method: 'S256',
+  }).toString();
+  const post = (url: string, payload: string) => c.server.inject({
+    method: 'POST', url, headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload,
+  });
+  const par = async (aud: string) => post('/oauth/par', parForm(await new SignJWT({
+    iss: 'par-pk', sub: 'par-pk', aud, jti: randomUUID(), iat: T0, exp: T0 + 60,
+  }).setProtectedHeader({ alg: 'ES256', kid: 'par-key' }).sign(es.privateKey)));
+  for (const aud of [ISSUER, TOKEN_URL, `${ISSUER}/oauth/par`]) {
+    const r = await par(aud);
+    assert.equal(r.statusCode, 201, `PAR aud ${aud}`);
+    if (aud === `${ISSUER}/oauth/par`) {
+      // Authentication credentials (the JWT assertion pair) are not persisted with the push.
+      const hash = createHash('sha256').update(r.json().request_uri as string).digest('hex');
+      const stored = await c.store.getPar(hash, T0);
+      assert.ok(stored);
+      assert.equal(stored.params.client_assertion, undefined);
+      assert.equal(stored.params.client_assertion_type, undefined);
+    }
+  }
+  const wrong = await par('https://wrong.example');
+  assert.equal(wrong.statusCode, 401);
+  assert.equal(wrong.json().error, 'invalid_client');
+  const atToken = await post('/oauth/token', new URLSearchParams({
+    grant_type: 'client_credentials', client_assertion_type: AT,
+    client_assertion: await new SignJWT({ iss: 'par-pk', sub: 'par-pk', aud: `${ISSUER}/oauth/par`,
+      jti: randomUUID(), iat: T0, exp: T0 + 60 }).setProtectedHeader({ alg: 'ES256', kid: 'par-key' }).sign(es.privateKey),
+  }).toString());
+  assert.equal(atToken.statusCode, 401);
+  assert.equal(atToken.json().error, 'invalid_client');
+  // The PAR audience is endpoint-specific: no other endpoint accepts it either.
+  for (const [url, grantType] of [
+    ['/oauth/introspect', 'access_token=x&token_type_hint=access_token'],
+    ['/oauth/revoke', 'token=x'],
+    ['/oauth/device_authorization', 'scope=read'],
+  ] as const) {
+    const assertion = await new SignJWT({ iss: 'par-pk', sub: 'par-pk', aud: `${ISSUER}/oauth/par`,
+      jti: randomUUID(), iat: T0, exp: T0 + 60 }).setProtectedHeader({ alg: 'ES256', kid: 'par-key' }).sign(es.privateKey);
+    const r = await post(url, new URLSearchParams({ client_assertion_type: AT, client_assertion: assertion }).toString() + `&${grantType}`);
+    assert.equal(r.statusCode, 401, `${url} must reject the PAR audience`);
+    assert.equal(r.json().error, 'invalid_client', url);
+  }
 });

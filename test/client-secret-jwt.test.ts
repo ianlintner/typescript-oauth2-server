@@ -222,3 +222,28 @@ test('seed provisioning seals the client secret for a client_secret_jwt client',
   assert.ok(rec.clientSecretKey);
   assert.equal(rec.clientSecretKey!.startsWith('aesgcm-v1$'), true);
 });
+
+test('client_secret_jwt PAR audience is isolated from the token endpoint', async (t) => {
+  const c = await setup();
+  t.after(async () => { await c.server.close(); await c.store.close(); });
+  await c.store.saveClient({ clientId: 'par-csj', clientSecretHash: await hashClientSecret(SECRET),
+    clientSecretKey: await sealClientHmacSecret(SECRET, 'par-csj', KEY), tokenEndpointAuthMethod: 'client_secret_jwt',
+    redirectUris: ['https://client.example/cb'], grantTypes: ['authorization_code', 'client_credentials'],
+    scopes: ['read'], enabled: true });
+  const assertion = async (aud: string) => c.sign('HS256', { aud, iss: 'par-csj', sub: 'par-csj' });
+  const parForm = (jwt: string) => new URLSearchParams({
+    client_assertion_type: AT, client_assertion: jwt, response_type: 'code',
+    redirect_uri: 'https://client.example/cb', code_challenge: 'c'.repeat(43), code_challenge_method: 'S256',
+  }).toString();
+  const post = (url: string, payload: string) => c.server.inject({
+    method: 'POST', url, headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload,
+  });
+  const par = await post('/oauth/par', parForm(await assertion(`${ISSUER}/oauth/par`)));
+  assert.equal(par.statusCode, 201, JSON.stringify(par.json()));
+  const token = await post('/oauth/token', new URLSearchParams({
+    grant_type: 'client_credentials', client_assertion_type: AT,
+    client_assertion: await assertion(`${ISSUER}/oauth/par`),
+  }).toString());
+  assert.equal(token.statusCode, 401);
+  assert.equal(token.json().error, 'invalid_client');
+});

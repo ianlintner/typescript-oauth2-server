@@ -11,7 +11,7 @@ import { MongoStore } from './mongo-store.js';
 import { Metrics } from './metrics.js';
 import { startSweeper, type Sweeper } from './sweep.js';
 import type { Store } from './ports.js';
-import type { ConsentHook } from './oauth.js';
+import type { ConsentHook, OAuthDeps } from './oauth.js';
 import { assertSafeForConformance, conformanceModeFromEnv, sharedConformanceStore } from './sut/mode.js';
 import { buildConformanceControls } from './sut/capabilities.js';
 import { applySeed, assertSeedClientAlgs, loadSeed } from './sut/seed.js';
@@ -110,13 +110,19 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     })
     : undefined;
 
-  const server = buildServer({
+  // Conformance mode is the only bootstrap that enables dynamic registration and
+  // a test login: let a self-registered client finish authorize -> code -> token.
+  // Carried on the deps object as-is (see buildServer's registerOAuthRoutes call);
+  // `Deps` does not declare it, so widen the variable type instead of the literal.
+  const serverDeps: Deps & Pick<OAuthDeps, 'autoApproveRegisteredClients'> = {
+    autoApproveRegisteredClients: registry !== undefined,
     store,
     signer,
     clock: systemClock,
     random: cryptoRandom,
     issuer: config.issuer,
     acrValuesSupported: config.acrValuesSupported,
+    dynamicRegistration: mode.enabled,
     protectedResources,
     // The operations conformance profile scrapes /metrics; conformance mode is
     // guarded and loopback-only, so it never exposes this on a public interface.
@@ -152,7 +158,8 @@ export async function startServer(env: Record<string, string | undefined>): Prom
     // Conformance mode is loopback-only with an in-memory store, so every scenario shares one source
     // address; per-source limits would lock later scenarios out after the runner's repeated-failure cases.
     throttle: mode.enabled ? false : undefined,
-  });
+  };
+  const server = buildServer(serverDeps);
   if (registry) registerTestLoginRoutes(server, registry);
 
   const sweeper = startSweeper(store, systemClock, config.sweepIntervalSeconds, () => {
