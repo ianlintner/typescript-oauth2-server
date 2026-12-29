@@ -613,7 +613,7 @@ async function deviceCodeGrant(deps: OAuthDeps, client: ClientRecord, hash: stri
   const record = await deps.store.getDeviceCode(hash);
   if (!record || record.clientId !== client.clientId) throw new OAuthError('invalid_grant', 'device_code is invalid');
   if (record.expiresAt <= now) throw new OAuthError('expired_token', 'device_code expired');
-  if (record.status === 'denied') throw new OAuthError('access_denied', 'end-user denied device authorization');
+  if (record.status === 'denied') throw new OAuthError('access_denied', 'end-user denied device authorization', { status: 400 });
   if (record.status === 'consumed') throw new OAuthError('invalid_grant', 'device_code already used');
 
   if (record.status === 'pending') {

@@ -126,6 +126,7 @@ test('device token grant reports access_denied when the device is denied', async
   const csrf = await verifyCsrf(s, userCode);
   await verifyPost(s, { user_code: userCode, action: 'deny', csrf });
   const res = await rawDevToken(s, deviceCode);
+  assert.equal(res.statusCode, 400);
   assert.equal(res.json().error, 'access_denied');
   await s.server.close();
 });

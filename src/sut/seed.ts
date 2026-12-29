@@ -70,6 +70,19 @@ export class SeedError extends Error {
   }
 }
 
+/**
+ * Diagnostic for a rejected seed value. Never serializes the value: a cyclic
+ * collection would make JSON.stringify throw a TypeError instead of SeedError,
+ * and echoing rejected content copies credential data into the message startup
+ * prints to stderr. `undefined` is spelled out for existing diagnostics.
+ */
+function describe(v: unknown): string {
+  if (v === undefined || v === null) return String(v);
+  if (typeof v === 'number') return Number.isInteger(v) ? `the integer ${v}` : 'a non-integer number';
+  if (typeof v === 'string') return 'a string';
+  return Array.isArray(v) ? 'an array' : typeof v === 'object' ? 'an object' : `a ${typeof v}`;
+}
+
 const MAX_DOCUMENT_BYTES = 1024 * 1024;
 const DEFAULT_SCOPES = ['openid', 'read'];
 const DEFAULT_GRANT_TYPES = ['authorization_code'];
@@ -164,6 +177,7 @@ function checkVerificationKey(k: Obj, where: string): Obj {
   }
   const kty = k.kty;
   if (kty === 'oct') fail(`${where}: a symmetric key cannot be a client assertion verification key`);
+  if (typeof kty !== 'string') fail(`${where}: unsupported kty ${describe(kty)}`);
   if (kty === 'EC') {
     if (typeof k.crv !== 'string' || !EC_CURVES.has(k.crv)) fail(`${where}: EC key needs crv P-256, P-384 or P-521`);
     // The reference accepts RS/ES/PS for assertions; these are the EC curves we can actually verify against.
@@ -182,7 +196,7 @@ function checkVerificationKey(k: Obj, where: string): Obj {
     if (n[0] === 0 || (n[n.length - 1]! & 1) === 0) fail(`${where}: RSA n must be an odd modulus with no leading zero bytes`);
     if (e.every((b) => b === 0) || (e[e.length - 1]! & 1) === 0 || (e.length === 1 && e[0] === 1)) fail(`${where}: RSA e must be an odd exponent of at least 3`);
   } else {
-    fail(`${where}: unsupported kty ${JSON.stringify(kty)} (only EC and RSA are verification keys)`);
+    fail(`${where}: unsupported kty ${describe(kty)} (only EC or RSA)`);
   }
   // A real import catches what the shape checks cannot (off-curve points, unusable RSA parameters):
   // such a key would pass startup and then silently fail every assertion.
@@ -267,11 +281,11 @@ function parseClient(raw: unknown, index: number): SeedClient {
 
   const scopes = c.scopes === undefined ? [...DEFAULT_SCOPES] : strArray(c, 'scopes', where);
   for (const scope of scopes) {
-    if (scope === '' || /\s/.test(scope)) fail(`${where}: invalid scope ${JSON.stringify(scope)}`);
+    if (scope === '' || /\s/.test(scope)) fail(`${where}: invalid scope entry`);
   }
   const grantTypes = c.grant_types === undefined ? [...DEFAULT_GRANT_TYPES] : strArray(c, 'grant_types', where);
   for (const grant of grantTypes) {
-    if (!GRANT_TYPES.has(grant)) fail(`${where}: unsupported grant type ${JSON.stringify(grant)}`);
+    if (!GRANT_TYPES.has(grant)) fail(`${where}: unsupported grant type`);
   }
   const allowedActors = c.allowed_actors === undefined ? undefined : strArray(c, 'allowed_actors', where);
   if (allowedActors?.some((a) => a === '')) fail(`${where}: allowed_actors entries must be nonempty`);
@@ -299,8 +313,8 @@ function parseClient(raw: unknown, index: number): SeedClient {
 function uniqueStrings(values: string[], where: string, key: string, ids?: ReadonlySet<string>): string[] {
   const seen = new Set<string>();
   for (const value of values) {
-    if (value === '' || /\s/.test(value) || seen.has(value)) fail(`${where}: invalid ${key} entry ${JSON.stringify(value)}`);
-    if (ids && !ids.has(value)) fail(`${where}: ${key} names unknown client ${JSON.stringify(value)}`);
+    if (value === '' || /\s/.test(value) || seen.has(value)) fail(`${where}: invalid ${key} entry`);
+    if (ids && !ids.has(value)) fail(`${where}: ${key} names an unknown client`);
     seen.add(value);
   }
   return values;
@@ -356,7 +370,13 @@ export function parseSeed(text: string): Seed {
     fail(`seed document is not valid YAML/JSON: ${err instanceof Error ? err.message.split('\n')[0] : 'parse error'}`);
   }
   const root = obj(doc, 'seed document');
-  onlyKeys(root, ['issuer', 'signingKeys', 'clients', 'users', 'mtls', 'protected_resources'], 'seed');
+  onlyKeys(root, ['seed_version', 'issuer', 'signingKeys', 'clients', 'users', 'mtls', 'protected_resources'], 'seed');
+  // D-SEED-1 (contract/sut-interface.md §2e): seed_version is optional; when
+  // present it must be the integer 1. Omission is treated as 1.
+  if (root.seed_version !== undefined
+    && (typeof root.seed_version !== 'number' || !Number.isInteger(root.seed_version) || root.seed_version !== 1)) {
+    fail(`seed: seed_version must be the integer 1 when present, got ${describe(root.seed_version)}`);
+  }
 
   const issuer = str(root, 'issuer', 'seed');
   if (!/^https?:\/\//.test(issuer)) fail('seed: issuer must be an http(s) URL');
