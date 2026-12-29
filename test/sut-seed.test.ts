@@ -354,6 +354,18 @@ test('seed_version is optional and only accepts integer 1 (D-SEED-1)', () => {
   for (const bad of [2, 0, -1, 1.5, '1', null, true]) {
     rejects((s) => { s.seed_version = bad; }, /seed_version/);
   }
+  // Non-scalar rejected values: a recursive collection must still be a
+  // SeedError (JSON.stringify would throw TypeError), and the rejected value
+  // must not be echoed into the message (it may hold credential data).
+  for (const bad of [[], {}, [{ a: 1 }], { secret: 'hunter2' }, 'secret-token', ['secret-token']]) {
+    rejects((s) => { s.seed_version = bad; }, /seed_version must be the integer 1/);
+    assert.throws(() => parseSeed(JSON.stringify({ seed_version: bad, ...minimal })),
+      (e) => e instanceof SeedError && !/secret|hunter2/.test(e.message));
+  }
+  // Cyclic YAML collection (an alias pointing at itself) must surface as a
+  // SeedError naming seed_version, never a TypeError from JSON.stringify.
+  const anchored = EXAMPLE.replace(/^issuer:/m, 'seed_version: &seed_version [*seed_version]\nissuer:');
+  assert.throws(() => parseSeed(anchored), (e) => e instanceof SeedError && /seed_version/.test(e.message));
   // Unknown top-level keys are still rejected (D-SEED-2/3 closed here).
   rejects((s) => { s.nope = 1; }, /unknown property "nope"/);
 });
