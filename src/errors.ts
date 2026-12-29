@@ -54,14 +54,17 @@ export class OAuthError extends Error {
   readonly retryAfter: number | undefined;
   /** Fresh server nonce to return in a `DPoP-Nonce` header (RFC 9449 §8). */
   readonly dpopNonce: string | undefined;
+  /** Per-throw HTTP status override (e.g. device-code `access_denied` is 400 per RFC 8628 §3.5). */
+  readonly status: number | undefined;
 
-  constructor(code: OAuthErrorCode, description?: string, extra?: { retryAfter?: number; dpopNonce?: string }) {
+  constructor(code: OAuthErrorCode, description?: string, extra?: { retryAfter?: number; dpopNonce?: string; status?: number }) {
     super(description ?? code);
     this.name = 'OAuthError';
     this.code = code;
     this.description = description;
     this.retryAfter = extra?.retryAfter;
     this.dpopNonce = extra?.dpopNonce;
+    this.status = extra?.status;
   }
 }
 
@@ -94,5 +97,5 @@ export function errorResponse(err: unknown): ErrorResponse {
     headers['retry-after'] = String(Math.ceil(err.retryAfter));
     return { status: 429, headers, body };
   }
-  return { status: STATUS[err.code], headers, body };
+  return { status: err.status ?? STATUS[err.code], headers, body };
 }

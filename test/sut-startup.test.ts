@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { writeFile, mkdtemp } from 'node:fs/promises';
+import { writeFile, mkdtemp, readFile } from 'node:fs/promises';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -467,4 +467,21 @@ test('conformance startup advertises RAR openid support and validates client_cre
     const discovery = await (await fetch(`${base}/.well-known/oauth-authorization-server`)).json() as Record<string, unknown>;
     assert.deepEqual(discovery.authorization_details_types_supported, []);
   });
+});
+
+test('conformance seed with seed_version: 1 starts cleanly and seed_version: 2 fails closed', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oauth2-seedv-'));
+  const seedText = await readFile(SEED_PATH, 'utf8');
+  const withVersion = (v: string) => seedText.replace(/^/m, `seed_version: ${v}\n`);
+  const v1 = join(dir, 'seed-v1.yaml');
+  const v2 = join(dir, 'seed-v2.yaml');
+  await writeFile(v1, withVersion('1'));
+  await writeFile(v2, withVersion('2'));
+  const conformance = { ...(await baseEnv()), OAUTH2_CONFORMANCE_MODE: '1', OAUTH2_CONFORMANCE_SEED: v1 };
+  await withServer(conformance, async (base) => {
+    const ready = await fetch(`${base}/ready`);
+    assert.equal(ready.status, 200);
+  });
+  const bad = { ...(await baseEnv()), OAUTH2_CONFORMANCE_MODE: '1', OAUTH2_CONFORMANCE_SEED: v2 };
+  await assert.rejects(startServer(bad), (err) => /seed_version/.test(String((err as Error).message)));
 });

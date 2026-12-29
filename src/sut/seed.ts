@@ -356,7 +356,13 @@ export function parseSeed(text: string): Seed {
     fail(`seed document is not valid YAML/JSON: ${err instanceof Error ? err.message.split('\n')[0] : 'parse error'}`);
   }
   const root = obj(doc, 'seed document');
-  onlyKeys(root, ['issuer', 'signingKeys', 'clients', 'users', 'mtls', 'protected_resources'], 'seed');
+  onlyKeys(root, ['seed_version', 'issuer', 'signingKeys', 'clients', 'users', 'mtls', 'protected_resources'], 'seed');
+  // D-SEED-1 (contract/sut-interface.md §2e): seed_version is optional; when
+  // present it must be the integer 1. Omission is treated as 1.
+  if (root.seed_version !== undefined
+    && (typeof root.seed_version !== 'number' || !Number.isInteger(root.seed_version) || root.seed_version !== 1)) {
+    fail(`seed: seed_version must be 1 when present, got ${JSON.stringify(root.seed_version)}`);
+  }
 
   const issuer = str(root, 'issuer', 'seed');
   if (!/^https?:\/\//.test(issuer)) fail('seed: issuer must be an http(s) URL');

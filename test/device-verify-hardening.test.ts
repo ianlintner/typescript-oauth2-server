@@ -160,7 +160,9 @@ test('device approval is denied when the embedder consent hook refuses', async (
   const csrf = csrfFrom((await s.verifyPage(dev.user_code)).body);
   const res = await s.decision(dev.user_code, 'approve', csrf);
   assert.equal(res.statusCode, 403);
-  assert.equal((await s.poll(dev.device_code)).json().error, 'access_denied');
+  const poll = await s.poll(dev.device_code);
+  assert.equal(poll.statusCode, 400);
+  assert.equal(poll.json().error, 'access_denied');
   await s.server.close();
 });
 

@@ -344,3 +344,16 @@ test('protected_resources rejects malformed arrays, resources, scopes and client
   rejects((s) => { s.protected_resources = [structuredClone(protectedResource), structuredClone(protectedResource)]; }, /duplicate protected resource/);
   rejects((s) => { s.protected_resources = [structuredClone(protectedResource), { resource: 'https://other.example.com/resource1' }]; }, /duplicate protected resource path/);
 });
+
+test('seed_version is optional and only accepts integer 1 (D-SEED-1)', () => {
+  // Omitted seed_version may stay valid (treated as 1 for backwards compatibility).
+  assert.equal(parseSeed(JSON.stringify(minimal)).issuer, 'http://localhost:8080');
+  // seed_version: 1 is accepted.
+  assert.equal(parseSeed(JSON.stringify({ seed_version: 1, ...structuredClone(minimal) })).issuer, 'http://localhost:8080');
+  // Anything else fails closed naming seed_version.
+  for (const bad of [2, 0, -1, 1.5, '1', null, true]) {
+    rejects((s) => { s.seed_version = bad; }, /seed_version/);
+  }
+  // Unknown top-level keys are still rejected (D-SEED-2/3 closed here).
+  rejects((s) => { s.nope = 1; }, /unknown property "nope"/);
+});
