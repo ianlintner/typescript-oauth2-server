@@ -1461,10 +1461,16 @@ export function registerOAuthRoutes(
     const hint = single(form, 'token_type_hint');
     const now = deps.clock.now();
 
-    const canRevoke = (owner: string, consumedAt?: number | null): boolean => {
+    const canRevoke = async (owner: string, active: boolean): Promise<boolean> => {
       if (owner === client.clientId) return true;
-      // Only signal a mismatch for an active token to a caller that proved a credential.
-      if (consumedAt != null || isPublicClient(client)) return false;
+      // Only signal a cross-client ownership mismatch when the caller proved a
+      // credential AND the token is currently active (unexpired, unrevoked,
+      // explicitly unconsumed, and owned by an enabled client — matching
+      // /oauth/userinfo and verifyConformanceAccessToken). A disabled owner
+      // cannot authenticate to /oauth/revoke and its tokens are not usable while
+      // disabled, so foreign revocation treats them as inactive (empty 200)
+      // without mutating the owner's grant.
+      if (!active || isPublicClient(client) || !(await clientEnabled(deps, owner))) return false;
       throw new OAuthError('invalid_request');
     };
 
@@ -1474,14 +1480,18 @@ export function registerOAuthRoutes(
       const decoded = await verifyAccessJwt(deps, token);
       if (!decoded?.jti) return false;
       const stored = await deps.store.getAccessToken(String(decoded.jti), now);
-      if (!stored || !canRevoke(stored.clientId)) return false;
+      if (!stored || !(await canRevoke(stored.clientId, true))) return false;
       await deps.store.revokeAccessToken(String(decoded.jti), now);
       return true;
     };
     const revokeRefresh = async (): Promise<boolean> => {
       const id = refreshTokenId(token);
       const rt = await deps.store.getRefreshToken(id, now);
-      if (!rt || !canRevoke(rt.clientId, rt.consumedAt)) return false;
+      // Require an explicit `consumedAt === null` to treat a refresh token as
+      // active: rotated-out tokens carry a numeric timestamp, and a legacy or
+      // custom store that omits `consumedAt` at runtime is guarded conservatively
+      // as indeterminate (empty 200, no mutation) rather than treated as active.
+      if (!rt || !(await canRevoke(rt.clientId, rt.consumedAt === null))) return false;
       await deps.store.transaction(async (tx) => {
         await tx.revokeRefreshToken(id, now);
         await tx.revokeGrant(rt.family, now, client.clientId);

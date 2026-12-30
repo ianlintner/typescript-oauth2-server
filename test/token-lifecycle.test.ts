@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import { exportPKCS8, generateKeyPair, decodeJwt, decodeProtectedHeader } from 'jose';
 import { hashClientSecret } from '../src/client-auth.js';
-import type { ClientRecord, Clock } from '../src/ports.js';
+import type { ClientRecord, Clock, Store } from '../src/ports.js';
 import { cryptoRandom } from '../src/runtime.js';
 import { createJoseSigner } from '../src/signer.js';
 import { refreshTokenId } from '../src/token-digest.js';
@@ -30,7 +30,7 @@ async function verifyJwt(token: string, signer: Awaited<ReturnType<typeof create
   });
 }
 
-async function setup(opts: { user?: string | null; refreshTokenTtl?: number } = {}) {
+async function setup(opts: { user?: string | null; refreshTokenTtl?: number; wrapStore?: (store: SqliteStore) => Store } = {}) {
   const { privateKey } = await generateKeyPair('ES256', { extractable: true });
   const signer = await createJoseSigner(await exportPKCS8(privateKey), 'k1');
   const store = new SqliteStore(':memory:');
@@ -50,7 +50,7 @@ async function setup(opts: { user?: string | null; refreshTokenTtl?: number } = 
   const clock: Clock = { now: () => now };
   const user = opts.user === undefined ? 'user-1' : opts.user;
   const server = buildServer({
-    store, signer, clock, random: cryptoRandom, issuer: ISSUER,
+    store: opts.wrapStore ? opts.wrapStore(store) : store, signer, clock, random: cryptoRandom, issuer: ISSUER,
     authenticate: async () => user, consent: consentAll(user),
     refreshTokenTtl: opts.refreshTokenTtl ?? 86_400,
   });
@@ -985,14 +985,118 @@ test('cross-client revocation ignores unknown, invalid and rotated-out tokens', 
   const { access_token: at, refresh_token: rt } = first.json();
   const rotated = await token(s.server, { grant_type: 'refresh_token', refresh_token: rt, ...confAuth });
   assert.equal(rotated.statusCode, 200);
-  for (const value of ['unknown', forgeUnsigned(decodeJwt(at)), rt]) {
+  for (const value of ['unknown', forgeUnsigned(decodeJwt(at))]) {
     const res = await revoke(s.server, value, undefined, otherAuth);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body, '');
+  }
+  for (const hint of [undefined, 'refresh_token', 'access_token']) {
+    const res = await revoke(s.server, rt, hint, otherAuth);
     assert.equal(res.statusCode, 200);
     assert.equal(res.body, '');
   }
   assert.deepEqual(await accessTokenState(s, at), { userinfo: 200, active: true });
   const next = await token(s.server, { grant_type: 'refresh_token', refresh_token: rotated.json().refresh_token, ...confAuth });
   assert.equal(next.statusCode, 200);
+});
+
+test('cross-client revocation guards legacy store lookups omitting consumedAt without breaking rotation, owner revocation, or replay detection', async (t) => {
+  const stripConsumedAt = (store: SqliteStore): Store => new Proxy(store, {
+    get(target, prop, receiver) {
+      if (prop === 'getRefreshToken') {
+        return async (jti: string, now: number) => {
+          const rec = await target.getRefreshToken(jti, now);
+          if (!rec) return null;
+          const legacy = { ...rec } as Record<string, unknown>;
+          delete legacy.consumedAt;
+          return legacy;
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const s = await setup({ wrapStore: stripConsumedAt });
+  t.after(() => done(s));
+
+  // Grant 1: rotated-out refresh token under legacy lookup omitting consumedAt must
+  // return empty 200 across every hint path and leave the successor grant untouched.
+  const first = await exchangeCode(s.server, { client_id: 'conf', scope: 'read' }, confAuth);
+  assert.equal(first.statusCode, 200);
+  const { access_token: at1, refresh_token: rt1 } = first.json();
+  const rotated = await token(s.server, { grant_type: 'refresh_token', refresh_token: rt1, ...confAuth });
+  assert.equal(rotated.statusCode, 200);
+  const { access_token: at2, refresh_token: rt2 } = rotated.json();
+  assert.equal((await s.store.getRefreshToken(refreshTokenId(rt1), 1_000_000))?.consumedAt, 1_000_000);
+  assert.equal((await s.store.getRefreshToken(refreshTokenId(rt2), 1_000_000))?.consumedAt, null);
+
+  for (const hint of [undefined, 'refresh_token', 'access_token']) {
+    const res = await revoke(s.server, rt1, hint, otherAuth);
+    assert.equal(res.statusCode, 200, `expected 200 for hint ${String(hint)}`);
+    assert.equal(res.body, '');
+  }
+  const live = { userinfo: 200, active: true };
+  assert.deepEqual(await accessTokenState(s, at1), live);
+  assert.deepEqual(await accessTokenState(s, at2), live);
+  assert.equal((await s.store.getRefreshToken(refreshTokenId(rt2), 1_000_000))?.consumedAt, null);
+
+  // Successor refresh token remains usable after the foreign revocation attempts.
+  const next = await token(s.server, { grant_type: 'refresh_token', refresh_token: rt2, ...confAuth });
+  assert.equal(next.statusCode, 200);
+  assert.deepEqual(await accessTokenState(s, next.json().access_token), live);
+
+  // Replay detection remains active when the owner replays the rotated-out token.
+  const replay = await token(s.server, { grant_type: 'refresh_token', refresh_token: rt1, ...confAuth });
+  assert.equal(replay.statusCode, 400);
+  assert.equal(replay.json().error, 'invalid_grant');
+  assert.equal(await s.store.getRefreshToken(refreshTokenId(next.json().refresh_token), 1_000_000), null);
+
+  // Grant 2: indeterminate unconsumed lookup from a legacy store does not mutate the
+  // owner grant on foreign revocation, while the original owner can still revoke it.
+  const second = await exchangeCode(s.server, { client_id: 'conf', scope: 'read' }, confAuth);
+  assert.equal(second.statusCode, 200);
+  const { access_token: atB, refresh_token: rtB } = second.json();
+  const foreignUnconsumed = await revoke(s.server, rtB, 'refresh_token', otherAuth);
+  assert.equal(foreignUnconsumed.statusCode, 200);
+  assert.equal(foreignUnconsumed.body, '');
+  assert.deepEqual(await accessTokenState(s, atB), live);
+
+  const ownerRevoke = await revoke(s.server, rtB, 'refresh_token', confAuth);
+  assert.equal(ownerRevoke.statusCode, 200);
+  assert.equal(ownerRevoke.body, '');
+  assert.deepEqual(await accessTokenState(s, atB), { userinfo: 401, active: false });
+  assert.equal(await s.store.getRefreshToken(refreshTokenId(rtB), 1_000_000), null);
+});
+
+test('cross-client revocation treats tokens of a disabled owner as inactive without mutating the grant', async (t) => {
+  const s = await setup();
+  t.after(() => done(s));
+  const first = await exchangeCode(s.server, { client_id: 'conf', scope: 'read' }, confAuth);
+  assert.equal(first.statusCode, 200);
+  const { access_token: at, refresh_token: rt } = first.json();
+
+  const owner = (await s.store.getClient('conf'))!;
+  await s.store.saveClient({ ...owner, enabled: false });
+
+  // Authentication rules are unchanged: a disabled owner cannot authenticate to /oauth/revoke.
+  const ownerAttempt = await revoke(s.server, at, 'access_token', confAuth);
+  assert.equal(ownerAttempt.statusCode, 401);
+  assert.equal(ownerAttempt.json().error, 'invalid_client');
+
+  // Foreign confidential caller gets empty 200 (token is inactive while owner is disabled)
+  // and the stored grant is not mutated.
+  for (const [value, hint] of [[at, undefined], [at, 'access_token'], [rt, undefined], [rt, 'refresh_token'], [rt, 'access_token']] as const) {
+    const res = await revoke(s.server, value, hint, otherAuth);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body, '');
+  }
+
+  // Re-enabling the owner proves neither token nor grant was revoked or mutated.
+  await s.store.saveClient({ ...owner, enabled: true });
+  assert.deepEqual(await accessTokenState(s, at), { userinfo: 200, active: true });
+  const rotated = await token(s.server, { grant_type: 'refresh_token', refresh_token: rt, ...confAuth });
+  assert.equal(rotated.statusCode, 200);
+  assert.deepEqual(await accessTokenState(s, rotated.json().access_token), { userinfo: 200, active: true });
 });
 
 test('revocation does not disclose token activity to a public client identified by ID alone', async (t) => {

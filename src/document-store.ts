@@ -1,4 +1,4 @@
-import type { AccessTokenRecord, AuthorizationCodeRecord, ClientRecord, DeviceCodeRecord, ParRecord, RefreshTokenRecord, Store, TrustedIssuerRecord, WindowCount } from './ports.js';
+import type { AccessTokenRecord, AuthorizationCodeRecord, ClientRecord, DeviceCodeRecord, ParRecord, RefreshTokenRecord, Store, StoredRefreshTokenRecord, TrustedIssuerRecord, WindowCount } from './ports.js';
 import { isDigestRefreshId } from './token-digest.js';
 
 /** Database-specific primitives; callers hold a real backend transaction. */
@@ -120,7 +120,7 @@ export abstract class DocumentStore implements Store {
     await db.put('access', id, { ...r, revokedAt: now });
     return true;
   }); }
-  private normalizeRefresh(r: RefreshTokenRecord): RefreshTokenRecord {
+  private normalizeRefresh(r: StoredRefreshTokenRecord): StoredRefreshTokenRecord {
     const doc = { ...r, acr: r.acr ?? null, authTime: r.authTime ?? null };
     if (Array.isArray(doc.resources)) return doc;
     if (typeof doc.resource === 'string' && doc.resource !== '') return { ...doc, resources: [doc.resource] };
@@ -137,14 +137,14 @@ export abstract class DocumentStore implements Store {
       ...(canon.length > 0 ? { resources: [...canon] } : {}),
     });
   }); }
-  getRefreshToken(id: string, now: number): Promise<RefreshTokenRecord | null> { return this.run(async db => {
-    const r = await db.get<RefreshTokenRecord>('refresh', id);
+  getRefreshToken(id: string, now: number): Promise<StoredRefreshTokenRecord | null> { return this.run(async db => {
+    const r = await db.get<StoredRefreshTokenRecord>('refresh', id);
     return r && r.expiresAt > now && r.revokedAt === null && r.revokedByReplayAt === null ? this.normalizeRefresh(r) : null;
   }); }
   consumeRefreshToken(id: string, now: number): Promise<RefreshTokenRecord | null> { return this.run(async db => {
-    const r = await db.get<RefreshTokenRecord & { consumedAt: number | null }>('refresh', id);
+    const r = await db.get<StoredRefreshTokenRecord>('refresh', id);
     if (!r || r.expiresAt <= now || r.revokedAt !== null || r.revokedByReplayAt !== null) return null;
-    const family = await db.find<RefreshTokenRecord & { consumedAt: number | null }>('refresh', 'family', r.family);
+    const family = await db.find<StoredRefreshTokenRecord>('refresh', 'family', r.family);
     const revoke = async () => { for (const item of family) if (item.revokedAt === null && item.revokedByReplayAt === null) await db.put('refresh', item.jti, { ...item, revokedByReplayAt: now }); };
     if (r.consumedAt !== null) { await revoke(); return null; }
     await db.put('refresh', id, { ...r, consumedAt: now });

@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { exportPKCS8, generateKeyPair } from 'jose';
+import { hashClientSecret } from '../src/client-auth.js';
+import { consentAll } from '../src/oauth.js';
 import type { Store } from '../src/ports.js';
+import { cryptoRandom } from '../src/runtime.js';
+import { buildServer } from '../src/server.js';
+import { createJoseSigner } from '../src/signer.js';
+import { refreshTokenId } from '../src/token-digest.js';
 import { TransactionDocuments } from '../src/document-store.js';
 import { PostgresStore } from '../src/postgres-store.js';
 import { MongoClient } from 'mongodb';
@@ -344,6 +352,106 @@ for (const [name, make] of factories) {
       assert.equal(await a.deleteClient(id), true);
       assert.equal(await b.getPar(`new-${id}`, 500), null);
     } finally { await a.close(); await b.close(); }
+  });
+  test(`${name}: cross-client revocation handles active vs rotated refresh tokens over HTTP and preserves successor use`, async (t) => {
+    const store = make();
+    await store.init();
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await createJoseSigner(await exportPKCS8(privateKey), 'k1');
+    const now = 1_000_000;
+    const user = `user-${crypto.randomUUID()}`;
+    const server = buildServer({
+      store, signer, clock: { now: () => now }, random: cryptoRandom, issuer: 'http://localhost:8080',
+      authenticate: async () => user, consent: consentAll(user), rateLimit: false, throttle: false,
+    });
+    t.after(async () => { await server.close(); await store.close(); });
+
+    const id = crypto.randomUUID();
+    const cb = 'https://app.example/cb';
+    const ownerId = `owner-${id}`;
+    const foreignId = `foreign-${id}`;
+    const pubId = `pub-${id}`;
+    const ownerSecret = `owner-secret-${id}`;
+    const foreignSecret = `foreign-secret-${id}`;
+    const baseClient = { redirectUris: [cb], grantTypes: ['authorization_code', 'refresh_token'], scopes: ['openid', 'read'], enabled: true };
+    await store.saveClient({ ...baseClient, clientId: ownerId, clientSecretHash: await hashClientSecret(ownerSecret) });
+    await store.saveClient({ ...baseClient, clientId: foreignId, clientSecretHash: await hashClientSecret(foreignSecret) });
+    await store.saveClient({ ...baseClient, clientId: pubId, clientSecretHash: null });
+
+    const postForm = (url: string, form: Record<string, string>) => server.inject({
+      method: 'POST', url,
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: new URLSearchParams(form).toString(),
+    });
+    const revokeReq = (tok: string, hint: string | undefined, auth: Record<string, string>) =>
+      postForm('/oauth/revoke', { token: tok, ...(hint ? { token_type_hint: hint } : {}), ...auth });
+    const userinfoStatus = async (at: string) =>
+      (await server.inject({ method: 'GET', url: '/oauth/userinfo', headers: { authorization: `Bearer ${at}` } })).statusCode;
+
+    const ownerAuth = { client_id: ownerId, client_secret: ownerSecret };
+    const foreignAuth = { client_id: foreignId, client_secret: foreignSecret };
+    const verifier = 'v'.repeat(43);
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const authz = await server.inject({
+      method: 'GET',
+      url: `/oauth/authorize?${new URLSearchParams({
+        response_type: 'code', client_id: ownerId, redirect_uri: cb, scope: 'read',
+        code_challenge: challenge, code_challenge_method: 'S256', state: 'st-1',
+      }).toString()}`,
+    });
+    assert.equal(authz.statusCode, 302);
+    const code = new URL(authz.headers.location as string).searchParams.get('code');
+    assert.ok(code);
+    const initial = await postForm('/oauth/token', {
+      grant_type: 'authorization_code', code: code!, redirect_uri: cb, code_verifier: verifier, ...ownerAuth,
+    });
+    assert.equal(initial.statusCode, 200);
+    const { access_token: at1, refresh_token: rt1 } = initial.json() as { access_token: string; refresh_token: string };
+    assert.equal((await store.getRefreshToken(refreshTokenId(rt1), now))?.consumedAt, null);
+
+    // Positive controls: active foreign access & refresh tokens return 400 invalid_request; public client gets empty 200.
+    for (const [tok, hint] of [[at1, undefined], [at1, 'access_token'], [rt1, undefined], [rt1, 'refresh_token'], [rt1, 'access_token']] as const) {
+      const res = await revokeReq(tok, hint, foreignAuth);
+      assert.equal(res.statusCode, 400);
+      assert.deepEqual(res.json(), { error: 'invalid_request' });
+    }
+    const pubRes = await revokeReq(rt1, 'refresh_token', { client_id: pubId });
+    assert.equal(pubRes.statusCode, 200);
+    assert.equal(pubRes.body, '');
+    assert.equal(await userinfoStatus(at1), 200);
+
+    // Rotate rt1 -> (at2, rt2); adapter lookup must expose consumedAt explicitly.
+    const rotated = await postForm('/oauth/token', { grant_type: 'refresh_token', refresh_token: rt1, ...ownerAuth });
+    assert.equal(rotated.statusCode, 200);
+    const { access_token: at2, refresh_token: rt2 } = rotated.json() as { access_token: string; refresh_token: string };
+    assert.equal((await store.getRefreshToken(refreshTokenId(rt1), now))?.consumedAt, now);
+    assert.equal((await store.getRefreshToken(refreshTokenId(rt2), now))?.consumedAt, null);
+
+    // Rotated-out refresh token presented by a foreign confidential client returns empty 200 across all hint paths.
+    for (const hint of [undefined, 'refresh_token', 'access_token']) {
+      const res = await revokeReq(rt1, hint, foreignAuth);
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.body, '');
+    }
+
+    // Positive control on active successor: foreign confidential client still gets 400 invalid_request.
+    const activeSuccessor = await revokeReq(rt2, 'refresh_token', foreignAuth);
+    assert.equal(activeSuccessor.statusCode, 400);
+    assert.deepEqual(activeSuccessor.json(), { error: 'invalid_request' });
+
+    // Successor remains usable and issues a live grant.
+    const next = await postForm('/oauth/token', { grant_type: 'refresh_token', refresh_token: rt2, ...ownerAuth });
+    assert.equal(next.statusCode, 200);
+    const { access_token: at3, refresh_token: rt3 } = next.json() as { access_token: string; refresh_token: string };
+    assert.equal(await userinfoStatus(at2), 200);
+    assert.equal(await userinfoStatus(at3), 200);
+
+    // Replay detection still revokes the family when the owner replays the rotated-out token.
+    const replay = await postForm('/oauth/token', { grant_type: 'refresh_token', refresh_token: rt1, ...ownerAuth });
+    assert.equal(replay.statusCode, 400);
+    assert.equal((replay.json() as { error: string }).error, 'invalid_grant');
+    assert.equal(await store.getRefreshToken(refreshTokenId(rt3), now), null);
+    assert.equal(await userinfoStatus(at3), 401);
   });
 }
 // -- versioned migration parity (real databases only; no silent skips) --
