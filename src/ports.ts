@@ -213,6 +213,8 @@ export interface RefreshTokenRecord {
   family: string;
   /** Previous refresh-token jti this token replaced, or null for initial issuance. */
   parentJti: string | null;
+  /** On lookup, rotated-out tokens remain visible for replay detection but are not active. */
+  consumedAt?: number | null;
   /** Set when a rotated-but-unused refresh is found reused (replay attack). */
   revokedByReplayAt: number | null;
   /** Simple revocation (not replay). */

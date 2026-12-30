@@ -1461,20 +1461,27 @@ export function registerOAuthRoutes(
     const hint = single(form, 'token_type_hint');
     const now = deps.clock.now();
 
+    const canRevoke = (owner: string, consumedAt?: number | null): boolean => {
+      if (owner === client.clientId) return true;
+      // Only signal a mismatch for an active token to a caller that proved a credential.
+      if (consumedAt != null || isPublicClient(client)) return false;
+      throw new OAuthError('invalid_request');
+    };
+
     // RFC 7009 §2.1: the hint is only an optimisation; if the token is not of
     // the hinted type the server MUST extend its search across all types.
     const revokeAccess = async (): Promise<boolean> => {
       const decoded = await verifyAccessJwt(deps, token);
       if (!decoded?.jti) return false;
       const stored = await deps.store.getAccessToken(String(decoded.jti), now);
-      if (!stored || stored.clientId !== client.clientId) return false;
+      if (!stored || !canRevoke(stored.clientId)) return false;
       await deps.store.revokeAccessToken(String(decoded.jti), now);
       return true;
     };
     const revokeRefresh = async (): Promise<boolean> => {
       const id = refreshTokenId(token);
       const rt = await deps.store.getRefreshToken(id, now);
-      if (!rt || rt.clientId !== client.clientId) return false;
+      if (!rt || !canRevoke(rt.clientId, rt.consumedAt)) return false;
       await deps.store.transaction(async (tx) => {
         await tx.revokeRefreshToken(id, now);
         await tx.revokeGrant(rt.family, now, client.clientId);

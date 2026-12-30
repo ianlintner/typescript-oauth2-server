@@ -518,7 +518,7 @@ const ops = {
     ).get(jti) as unknown as RefreshTokenRow | undefined;
     if (!row) return null;
     if (row.expires_at <= now || row.revoked_at !== null || row.revoked_by_replay_at !== null) return null;
-    return rowToRefreshToken(row);
+    return { ...rowToRefreshToken(row), consumedAt: row.consumed_at };
   },
 
   revokeRefreshToken(db: DatabaseSync, jti: string, now: number): boolean {
