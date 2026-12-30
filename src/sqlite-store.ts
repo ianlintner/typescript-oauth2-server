@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { closeSync, openSync, statSync, unlinkSync } from 'node:fs';
 import type {
-  AccessTokenRecord, AuthorizationCodeRecord, ClientRecord, DeviceCodeRecord, DeviceCodeStatus, ParRecord, RefreshTokenRecord, Store,
+  AccessTokenRecord, AuthorizationCodeRecord, ClientRecord, DeviceCodeRecord, DeviceCodeStatus, ParRecord, RefreshTokenRecord, Store, StoredRefreshTokenRecord,
   TrustedIssuerRecord, WindowCount,
 } from './ports.js';
 import { REFRESH_ID_PREFIX } from './token-digest.js';
@@ -166,7 +166,7 @@ function storedRefreshResource(t: RefreshTokenRecord): string | null {
   return t.resource ?? null;
 }
 
-function rowToRefreshToken(r: RefreshTokenRow): RefreshTokenRecord {
+function rowToRefreshToken(r: RefreshTokenRow): StoredRefreshTokenRecord {
   const raw = r.resource;
   const resources = raw !== null && raw.startsWith('[') ? JSON.parse(raw) as string[] : null;
   return {
@@ -177,6 +177,7 @@ function rowToRefreshToken(r: RefreshTokenRow): RefreshTokenRecord {
     expiresAt: r.expires_at,
     family: r.family,
     parentJti: r.parent_jti,
+    consumedAt: r.consumed_at,
     acr: r.acr, authTime: r.auth_time,
     revokedByReplayAt: r.revoked_by_replay_at,
     revokedAt: r.revoked_at,
@@ -512,7 +513,7 @@ const ops = {
     return rowToRefreshToken(r);
   },
 
-  getRefreshToken(db: DatabaseSync, jti: string, now: number): RefreshTokenRecord | null {
+  getRefreshToken(db: DatabaseSync, jti: string, now: number): StoredRefreshTokenRecord | null {
     const row = db.prepare(
       'SELECT * FROM refresh_tokens WHERE jti = ?',
     ).get(jti) as unknown as RefreshTokenRow | undefined;
@@ -657,7 +658,7 @@ class TxStore implements Store {
   consumeRefreshToken(jti: string, now: number): Promise<RefreshTokenRecord | null> {
     return this.#use((db) => ops.consumeRefreshToken(db, jti, now));
   }
-  getRefreshToken(jti: string, now: number): Promise<RefreshTokenRecord | null> {
+  getRefreshToken(jti: string, now: number): Promise<StoredRefreshTokenRecord | null> {
     return this.#use((db) => ops.getRefreshToken(db, jti, now));
   }
   revokeRefreshToken(jti: string, now: number): Promise<boolean> {
@@ -856,7 +857,7 @@ export class SqliteStore implements Store {
   consumeRefreshToken(jti: string, now: number): Promise<RefreshTokenRecord | null> {
     return this.#enqueue((db) => ops.consumeRefreshToken(db, jti, now));
   }
-  getRefreshToken(jti: string, now: number): Promise<RefreshTokenRecord | null> {
+  getRefreshToken(jti: string, now: number): Promise<StoredRefreshTokenRecord | null> {
     return this.#enqueue((db) => ops.getRefreshToken(db, jti, now));
   }
   revokeRefreshToken(jti: string, now: number): Promise<boolean> {

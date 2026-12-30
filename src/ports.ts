@@ -213,6 +213,8 @@ export interface RefreshTokenRecord {
   family: string;
   /** Previous refresh-token jti this token replaced, or null for initial issuance. */
   parentJti: string | null;
+  /** Optional on initial write (new tokens start unconsumed); lookup returns {@link StoredRefreshTokenRecord} with an explicit `consumedAt`. */
+  consumedAt?: number | null;
   /** Set when a rotated-but-unused refresh is found reused (replay attack). */
   revokedByReplayAt: number | null;
   /** Simple revocation (not replay). */
@@ -227,6 +229,17 @@ export interface RefreshTokenRecord {
   sid?: string | null | undefined;
   /** RFC 9396 authorization_details granted at authorization time (JSON value). */
   authorizationDetails?: unknown[] | null | undefined;
+}
+
+/**
+ * Refresh token record returned by {@link Store.getRefreshToken}.
+ * Requires an explicit consumption state (`null` while active/unconsumed, epoch
+ * seconds once rotated out) so callers can distinguish active tokens from
+ * rotated-out tokens retained for replay detection.
+ */
+export interface StoredRefreshTokenRecord extends RefreshTokenRecord {
+  /** Epoch seconds when rotated out, or null while active/unconsumed. */
+  consumedAt: number | null;
 }
 
 /** State of a fixed-window counter: hits so far and the epoch second the window ends. */
@@ -289,9 +302,10 @@ export interface Store {
   saveRefreshToken(token: RefreshTokenRecord): Promise<void>;
   /**
    * Look up a refresh token by jti (without consuming). Returns null if
-   * unknown, expired, revoked, or revoked by replay.
+   * unknown, expired, revoked, or revoked by replay. Rotated-out tokens remain
+   * visible for replay detection with a non-null `consumedAt`.
    */
-  getRefreshToken(jti: string, now: number): Promise<RefreshTokenRecord | null>;
+  getRefreshToken(jti: string, now: number): Promise<StoredRefreshTokenRecord | null>;
   /**
    * Atomically consume and rotate a refresh token: mark the presented token
    * consumed, check for replay (already-consumed within the same family),
